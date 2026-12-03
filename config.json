@@ -1,0 +1,62 @@
+{
+  "schemaVersion": 1,
+  "minimumWriterProtocol": 1,
+  "backend": {
+    "type": "forgejo",
+    "baseUrl": "https://forgejo.oveln.icu:6080",
+    "owner": "oveln",
+    "repository": "zhibang-bridge",
+    "credentialRef": "git-credential"
+  },
+  "repository": {
+    "targetBranch": "main"
+  },
+  "workflow": {
+    "designRequired": true,
+    "reviewers": [
+      {
+        "id": "behavior",
+        "focus": "需求、行为与边界"
+      },
+      {
+        "id": "quality",
+        "focus": "代码、测试与回归"
+      }
+    ],
+    "checks": [
+      {
+        "id": "fmt",
+        "source": "local",
+        "argv": [
+          "cargo",
+          "fmt",
+          "--check"
+        ]
+      },
+      {
+        "id": "test",
+        "source": "local",
+        "argv": [
+          "cargo",
+          "test"
+        ]
+      },
+      {
+        "id": "clippy",
+        "source": "local",
+        "argv": [
+          "cargo",
+          "clippy",
+          "--all-targets",
+          "--",
+          "-D",
+          "warnings"
+        ]
+      }
+    ],
+    "acceptanceRequired": true,
+    "maxActiveTasks": 4,
+    "maxRepairRounds": 3,
+    "minimumDecisionEvidence": "operator-attested"
+  }
+}
