@@ -308,15 +308,16 @@ curl -s 'localhost:8099/v1/price-schemes/lookup?customer_id=4787&product_id=2139
 3. 排序键 =（是否在有效期内, 方案重要指数），**有效期内的方案优先**，其次重要指数大的优先；
 4. `effective_now=false` 表示命中的方案已过期或未生效——调用方应自行决定是拒绝还是回退到商品档案价；
 5. 有效期形如 `YYYY-MM-DD HH:MM:SS`（智邦本地时间，固定 +08:00）；起止都为空表示不限，只填一侧表示单边不限。**畸形有效期不会当成"不限"**：解析失败会让整次刷新失败（见「POST /v1/price-schemes/refresh」），已落盘的畸形值在取价时一律按"不在有效期内"处理。
-6. **已知限制**：当前只匹配「客户表里包含该客户」的方案，也就是 `customer_dimension == 2` 的按客户方案。其他维度（如全客户、按客户分类）**不参与取价**，会返回 `found: false`；主系统此时应按空结果回退档案价。
+6. **已知限制**：取价只按「客户表里包含该 `customer_id`」匹配，**不看** `customer_dimension`（维度字段只原样透传，不参与过滤）。因此非 `== 2` 维度（全客户、按客户分类等）的方案**只要客户表里有这个客户也会命中**；这类方案的客户表在真实页面上是什么形态尚未真机验证（见 [REVERSE-ENGINEERING.md](REVERSE-ENGINEERING.md#8-升级后回归清单)）。调用方若发现命中来源与预期不符，可用返回的 `scheme_id` 反查方案详情。
 
 `price_e4` 是万分之一元整数（`"53"` → `530000`），给需要整数运算的调用方；字符串解析失败时为 `null`。
 
 ### POST /v1/price-schemes/refresh
 
-立即同步一次镜像（不等定时器）。同步是**全有或全无**的：只有本次每个 Id 都抓取并解析成功、
-且至少解析出一个方案，才整体替换镜像；任一失败或 `parsed == 0` 就整次失败、保留旧镜像、
-不前进 `refreshed_at`，返回 `502 upstream_error`。
+立即同步一次镜像（不等定时器）。同步是**全有或全无**的：每个被枚举到、页面正常的 Id
+（返回页面过小 / 没有 `PageInitParams` 的记 `skipped`，不算失败）都必须抓取并解析成功，
+且至少解析出一个方案，才整体替换镜像；任一抓取/解析失败（`failures > 0`）或 `parsed == 0`
+就整次失败、保留旧镜像、不前进 `refreshed_at`，返回 `502 upstream_error`。
 
 ```bash
 curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq

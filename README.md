@@ -74,7 +74,7 @@ curl -s 'localhost:8099/v1/price-schemes/lookup?customer_id=4787&product_id=2139
 | --- | --- | --- | --- |
 | `ZB_BASE_URL` | 是 | — | 智邦实例根地址，如 `http://192.168.2.49:2022` |
 | `ZB_WEB_USER` / `ZB_WEB_PASSWORD` | 是 | — | 逆向接口使用的 Web 账号（建议专用只读账号） |
-| `ZB_API_USER` / `ZB_API_PASSWORD` | 否 | `unset` | OpenAPI 转发账号 |
+| `ZB_API_USER` / `ZB_API_PASSWORD` | 否 | — | OpenAPI 转发账号；**不配也能启动**（调用方自带 `ZBAPI-Token`/`session` 照常，需要网关身份时返回 500 `config_error`）；支持 `ZB_API_USER_FILE` / `ZB_API_PASSWORD_FILE` |
 | `ZB_BIND` | 否 | `127.0.0.1:8099` | 监听地址，默认只监听回环 |
 | `ZB_STATE_DIR` | 否 | `./var` | 镜像与状态文件目录 |
 | `ZB_SCHEME_SYNC_SECONDS` | 否 | `1800` | 方案镜像刷新间隔；`0` 表示不定时刷新 |
@@ -82,7 +82,7 @@ curl -s 'localhost:8099/v1/price-schemes/lookup?customer_id=4787&product_id=2139
 | `ZB_SCHEME_IDS` | 否 | — | 显式指定方案 Id（逗号分隔），配置后不枚举 |
 | `ZB_FORWARD_CACHE_SECONDS` | 否 | `0` | 转发缓存 TTL；`0` 关闭 |
 | `ZB_FORWARD_CACHE_PATHS` | 否 | `/webapi/v3/` | 参与缓存的路径前缀（逗号分隔） |
-| `ZB_ACCESS_TOKEN` | 否 | — | 设置后要求 `Authorization: Bearer <token>` |
+| `ZB_ACCESS_TOKEN` | 否 | — | 设置后除 `GET /healthz` 外的接口要求 `Authorization: Bearer <token>` |
 | `ZB_API_TOKEN_SECONDS` | 否 | `1800` | OpenAPI token 复用时长 |
 | `ZB_HTTP_TIMEOUT_SECONDS` | 否 | `30` | 上游请求超时 |
 | `ZB_LOG_FORMAT` | 否 | `text` | `json` 输出结构化日志 |
@@ -124,13 +124,15 @@ cargo clippy --all-targets -- -D warnings
 ```
 
 单元测试覆盖：登录编码往返、ord 掩码、`PageInitParams` 提取（含字符串内花括号）、方案页解析（合成页面）、
-价格精度换算、有效期时区、移动端 session 注入、登录页识别、TTL 缓存。
+价格精度换算、有效期时区（含 `EffectTime` 严格解析）、移动端 session 注入、登录页识别、TTL 缓存、
+refresh 原子性（collect/commit、失败保留旧镜像）、鉴权路径白名单（`/healthz` 豁免）、`config_error` 转发预检、
+取价匹配（客户表包含、维度不参与）。
 
 ## 已知限制
 
 - 方案详情接口只能按 Id 取，镜像靠枚举 `1..ZB_SCHEME_SCAN_MAX_ID`；方案 Id 很大或稀疏时请用 `ZB_SCHEME_IDS` 显式指定。
 - 方案列表页的「启用状态（IsOpen）」目前不在详情页字段里，镜像不区分停用方案（见 docs/REVERSE-ENGINEERING.md 的待解问题）。
 - 阶梯价（`LadderPrice=1`）只保留原始 `StairPriceJson`，不做阶梯计算。
-- 取价只匹配 `CustomerDimension == 2`（指定客户）的方案；全客户、按分类等其他维度的方案**不参与匹配**，
-  `POST /v1/price-schemes/lookup` 会返回 `found:false`，由主系统决定是否回退档案价。
+- 取价只按「客户表包含该客户」匹配，**不校验 `CustomerDimension`**（维度只原样透传）。全客户、按分类等其他维度的
+  方案只要客户表里有这个客户也会命中；真实页面形态待真机核验，主系统可用 `scheme_id` 复核命中来源。
 - 价格为十进制字符串原样透传，同时给出 `price_e4`（万分之一元整数）方便调用方做整数运算。

@@ -91,7 +91,7 @@ impl Config {
             bind: var("ZB_BIND").unwrap_or_else(|| "127.0.0.1:8099".into()),
             web_user: required("ZB_WEB_USER")?,
             web_password: secret("ZB_WEB_PASSWORD")?,
-            api_user: var("ZB_API_USER"),
+            api_user: secret_optional("ZB_API_USER")?,
             api_password: secret_optional("ZB_API_PASSWORD")?,
             http_timeout: seconds("ZB_HTTP_TIMEOUT_SECONDS", 30),
             state_dir: PathBuf::from(var("ZB_STATE_DIR").unwrap_or_else(|| "./var".into())),
@@ -237,5 +237,47 @@ mod tests {
     fn blank_api_user_counts_as_missing() {
         let cfg = config_with(Some("  "), Some("api-password"));
         assert_eq!(cfg.api_credentials().unwrap_err().missing, ["ZB_API_USER"]);
+    }
+
+    fn unique_env_name(prefix: &str) -> String {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        format!("{prefix}_{}_{nanos}", std::process::id())
+    }
+
+    #[test]
+    fn secret_optional_reads_file_variant() {
+        let name = unique_env_name("ZB_TEST_API_USER");
+        let path = std::env::temp_dir().join(format!("{name}.txt"));
+        std::fs::write(&path, "  file-user\n").unwrap();
+        std::env::set_var(format!("{name}_FILE"), &path);
+        let value = secret_optional(&name).unwrap();
+        std::env::remove_var(format!("{name}_FILE"));
+        std::fs::remove_file(&path).ok();
+        assert_eq!(value.as_deref(), Some("file-user"));
+    }
+
+    #[test]
+    fn secret_optional_blank_file_means_unset() {
+        let name = unique_env_name("ZB_TEST_API_PASSWORD");
+        let path = std::env::temp_dir().join(format!("{name}.txt"));
+        std::fs::write(&path, "   \n").unwrap();
+        std::env::set_var(format!("{name}_FILE"), &path);
+        let value = secret_optional(&name).unwrap();
+        std::env::remove_var(format!("{name}_FILE"));
+        std::fs::remove_file(&path).ok();
+        assert_eq!(value, None);
+    }
+
+    #[test]
+    fn secret_optional_uses_env_and_ignores_blank() {
+        let name = unique_env_name("ZB_TEST_API_USER_ENV");
+        std::env::set_var(&name, "   ");
+        assert_eq!(secret_optional(&name).unwrap(), None);
+        std::env::set_var(&name, "env-user");
+        assert_eq!(secret_optional(&name).unwrap().as_deref(), Some("env-user"));
+        std::env::remove_var(&name);
     }
 }

@@ -36,7 +36,7 @@ cargo build --release
 | `ZB_BASE_URL` | 是 | — | 智邦根地址，如 `http://192.168.2.49:2022`，不能带路径 |
 | `ZB_WEB_USER` | 是 | — | 逆向接口账号 |
 | `ZB_WEB_PASSWORD` | 是 | — | 口令；也可用 `ZB_WEB_PASSWORD_FILE` 指向文件 |
-| `ZB_API_USER` | 否 | — | OpenAPI 账号（网关身份转发用）。**不配也能启动**：调用方自带 `ZBAPI-Token`/`session` 的转发照常可用；需要网关身份时返回 `500 config_error` |
+| `ZB_API_USER` | 否 | — | OpenAPI 账号（网关身份转发用），支持 `ZB_API_USER_FILE`。**不配也能启动**：调用方自带 `ZBAPI-Token`/`session` 的转发照常可用；需要网关身份时返回 `500 config_error` |
 | `ZB_API_PASSWORD` | 否 | — | 同上，支持 `ZB_API_PASSWORD_FILE`；空白值视为未配置 |
 | `ZB_BIND` | 否 | `127.0.0.1:8099` | 监听地址；默认只回环 |
 | `ZB_STATE_DIR` | 否 | `./var` | 镜像目录 |

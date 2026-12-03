@@ -302,6 +302,7 @@ def login(user, password):
 - [ ] 抽查 1–2 个真实方案页，确认 `EffectTime` 实值确为 `%Y-%m-%d %H:%M:%S至%Y-%m-%d %H:%M:%S`（或空串）；
       格式变了就**不要**直接上严格解析——会全量刷新失败、镜像冻结，先按新格式改 `split_effect_time` 再合并
 - [ ] 枚举一个 `CustomerDimension != 2` 的方案（如全客户/按分类），记录其 `CustomerDimension` 与客户表行数；
-      当前取价只认 `==2`，这类方案不参与匹配（返回 `found:false`）
+      当前实现**只按客户表包含关系取价、不校验维度**，这类方案只要客户表真含该客户就会命中；
+      记录实测结果（`CustomerDimension`、客户表行数、是否命中）以决定后续是否要加维度过滤
 - [ ] `POST /v1/mobile/salesmanage/product/billlist.asp` 返回 `body.source.table.rows`
 - [ ] `POST /v1/openapi/sales/contract/detail` 返回合同详情（用一张真实合同的 ord）

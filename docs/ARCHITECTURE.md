@@ -88,6 +88,9 @@ Syncer::refresh(reason)
             └─ 返回价格 + 有效期 + 来源
 ```
 
+过滤只看「客户表包含该客户」「商品 Id」「单位」，**不校验 `customer_dimension`**：维度字段只原样透传，
+非 `2` 维度的方案只要客户表含该客户也会命中（已知限制，见 [docs/API.md](API.md) 取价规则）。
+
 纯内存操作，微秒级；不发起任何网络请求。**镜像的新旧由 `refreshed_at` 暴露给调用方**，
 调用方可以据此决定是否强制刷新（`POST /v1/price-schemes/refresh`）。
 

@@ -302,7 +302,8 @@ struct Collected {
 /// 错误文案里保留的失败样例条数
 const FAILURE_SAMPLES: usize = 5;
 
-/// 全有或全无：有失败或一个方案都没解析到，就整次失败、保留旧镜像。
+/// 全有或全无：有失败或一个方案都没解析到，就整次失败、保留旧镜像；
+/// 错误文案里的失败样例最多 `FAILURE_SAMPLES` 条。
 fn refresh_verdict(collected: &Collected) -> std::result::Result<(), String> {
     if collected.failures > 0 {
         let mut message = format!(
@@ -313,10 +314,13 @@ fn refresh_verdict(collected: &Collected) -> std::result::Result<(), String> {
             collected.skipped
         );
         if !collected.failure_samples.is_empty() {
-            message.push_str(&format!(
-                "；失败样例：{}",
-                collected.failure_samples.join("；")
-            ));
+            let samples: Vec<&str> = collected
+                .failure_samples
+                .iter()
+                .take(FAILURE_SAMPLES)
+                .map(String::as_str)
+                .collect();
+            message.push_str(&format!("；失败样例：{}", samples.join("；")));
         }
         return Err(message);
     }
@@ -1049,21 +1053,36 @@ mod tests {
         }
     }
 
-    fn temp_state_dir(tag: &str) -> PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("系统时间应晚于 UNIX 纪元")
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "zhibang-bridge-{tag}-{}-{nanos}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).expect("创建临时状态目录");
-        dir
+    /// 临时的镜像状态目录：离开作用域自动删除，测试不在 /tmp 残留 zhibang-bridge-* 目录。
+    struct TempStateDir(PathBuf);
+
+    impl TempStateDir {
+        fn new(tag: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("系统时间应晚于 UNIX 纪元")
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!(
+                "zhibang-bridge-{tag}-{}-{nanos}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).expect("创建临时状态目录");
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
     }
 
-    fn test_syncer(tag: &str) -> (Arc<Syncer>, Arc<Mirror>) {
-        let dir = temp_state_dir(tag);
+    impl Drop for TempStateDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn test_syncer(tag: &str) -> (Arc<Syncer>, Arc<Mirror>, TempStateDir) {
+        let dir = TempStateDir::new(tag);
         let cfg = Arc::new(Config::for_test("http://127.0.0.1:9"));
         let http = reqwest::Client::new();
         let session = Arc::new(crate::session::SessionManager::new(
@@ -1071,9 +1090,26 @@ mod tests {
             http.clone(),
         ));
         let upstream = Arc::new(Upstream::new(cfg.clone(), http, session));
-        let mirror = Mirror::new(&dir);
+        let mirror = Mirror::new(dir.path());
         let syncer = Arc::new(Syncer::new(cfg, upstream, mirror.clone()));
-        (syncer, mirror)
+        (syncer, mirror, dir)
+    }
+
+    fn test_item(product_id: u64, unit_id: u64) -> SchemeItem {
+        SchemeItem {
+            product_id,
+            product_name: format!("商品 {product_id}"),
+            product_code: format!("P{product_id}"),
+            product_model: String::new(),
+            unit_id,
+            unit_name: format!("单位 {unit_id}"),
+            units: Vec::new(),
+            purchase_price: None,
+            suggested_price: Some("10.00".into()),
+            sale_price: Some("8.50".into()),
+            price: Some("8.50".into()),
+            remark: String::new(),
+        }
     }
 
     #[test]
@@ -1087,11 +1123,18 @@ mod tests {
         let collected = collected_of(5, (1..=4).map(|id| test_scheme(id, "方案")).collect(), 0, 1);
         let message = refresh_verdict(&collected).unwrap_err();
         assert!(
-            message.contains('1') && message.contains('5'),
-            "错误必须带计数: {message}"
+            message.contains("本次刷新有 1 个方案抓取或解析失败"),
+            "错误必须带失败计数: {message}"
+        );
+        assert!(
+            message.contains("扫描 5，成功 4，跳过 0"),
+            "错误必须带扫描/成功/跳过计数: {message}"
         );
         assert!(message.contains("保留旧镜像"));
-        assert!(message.contains("解析失败样例"));
+        assert!(
+            message.contains("；失败样例：3: 解析失败样例"),
+            "失败样例必须由 refresh_verdict 追加: {message}"
+        );
     }
 
     #[test]
@@ -1127,9 +1170,55 @@ mod tests {
         }
     }
 
+    #[test]
+    fn refresh_verdict_keeps_at_most_five_failure_samples() {
+        let collected = Collected {
+            scanned: 8,
+            schemes: Vec::new(),
+            skipped: 0,
+            failures: 8,
+            failure_samples: (1..=6).map(|id| format!("{id}: 解析失败")).collect(),
+        };
+        let message = refresh_verdict(&collected).unwrap_err();
+        assert!(
+            message.contains(
+                "失败样例：1: 解析失败；2: 解析失败；3: 解析失败；4: 解析失败；5: 解析失败"
+            ),
+            "错误文案必须保留前 {FAILURE_SAMPLES} 条样例: {message}"
+        );
+        assert!(
+            !message.contains("6: 解析失败"),
+            "样例必须按 FAILURE_SAMPLES 截断: {message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn lookup_matches_customer_table_regardless_of_dimension() {
+        let dir = TempStateDir::new("lookup-dimension");
+        let mirror = Mirror::new(dir.path());
+        let mut scheme = test_scheme(7, "全客户方案");
+        // customer_dimension != 2 的方案只要客户表包含该客户就会命中：当前实现不校验维度。
+        scheme.customer_dimension = 0;
+        scheme.customers = vec![SchemeCustomer {
+            customer_id: 42,
+            customer_name: "客户 42".into(),
+            customer_code: "C42".into(),
+            contact: String::new(),
+        }];
+        scheme.items = vec![test_item(100, 5)];
+        mirror.replace(vec![scheme], Utc::now()).await.unwrap();
+
+        let hit = mirror.lookup(42, 100, 5).await;
+        assert!(hit.found, "客户表包含该客户就应命中，与维度无关");
+        assert_eq!(hit.scheme_id, Some(7));
+
+        let miss = mirror.lookup(43, 100, 5).await;
+        assert!(!miss.found, "客户表不含该客户时不应命中");
+    }
+
     #[tokio::test]
     async fn commit_keeps_previous_mirror_on_partial_failure() {
-        let (syncer, mirror) = test_syncer("partial");
+        let (syncer, mirror, _dir) = test_syncer("partial");
         let old_time = Utc::now() - chrono::Duration::seconds(60);
         mirror
             .replace(vec![test_scheme(3, "旧方案")], old_time)
@@ -1163,7 +1252,7 @@ mod tests {
 
     #[tokio::test]
     async fn commit_keeps_previous_mirror_on_empty_result() {
-        let (syncer, mirror) = test_syncer("empty");
+        let (syncer, mirror, _dir) = test_syncer("empty");
         let old_time = Utc::now() - chrono::Duration::seconds(60);
         mirror
             .replace(vec![test_scheme(3, "旧方案")], old_time)
@@ -1193,7 +1282,7 @@ mod tests {
 
     #[tokio::test]
     async fn commit_replaces_mirror_and_clears_last_error() {
-        let (syncer, mirror) = test_syncer("replace");
+        let (syncer, mirror, _dir) = test_syncer("replace");
         mirror
             .replace(vec![test_scheme(1, "旧方案")], Utc::now())
             .await
@@ -1234,7 +1323,7 @@ mod tests {
 
     #[tokio::test]
     async fn scheme_summary_counts_parsed_not_mirror_size() {
-        let (syncer, mirror) = test_syncer("parsed-count");
+        let (syncer, mirror, _dir) = test_syncer("parsed-count");
         let existing: Vec<Scheme> = (1..=10).map(|id| test_scheme(id, "旧方案")).collect();
         mirror.replace(existing, Utc::now()).await.unwrap();
 
