@@ -1,0 +1,20 @@
+{
+  "taskId": 1,
+  "taskKey": "task-1",
+  "issue": {
+    "type": "forgejo",
+    "instance": "https://forgejo.oveln.icu:6080",
+    "project": "oveln/zhibang-bridge",
+    "objectType": "issue",
+    "nativeId": "128",
+    "nativeNumber": 1
+  },
+  "pullRequest": null,
+  "target": {
+    "targetRef": "refs/heads/main",
+    "baseOid": "d9f358ca1e9a021e0dd4143fca52426878555785"
+  },
+  "acceptancePlanId": null,
+  "createdAt": "2026-12-03T16:40:25.471Z",
+  "requirementsDigest": "68f0bb62706cd49cbcb895d6434c47744558ce0434401e481fc73e72af0ad095"
+}

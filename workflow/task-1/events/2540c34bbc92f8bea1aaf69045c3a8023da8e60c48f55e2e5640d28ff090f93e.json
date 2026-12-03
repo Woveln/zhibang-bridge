@@ -1,0 +1,10 @@
+{
+  "eventId": "event-72796b74-a1f8-44eb-a7a8-f33f6755e2c5",
+  "taskKey": "task-1",
+  "type": "task.created",
+  "revisionId": null,
+  "at": "2026-12-03T16:40:25.471Z",
+  "payload": {
+    "operationId": "native-issue-998f18a7142420643841e47bc1d109a2220da3c60f80c2ca9136d9c124afb61b"
+  }
+}

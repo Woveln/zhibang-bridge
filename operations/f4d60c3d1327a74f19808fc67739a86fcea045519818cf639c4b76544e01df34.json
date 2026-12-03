@@ -2,6 +2,8 @@
   "operationId": "native-issue-998f18a7142420643841e47bc1d109a2220da3c60f80c2ca9136d9c124afb61b",
   "requestDigest": "e8f6f7b65de21c5597f58f8759c49cdcfedcb84900b0716701c1c7efdd22945e",
   "requestId": "smoke-20261204",
+  "taskId": 1,
+  "taskKey": "task-1",
   "action": {
     "actionId": "native-issue-998f18a7142420643841e47bc1d109a2220da3c60f80c2ca9136d9c124afb61b",
     "kind": "create_native_issue",
@@ -28,11 +30,31 @@
     }
   },
   "frozenRequest": null,
-  "lease": {
-    "ownerInstanceId": "executor-instance-a2c3778c-8841-4fed-a1e6-dc71a1d12107",
-    "expiresAt": "2026-12-03T16:41:24.892Z"
-  },
-  "completion": "accepted",
+  "lease": null,
+  "history": [
+    {
+      "outcome": {
+        "status": "confirmed",
+        "evidence": {
+          "nativeRef": {
+            "type": "forgejo",
+            "instance": "https://forgejo.oveln.icu:6080",
+            "project": "oveln/zhibang-bridge",
+            "objectType": "issue",
+            "nativeId": "128",
+            "nativeNumber": 1
+          },
+          "source": "native",
+          "detail": "Native Issue identity and persisted creation marker verified",
+          "evidenceLevel": "operator-attested",
+          "observedAt": "2026-12-03T16:40:25.333Z"
+        }
+      },
+      "stale": false,
+      "recordedAt": "2026-12-03T16:40:25.473Z"
+    }
+  ],
+  "completion": "confirmed",
   "stamp": {
     "taskVersion": 1,
     "requirementsVersion": 1,
@@ -46,13 +68,36 @@
   },
   "target": {
     "kind": "task",
-    "nativeRef": null,
+    "nativeRef": {
+      "type": "forgejo",
+      "instance": "https://forgejo.oveln.icu:6080",
+      "project": "oveln/zhibang-bridge",
+      "objectType": "issue",
+      "nativeId": "128",
+      "nativeNumber": 1
+    },
     "branchRef": null
   },
-  "state": "in_flight",
+  "state": "confirmed",
   "attempts": 1,
-  "receipt": null,
+  "receipt": {
+    "status": "confirmed",
+    "evidence": {
+      "nativeRef": {
+        "type": "forgejo",
+        "instance": "https://forgejo.oveln.icu:6080",
+        "project": "oveln/zhibang-bridge",
+        "objectType": "issue",
+        "nativeId": "128",
+        "nativeNumber": 1
+      },
+      "source": "native",
+      "detail": "Native Issue identity and persisted creation marker verified",
+      "evidenceLevel": "operator-attested",
+      "observedAt": "2026-12-03T16:40:25.333Z"
+    }
+  },
   "owner": "local-operator",
   "createdAt": "2026-12-03T16:40:24.586Z",
-  "updatedAt": "2026-12-03T16:40:24.892Z"
+  "updatedAt": "2026-12-03T16:40:25.473Z"
 }

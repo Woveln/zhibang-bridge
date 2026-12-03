@@ -1,0 +1,42 @@
+{
+  "requestId": "smoke-20261204",
+  "digest": "e8f6f7b65de21c5597f58f8759c49cdcfedcb84900b0716701c1c7efdd22945e",
+  "actorId": "local-operator",
+  "taskId": 1,
+  "operationId": "native-issue-998f18a7142420643841e47bc1d109a2220da3c60f80c2ca9136d9c124afb61b",
+  "result": {
+    "ok": true,
+    "data": {
+      "taskId": 1,
+      "taskKey": "task-1",
+      "operationId": "native-issue-998f18a7142420643841e47bc1d109a2220da3c60f80c2ca9136d9c124afb61b",
+      "alreadyManaged": false,
+      "nativeRef": {
+        "type": "forgejo",
+        "instance": "https://forgejo.oveln.icu:6080",
+        "project": "oveln/zhibang-bridge",
+        "objectType": "issue",
+        "nativeId": "128",
+        "nativeNumber": 1
+      },
+      "pullRequestRef": null
+    },
+    "projection": {
+      "projectId": "049e0df0-7241-45e7-918a-04f01ea6cd06",
+      "taskId": 1,
+      "taskVersion": 1,
+      "configRevision": 0,
+      "nativeState": "open",
+      "workflowPhase": "awaiting_design",
+      "freshness": {
+        "source": "remote",
+        "fetchedAt": "2026-12-03T16:40:25.333Z",
+        "stale": false
+      },
+      "waitingFor": "external",
+      "blockers": [],
+      "needsDecision": [],
+      "nextActions": []
+    }
+  }
+}
