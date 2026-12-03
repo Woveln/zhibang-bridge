@@ -28,13 +28,13 @@
 
 | 模块 | 职责 | 关键点 |
 | --- | --- | --- |
-| `config.rs` | 环境变量 → 强类型配置 | 凭据支持 `*_FILE`；缺必填项启动即失败 |
+| `config.rs` | 环境变量 → 强类型配置 | 凭据支持 `*_FILE`；Web 账号缺失启动即失败，OpenAPI 账号缺失仍可启动（转发时按需返回 `config_error`） |
 | `crypto.rs` | 登录表单编码 + `ord` 掩码 | 纯函数，可单测；算法见 [REVERSE-ENGINEERING.md](REVERSE-ENGINEERING.md) |
 | `session.rs` | Web 会话：登录、缓存 Cookie、失效标记 | 单飞（同一时刻只有一个登录请求），失败保留 `last_error` |
 | `upstream.rs` | 所有对智邦的出站请求 | Web 页面读取、OpenAPI 转发、移动端转发、TTL 缓存 |
 | `schemes.rs` | 方案页解析、镜像、取价、定时同步 | 解析按列名不按下标；同步失败不覆盖旧镜像 |
 | `cache.rs` | 极简 TTL 缓存 | 容量上限 256，惰性淘汰 |
-| `routes.rs` | HTTP 路由、鉴权中间件、错误映射 | 响应信封在这里统一 |
+| `routes.rs` | HTTP 路由、鉴权中间件、错误映射 | 响应信封在这里统一；鉴权有路径白名单（仅 `/healthz` 豁免）；转发前做网关身份预检 |
 | `error.rs` | 统一错误类型 | `ApiError{status,code,message,hint}` |
 | `main.rs` | 装配、日志、定时任务、优雅退出 | 启动即刷新一次镜像 |
 
@@ -61,17 +61,23 @@
 
 ```
 Syncer::refresh(reason)
-  ├─ 登录（复用 Cookie，失效则重登）
-  ├─ 确定 Id 列表：ZB_SCHEME_IDS 或 1..=ZB_SCHEME_SCAN_MAX_ID
-  ├─ 逐个 GET /SYSN/view/sales/ladderPrice/CustomerPriceSchemes.ashx?ord=<掩码>&view=details
-  │    ├─ 页面 < 20KB 或没有 PageInitParams → skipped
-  │    └─ 解析成功 → 收集
-  ├─ 收集为空 → 返回错误，保留旧镜像
-  └─ 否则：写 tmp → rename → 替换内存（原子）
+  ├─ collect：登录（复用 Cookie，失效则重登）
+  │    ├─ 确定 Id 列表：ZB_SCHEME_IDS 或 1..=ZB_SCHEME_SCAN_MAX_ID
+  │    ├─ 逐个 GET /SYSN/view/sales/ladderPrice/CustomerPriceSchemes.ashx?ord=<掩码>&view=details
+  │    │    ├─ 页面 < 20KB 或没有 PageInitParams → skipped
+  │    │    └─ 解析成功 → 收集；解析失败 → failures + 失败样例
+  │    └─ 只读上游，不碰镜像
+  └─ commit：
+       ├─ 判定：failures>0 或 parsed==0 → 写 last_error、返回错误、保留旧镜像（不写盘、不前进 refreshed_at）
+       └─ 通过：排序 → 写 tmp → rename → 替换内存（原子），清 last_error
 ```
 
 为什么全量替换而不是增量：方案是"整套生效"的对象，删掉一行和改一行从页面层面无法区分；
 全量替换最简单也最不容易出现"幽灵行"。
+
+为什么"全有或全无"：部分方案解析失败时替换镜像，会让某些客户/商品悄悄丢价，比整次失败更难发现。
+失败时旧镜像继续服务，`refreshed_at` 不前进，监控按新鲜度告警。
+`parsed` 是本次成功解析数，`schemes` 是替换后镜像总数（成功时二者相等）；失败时偏向错误，不会返回这两个字段。
 
 ### 4.2 取价（`/v1/price-schemes/lookup`）
 
@@ -91,6 +97,7 @@ Syncer::refresh(reason)
 /v1/openapi/{path}
   ├─ 拼 /webapi/v3/{path}（含查询串）
   ├─ GET + 前缀命中缓存 → 直接返回（x-bridge-cache: hit）
+  ├─ 需要网关身份但没配 OpenAPI 账号、调用方也没带 token → 500 config_error（不发上游）
   ├─ 取 token（内存缓存，默认 30 分钟；失效则重登）
   ├─ 发请求（ZBAPI-Token 头）
   ├─ 响应含「token无效」→ 清 token、重登、重试一次
@@ -102,6 +109,7 @@ Syncer::refresh(reason)
 ```
 /v1/mobile/{path}
   ├─ 拼 /sysa/mobilephone/{path}
+  ├─ body.session 为空/缺失且网关没配账号 → 500 config_error（不发上游）
   ├─ 取 token（与 OpenAPI 共用）
   ├─ 请求体是 JSON 对象 → 把 session 字段替换成 token
   ├─ 响应含「需要登录 / 会话已失效」→ 重登、重试一次
@@ -131,7 +139,10 @@ Syncer::refresh(reason)
 | Cookie 失效 | 标记 `expired`，下次请求重登并重试一次 | 正常响应（多花一次登录时间） |
 | 重登失败 | 不重试，返回 `upstream_error` | 502 + 具体原因 |
 | 方案同步失败 | 保留旧镜像，`last_error` 记录 | `/healthz` 可见；取价仍用旧价 |
+| 方案同步部分失败 | 视为整次失败，不覆盖（错误文案带计数与失败样例） | 502 `upstream_error`；取价仍用旧价 |
 | 方案同步解析为空 | 视为失败，不覆盖 | 同上（防止把镜像刷成空） |
+| 有效期字段缺失/格式非法 | 该方案解析失败 → 整次刷新失败 | 同上；修好前镜像冻结 |
+| 需要网关身份但未配 OpenAPI 账号 | 不发上游，返回 `config_error` | 500 + 可操作 `hint` |
 | 转发 token 失效 | 重登重试一次 | 正常响应或 502 |
 | 智邦超时 | 不自动重试（写操作可能已生效） | 502 `upstream_error` |
 

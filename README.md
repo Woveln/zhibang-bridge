@@ -131,4 +131,6 @@ cargo clippy --all-targets -- -D warnings
 - 方案详情接口只能按 Id 取，镜像靠枚举 `1..ZB_SCHEME_SCAN_MAX_ID`；方案 Id 很大或稀疏时请用 `ZB_SCHEME_IDS` 显式指定。
 - 方案列表页的「启用状态（IsOpen）」目前不在详情页字段里，镜像不区分停用方案（见 docs/REVERSE-ENGINEERING.md 的待解问题）。
 - 阶梯价（`LadderPrice=1`）只保留原始 `StairPriceJson`，不做阶梯计算。
+- 取价只匹配 `CustomerDimension == 2`（指定客户）的方案；全客户、按分类等其他维度的方案**不参与匹配**，
+  `POST /v1/price-schemes/lookup` 会返回 `found:false`，由主系统决定是否回退档案价。
 - 价格为十进制字符串原样透传，同时给出 `price_e4`（万分之一元整数）方便调用方做整数运算。

@@ -41,6 +41,17 @@ impl ApiError {
     pub fn upstream(message: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_GATEWAY, "upstream_error", message)
     }
+
+    /// 网关自身配置缺失（不是上游故障）：500 + config_error。
+    pub fn config(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::INTERNAL_SERVER_ERROR, "config_error", message)
+    }
+
+    /// 带修复提示；序列化时进入 error.hint。
+    pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
+        self.hint = Some(hint.into());
+        self
+    }
 }
 
 impl From<anyhow::Error> for ApiError {
@@ -69,5 +80,38 @@ impl IntoResponse for ApiError {
             "error": { "code": self.code, "message": self.message, "hint": self.hint }
         });
         (self.status, Json(body)).into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::to_bytes;
+
+    async fn json_body(response: Response) -> serde_json::Value {
+        let bytes = to_bytes(response.into_body(), 1024).await.unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn config_error_is_500_with_code() {
+        let err = ApiError::config("缺少账号");
+        assert_eq!(err.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(err.code, "config_error");
+        let response = err.into_response();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let value = json_body(response).await;
+        assert_eq!(value["ok"], false);
+        assert_eq!(value["error"]["code"], "config_error");
+        assert_eq!(value["error"]["message"], "缺少账号");
+    }
+
+    #[tokio::test]
+    async fn config_error_keeps_hint() {
+        let response = ApiError::config("缺少账号")
+            .with_hint("设置 ZB_API_USER")
+            .into_response();
+        let value = json_body(response).await;
+        assert_eq!(value["error"]["hint"], "设置 ZB_API_USER");
     }
 }

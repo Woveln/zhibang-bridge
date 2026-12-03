@@ -16,9 +16,9 @@ pub struct Config {
     /// Web 会话账号（用于逆向接口的动态读取）
     pub web_user: String,
     pub web_password: String,
-    /// OpenAPI 账号（用于转发 /webapi/v3/*）
-    pub api_user: String,
-    pub api_password: String,
+    /// OpenAPI 账号（用于转发 /webapi/v3/*）；未配置时仍可启动，转发按调用方身份或返回 config_error
+    pub api_user: Option<String>,
+    pub api_password: Option<String>,
     pub http_timeout: Duration,
     /// 镜像与状态文件目录
     pub state_dir: PathBuf,
@@ -57,13 +57,15 @@ fn secret(name: &str) -> Result<String> {
     required(name)
 }
 
-fn secret_optional(name: &str, default: &str) -> Result<String> {
+fn secret_optional(name: &str) -> Result<Option<String>> {
     if let Some(path) = var(&format!("{name}_FILE")) {
-        return std::fs::read_to_string(&path)
-            .with_context(|| format!("读取 {path} 失败"))
-            .map(|s| s.trim().to_string());
+        let value = std::fs::read_to_string(&path)
+            .with_context(|| format!("读取 {path} 失败"))?
+            .trim()
+            .to_string();
+        return Ok((!value.is_empty()).then_some(value));
     }
-    Ok(var(name).unwrap_or_else(|| default.to_string()))
+    Ok(var(name))
 }
 
 fn seconds(name: &str, default: u64) -> Duration {
@@ -89,8 +91,8 @@ impl Config {
             bind: var("ZB_BIND").unwrap_or_else(|| "127.0.0.1:8099".into()),
             web_user: required("ZB_WEB_USER")?,
             web_password: secret("ZB_WEB_PASSWORD")?,
-            api_user: var("ZB_API_USER").unwrap_or_else(|| "unset".into()),
-            api_password: secret_optional("ZB_API_PASSWORD", "unset")?,
+            api_user: var("ZB_API_USER"),
+            api_password: secret_optional("ZB_API_PASSWORD")?,
             http_timeout: seconds("ZB_HTTP_TIMEOUT_SECONDS", 30),
             state_dir: PathBuf::from(var("ZB_STATE_DIR").unwrap_or_else(|| "./var".into())),
             scheme_sync_interval: seconds("ZB_SCHEME_SYNC_SECONDS", 1800),
@@ -119,5 +121,121 @@ impl Config {
     pub fn caches_path(&self, path: &str) -> bool {
         self.forward_cache_ttl.as_secs() > 0
             && self.forward_cache_paths.iter().any(|p| path.starts_with(p))
+    }
+
+    /// 返回 OpenAPI 转发所需的账号；只配一个也算缺失，缺失项精确到变量名（空白值视为未配置）。
+    pub fn api_credentials(&self) -> Result<(&str, &str), MissingApiCredentials> {
+        let user = self.api_user.as_deref().filter(|v| !v.trim().is_empty());
+        let password = self
+            .api_password
+            .as_deref()
+            .filter(|v| !v.trim().is_empty());
+        match (user, password) {
+            (Some(user), Some(password)) => Ok((user, password)),
+            _ => Err(MissingApiCredentials {
+                missing: [
+                    ("ZB_API_USER", user.is_none()),
+                    ("ZB_API_PASSWORD", password.is_none()),
+                ]
+                .into_iter()
+                .filter(|(_, missing)| *missing)
+                .map(|(name, _)| name)
+                .collect(),
+            }),
+        }
+    }
+
+    pub fn has_api_credentials(&self) -> bool {
+        self.api_credentials().is_ok()
+    }
+
+    /// 测试用配置：不读环境变量，默认不带 OpenAPI 账号。
+    #[cfg(test)]
+    pub(crate) fn for_test(base_url: &str) -> Self {
+        Self {
+            base_url: base_url.trim_end_matches('/').to_string(),
+            bind: "127.0.0.1:0".into(),
+            web_user: "test-web".into(),
+            web_password: "test-password".into(),
+            api_user: None,
+            api_password: None,
+            http_timeout: Duration::from_secs(5),
+            state_dir: PathBuf::from("./var"),
+            scheme_sync_interval: Duration::from_secs(1800),
+            scheme_scan_max_id: 50,
+            scheme_ids: None,
+            forward_cache_ttl: Duration::from_secs(0),
+            forward_cache_paths: vec!["/webapi/v3/".into()],
+            access_token: None,
+            api_token_ttl: Duration::from_secs(1800),
+            log_json: false,
+        }
+    }
+}
+
+/// 网关缺少 OpenAPI 转发账号：属于部署配置问题，不是上游故障。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingApiCredentials {
+    /// 缺失的环境变量名，例如 ["ZB_API_USER", "ZB_API_PASSWORD"]。
+    pub missing: Vec<&'static str>,
+}
+
+impl std::fmt::Display for MissingApiCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "网关未配置智邦 OpenAPI 账号：缺少 {}",
+            self.missing.join("、")
+        )
+    }
+}
+
+impl std::error::Error for MissingApiCredentials {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config_with(user: Option<&str>, password: Option<&str>) -> Config {
+        Config {
+            api_user: user.map(str::to_string),
+            api_password: password.map(str::to_string),
+            ..Config::for_test("http://example.test")
+        }
+    }
+
+    #[test]
+    fn api_credentials_ok_when_both_set() {
+        let cfg = config_with(Some("api-user"), Some("api-password"));
+        assert_eq!(cfg.api_credentials().unwrap(), ("api-user", "api-password"));
+        assert!(cfg.has_api_credentials());
+    }
+
+    #[test]
+    fn api_credentials_missing_both() {
+        let cfg = config_with(None, None);
+        let err = cfg.api_credentials().unwrap_err();
+        assert_eq!(err.missing, ["ZB_API_USER", "ZB_API_PASSWORD"]);
+        let text = err.to_string();
+        assert!(text.contains("ZB_API_USER"), "缺少变量名：{text}");
+        assert!(text.contains("ZB_API_PASSWORD"), "缺少变量名：{text}");
+        assert!(!cfg.has_api_credentials());
+    }
+
+    #[test]
+    fn api_credentials_missing_one() {
+        let cfg = config_with(Some("api-user"), None);
+        assert_eq!(
+            cfg.api_credentials().unwrap_err().missing,
+            ["ZB_API_PASSWORD"]
+        );
+        let cfg = config_with(None, Some("api-password"));
+        assert_eq!(cfg.api_credentials().unwrap_err().missing, ["ZB_API_USER"]);
+    }
+
+    #[test]
+    fn blank_api_user_counts_as_missing() {
+        let cfg = config_with(Some("  "), Some("api-password"));
+        assert_eq!(cfg.api_credentials().unwrap_err().missing, ["ZB_API_USER"]);
     }
 }

@@ -36,8 +36,8 @@ cargo build --release
 | `ZB_BASE_URL` | 是 | — | 智邦根地址，如 `http://192.168.2.49:2022`，不能带路径 |
 | `ZB_WEB_USER` | 是 | — | 逆向接口账号 |
 | `ZB_WEB_PASSWORD` | 是 | — | 口令；也可用 `ZB_WEB_PASSWORD_FILE` 指向文件 |
-| `ZB_API_USER` | 否 | `unset` | OpenAPI 账号（转发用）；不配则转发接口报错 |
-| `ZB_API_PASSWORD` | 否 | `unset` | 同上，支持 `ZB_API_PASSWORD_FILE` |
+| `ZB_API_USER` | 否 | — | OpenAPI 账号（网关身份转发用）。**不配也能启动**：调用方自带 `ZBAPI-Token`/`session` 的转发照常可用；需要网关身份时返回 `500 config_error` |
+| `ZB_API_PASSWORD` | 否 | — | 同上，支持 `ZB_API_PASSWORD_FILE`；空白值视为未配置 |
 | `ZB_BIND` | 否 | `127.0.0.1:8099` | 监听地址；默认只回环 |
 | `ZB_STATE_DIR` | 否 | `./var` | 镜像目录 |
 | `ZB_HTTP_TIMEOUT_SECONDS` | 否 | `30` | 单次上游请求超时 |
@@ -46,7 +46,7 @@ cargo build --release
 | `ZB_SCHEME_IDS` | 否 | — | 显式方案 Id 列表，配置后不枚举 |
 | `ZB_FORWARD_CACHE_SECONDS` | 否 | `0` | 转发 GET 缓存 TTL；`0` 关闭 |
 | `ZB_FORWARD_CACHE_PATHS` | 否 | `/webapi/v3/` | 参与缓存的路径前缀（逗号分隔） |
-| `ZB_ACCESS_TOKEN` | 否 | — | 设置后所有接口要求 `Authorization: Bearer` |
+| `ZB_ACCESS_TOKEN` | 否 | — | 设置后除 `GET /healthz` 外所有接口要求 `Authorization: Bearer` |
 | `ZB_API_TOKEN_SECONDS` | 否 | `1800` | OpenAPI token 复用时长（到期主动续） |
 | `ZB_LOG_FORMAT` | 否 | `text` | `json` 输出结构化日志 |
 | `RUST_LOG` | 否 | `info,zhibang_bridge=debug` | 日志级别 |
@@ -108,13 +108,16 @@ nssm start ZhibangBridge
 curl -fsS localhost:8099/healthz
 ```
 
+`/healthz` **不需要 Bearer**：设了 `ZB_ACCESS_TOKEN` 也照常访问，方便探针与监控；其它路径仍按
+鉴权规则处理（`/healthz/`、`/healthzfoo` 之类未注册路径不享受豁免）。
+
 建议监控三件事：
 
 | 指标 | 取自 | 告警条件 |
 | --- | --- | --- |
 | 进程存活 | HTTP 200 | 连续 3 次失败 |
 | 会话状态 | `session.phase` | 持续 `failed`（不是 `expired`，后者会自动恢复） |
-| 镜像新鲜度 | `now - price_schemes.refreshed_at` | 超过 `2 × ZB_SCHEME_SYNC_SECONDS` 且 `last_error` 非空 |
+| 镜像新鲜度 | `now - price_schemes.refreshed_at` | 超过 `2 × ZB_SCHEME_SYNC_SECONDS`（镜像已冻结，通常是刷新一直失败；`last_error` 用于定位原因） |
 
 `price_schemes.count = 0` 通常意味着：还没刷新完（启动后几秒）、账号没有方案查看权限，或方案 Id 配错。
 
@@ -128,17 +131,21 @@ curl -fsS localhost:8099/healthz
 | --- | --- |
 | `bridge` | 启动、路由表、退出 |
 | `session` | 登录成功（含耗时）、失效、失败原因 |
-| `mirror` | 镜像刷新：scanned/schemes/skipped/failures/duration_ms |
+| `mirror` | 镜像刷新：scanned/parsed/schemes/skipped/failures/duration_ms；失败时有一行 `价格方案刷新失败，保留旧镜像` |
 | `http` | 每次转发的 method/path/status/upstream_ms/total_ms/cached/bytes |
 | `openapi` | token 刷新 |
 
 典型正常输出：
 
 ```text
+INFO bridge:  智邦接入网关已启动 version=0.1.0 bind=127.0.0.1:8099 base_url=http://192.168.2.49:2022 account=邓伊*** openapi_identity=true cache_ttl_s=0
 INFO session: 智邦会话登录成功 account=邓伊*** elapsed_ms=357
-INFO mirror:  价格方案镜像刷新完成 scanned=5 schemes=5 skipped=0 failures=0 duration_ms=946 reason=startup
+INFO mirror:  价格方案镜像刷新完成 scanned=5 parsed=5 schemes=5 skipped=0 failures=0 duration_ms=946 reason=startup
 INFO http:    转发完成 method=POST path=/sysa/mobilephone/... status=200 upstream_ms=120 total_ms=121 cached=false bytes=8421
 ```
+
+启动行的 `openapi_identity` 表示网关是否配了 OpenAPI 账号；为 `false` 时，不带调用方身份的转发
+会直接返回 `config_error`（见排障）。
 
 日志里**不会**出现口令、Cookie、token 原文；账号只显示前两个字加 `***`。
 
@@ -153,8 +160,12 @@ INFO http:    转发完成 method=POST path=/sysa/mobilephone/... status=200 ups
 | `effective_now=false` | `lookup` 返回 | 方案过期/未生效；这是数据问题不是网关问题 |
 | 镜像 `count` 少于智邦列表页 | `ZB_SCHEME_IDS` / `SCAN_MAX_ID` | Id 稀疏时显式指定 |
 | `last_error` 含"解析" | 日志 | 页面结构变了，按 RE 文档 §3.3 修解析器 |
+| 刷新 502，message 含"保留旧镜像" | 日志里失败样例 | 按样例里的方案 Id 用 `/v1/raw` 抓那一页核对；修复前镜像保持旧数据、`refreshed_at` 不前进 |
+| 刷新 502，message 含"没有解析到任何价格方案" | `ZB_SCHEME_IDS` / `SCAN_MAX_ID` | Id 配错或账号无方案权限；不要清空镜像 |
+| 启动日志 `openapi_identity=false` 或 500 `config_error` | `.env` | 补 `ZB_API_USER`/`ZB_API_PASSWORD`（或 `*_FILE`）后重启；也可让调用方自带身份转发 |
+| 500 `config_error`，但配置看着没问题 | 环境变量 | 检查是否空白值、是否写成了字面量 `unset`；`*_FILE` 内容是否为空 |
 | 转发 502 且 message 含"登录页" | `/v1/raw` | Web Cookie 失效但重登失败；先手动 `POST /v1/session/login` |
-| 转发 502 且 message 含"token" | 日志 | OpenAPI 账号没配或没权限 |
+| 转发 502 且 message 含"token" | 日志 | OpenAPI 账号权限不足（完全没配账号是 500 `config_error`，不是 502） |
 | 移动端返回"需要登录" | 日志 | 理论上会自动重试；连续出现说明 token 一拿到就失效（账号被踢） |
 
 应急手段：
@@ -169,6 +180,8 @@ INFO http:    转发完成 method=POST path=/sysa/mobilephone/... status=200 ups
 - 智邦账号用**专用只读账号**，不要复用管理员或真人账号（审计日志里能区分）；
 - 口令用 `*_FILE` 或 systemd `EnvironmentFile`（权限 600），不要写进命令行参数（`ps` 可见）；
 - 网关不做 TLS：跨机部署请放在内网，或前置反向代理终止 TLS；
+- `GET /healthz` 是唯一豁免 Bearer 的路径（精确匹配），它只暴露进程/会话/镜像的聚合状态，
+  不含口令、token、Cookie 原文；如果连这些元数据都不想外泄，用防火墙把 `/healthz` 限制到探针来源；
 - `/v1/raw` 只允许站内路径，但仍属于排障接口，对外暴露时应关掉（或至少要求 Bearer）；
 - 关闭智邦验证码会降低整台实例的登录安全性，属于业务决策；网关只记录该状态，不修改它。
 

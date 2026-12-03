@@ -165,9 +165,14 @@ PageInitParams[0]
 | `IsTax` | 是否含税 | |
 | `CustomerDimension` | 客户维度 | 2 = 指定客户 |
 | `LadderPrice` | 是否启用阶梯价 | 启用时本进程不计算 |
-| `EffectTime` | 有效期 | `"2026-12-03 13:14:49至2027-12-31 13:58:54"`，用"至"分隔 |
+| `EffectTime` | 有效期 | `"2026-12-03 13:14:49至2027-12-31 13:58:54"`，用"至"分隔；格式 `YYYY-MM-DD HH:MM:SS`（+08:00）；空串=不限；单边可只写一侧（`"起至"` / `"至止"`） |
 | `OrderIndex` | 重要指数 | 取价优先级 |
 | `CreatorName` / `InDate` / `Remark` / `Id` | 创建人/时间/备注/Id | |
+
+**EffectTime 解析是严格的**：空串/纯空白 = 不限（两侧都不限）；含"至"则两侧按 `%Y-%m-%d %H:%M:%S` 解析，
+某一侧为空表示该侧不限。以下情况一律视为**解析失败**（不是"不限"）：缺"至"分隔符、日期格式非法、
+"至"两侧都为空、字段整个缺失（说明页面结构变了）。解析失败会让整次刷新失败并保留旧镜像——
+所以升级智邦后必须抽查真实值的格式，见 §8。
 
 **客户表**（`headers[].dbname` → 值）：
 
@@ -294,5 +299,9 @@ def login(user, password):
 - [ ] `POST /v1/session/login` 成功，`phase=logged_in`
 - [ ] `POST /v1/price-schemes/refresh` 的 `schemes` 数量与智邦列表页一致
 - [ ] `GET /v1/price-schemes/{id}` 的 `effect_time`、`items[].unit_id`、`price` 与页面一致
+- [ ] 抽查 1–2 个真实方案页，确认 `EffectTime` 实值确为 `%Y-%m-%d %H:%M:%S至%Y-%m-%d %H:%M:%S`（或空串）；
+      格式变了就**不要**直接上严格解析——会全量刷新失败、镜像冻结，先按新格式改 `split_effect_time` 再合并
+- [ ] 枚举一个 `CustomerDimension != 2` 的方案（如全客户/按分类），记录其 `CustomerDimension` 与客户表行数；
+      当前取价只认 `==2`，这类方案不参与匹配（返回 `found:false`）
 - [ ] `POST /v1/mobile/salesmanage/product/billlist.asp` 返回 `body.source.table.rows`
 - [ ] `POST /v1/openapi/sales/contract/detail` 返回合同详情（用一张真实合同的 ord）

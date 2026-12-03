@@ -40,11 +40,11 @@
 | `unauthorized` | 401 | 缺少/错误的 Bearer Token | 检查 `ZB_ACCESS_TOKEN` 配置 |
 | `not_found` | 404 | 镜像里没有该方案 | 换成"按客户+商品+单位取价"，不要按 Id 猜 |
 | `upstream_error` | 502 | 智邦不可达、返回登录页、返回非 JSON | 可重试 1 次；持续失败查 [OPERATIONS.md](OPERATIONS.md#排障) |
-| `config_error` | 500 | 网关自身配置缺失（如未配 OpenAPI 账号） | 修配置后重启 |
+| `config_error` | 500 | 网关自身配置缺失：需要以网关身份访问智邦，但没配 `ZB_API_USER`/`ZB_API_PASSWORD`，调用方也没自带身份 | 按 `hint` 补齐网关 OpenAPI 账号后重启，或让调用方自带 `ZBAPI-Token`/`body.session` |
 
 ### 1.3 鉴权
 
-设置 `ZB_ACCESS_TOKEN` 后，除健康检查外所有接口都要求：
+设置 `ZB_ACCESS_TOKEN` 后，除 `GET /healthz` 外所有接口都要求：
 
 ```
 Authorization: Bearer <token>
@@ -74,6 +74,7 @@ Authorization: Bearer <token>
 | 带 `ZBAPI-Token` 头（OpenAPI） | 原样使用，只发一次 | `caller` |
 | body 里带非空 `session`（移动端） | 原样使用，只发一次 | `caller` |
 | 自带身份被智邦拒绝 | 原样返回错误，**不**替换成网关身份 | `caller` |
+| 不带身份，且网关没配 OpenAPI 账号 | 不访问智邦，直接返回 `500 config_error`，`hint` 说明怎么补配置 | — |
 
 沿用调用方身份的目的是保住智邦侧的审计归属：谁开的单就是谁。网关不会在调用方身份失效时
 偷偷换成自己的账号，因为那会让智邦合同显示成"网关账号开的单"。调用方要自己处理重登。
@@ -84,7 +85,9 @@ Authorization: Bearer <token>
 
 ### GET /healthz
 
-一次性拿到进程、会话、镜像、缓存状态，供监控和排障使用。
+一次性拿到进程、会话、镜像、缓存状态，供监控和排障使用。**不需要 Bearer**：即使设置了
+`ZB_ACCESS_TOKEN`，健康检查也始终可访问（只允许 `/healthz` 这一个精确路径，`/healthz/`、
+`/healthzfoo` 等未注册路径仍按鉴权规则处理）。
 
 ```bash
 curl -s localhost:8099/healthz | jq
@@ -246,6 +249,8 @@ curl -s localhost:8099/v1/price-schemes/7 | jq
 | `items[].price` | 实际取用价：销售单价非空用它，否则用建议售价；十进制字符串原样透传 |
 | `items[].units` | 商品可选单位（来自方案页单位列的下拉选项），用于前端选择单位 |
 | `items[].remark` | 方案行备注，如「10送2」 |
+| `effect_time` | 有效期原文（智邦本地时间），形如 `2026-12-03 13:14:49至2027-12-31 13:58:54`；空串表示不限 |
+| `effect_from`/`effect_to` | `effect_time` 按「至」拆出的起止时间；单边为空表示该侧不限。页面上的 `EffectTime` 缺失或格式不合法时，整次刷新失败而不是猜默认值 |
 
 ### GET /v1/price-schemes/lookup
 
@@ -301,13 +306,17 @@ curl -s 'localhost:8099/v1/price-schemes/lookup?customer_id=4787&product_id=2139
 1. 只考虑客户表里包含该 `customer_id` 的方案；
 2. 商品 Id 必须相等；`unit_id` 非 0 时单位 Id 必须相等（不做单位换算）；
 3. 排序键 =（是否在有效期内, 方案重要指数），**有效期内的方案优先**，其次重要指数大的优先；
-4. `effective_now=false` 表示命中的方案已过期或未生效——调用方应自行决定是拒绝还是回退到商品档案价。
+4. `effective_now=false` 表示命中的方案已过期或未生效——调用方应自行决定是拒绝还是回退到商品档案价；
+5. 有效期形如 `YYYY-MM-DD HH:MM:SS`（智邦本地时间，固定 +08:00）；起止都为空表示不限，只填一侧表示单边不限。**畸形有效期不会当成"不限"**：解析失败会让整次刷新失败（见「POST /v1/price-schemes/refresh」），已落盘的畸形值在取价时一律按"不在有效期内"处理。
+6. **已知限制**：当前只匹配「客户表里包含该客户」的方案，也就是 `customer_dimension == 2` 的按客户方案。其他维度（如全客户、按客户分类）**不参与取价**，会返回 `found: false`；主系统此时应按空结果回退档案价。
 
 `price_e4` 是万分之一元整数（`"53"` → `530000`），给需要整数运算的调用方；字符串解析失败时为 `null`。
 
 ### POST /v1/price-schemes/refresh
 
-立即同步一次镜像（不等定时器）。同步是**全量替换**：抓取成功才替换，抓取失败保留旧镜像并返回错误。
+立即同步一次镜像（不等定时器）。同步是**全有或全无**的：只有本次每个 Id 都抓取并解析成功、
+且至少解析出一个方案，才整体替换镜像；任一失败或 `parsed == 0` 就整次失败、保留旧镜像、
+不前进 `refreshed_at`，返回 `502 upstream_error`。
 
 ```bash
 curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
@@ -317,23 +326,44 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
 {
   "ok": true,
   "sync": {
+    "reason": "manual",
     "scanned": 5,
+    "parsed": 5,
     "schemes": 5,
     "skipped": 0,
     "failures": 0,
     "duration_ms": 946,
-    "refreshed_at": "2026-12-03T10:51:01.105672Z",
-    "reason": "manual"
+    "refreshed_at": "2026-12-03T10:51:01.105672Z"
+  }
+}
+```
+
+失败时（部分方案解析失败，或页面结构变化导致一个都没解析出来）：
+
+```json
+{
+  "ok": false,
+  "error": {
+    "code": "upstream_error",
+    "message": "本次刷新有 1 个方案抓取或解析失败（扫描 5，成功 4，跳过 0），保留旧镜像；失败样例：3: 方案 3 缺少 EffectTime 字段，页面结构可能已变化",
+    "hint": null
   }
 }
 ```
 
 | 字段 | 说明 |
 | --- | --- |
+| `reason` | `startup` / `interval` / `manual` |
 | `scanned` | 实际请求过的方案 Id 数（枚举范围或 `ZB_SCHEME_IDS`） |
-| `schemes` | 解析成功并写入镜像的方案数 |
+| `parsed` | **本次**成功解析的方案数，不是镜像总数 |
+| `schemes` | 替换后镜像里的方案总数（成功时等于 `parsed`） |
 | `skipped` | 返回页面过小/没有 `PageInitParams` 的 Id（多数是已删除的 Id） |
-| `failures` | 请求失败或解析失败的个数；>0 时本次不替换镜像（避免用残缺数据覆盖） |
+| `failures` | 请求失败或解析失败的 Id 数；>0 时整次失败，不替换镜像 |
+| `duration_ms` | 本次抓取 + 解析耗时 |
+| `refreshed_at` | 只在成功替换镜像时前进；失败时保留旧值 |
+
+失败时 `parsed=0` 或 `failures>0` 都不会用残缺数据覆盖旧镜像；错误文案带计数与失败样例，
+排障见 [OPERATIONS.md](OPERATIONS.md#排障)。
 
 ---
 
@@ -354,6 +384,8 @@ curl -s -X POST localhost:8099/v1/openapi/sales/contract/detail \
 - 方法、查询串、请求体、`Content-Type` 原样透传；
 - 响应状态码、`Content-Type`、响应体原样返回（不包 `ok` 信封）；
 - 请求头里已带 `ZBAPI-Token` 时按调用方身份转发（见 1.5），不会覆盖；
+- 调用方没带 token 时用网关账号；若网关也没配 `ZB_API_USER`/`ZB_API_PASSWORD`，直接返回
+  `500 config_error`（带可操作 `hint`），不会拿空账号去请求智邦；
 - 未带 token 且智邦返回「token无效」时自动重新登录并重试一次；
 - GET 且路径命中 `ZB_FORWARD_CACHE_PATHS` 时走 TTL 缓存，带 `x-bridge-cache`。
 
@@ -367,7 +399,8 @@ curl -s -X POST localhost:8099/v1/openapi/sales/contract/detail \
 与 OpenAPI 的区别：移动端用**请求体里的 `session` 字段**鉴权，不是请求头。
 
 - 请求体里 `session` 为空或缺失：网关填入自己的 token，失效自动重登并重试一次（`gateway` 身份）；
-- 请求体里 `session` 非空：原样透传，不做替换（`caller` 身份，主系统按用户会话调用的场景）。
+- 请求体里 `session` 非空：原样透传，不做替换（`caller` 身份，主系统按用户会话调用的场景）；
+- 请求体 `session` 为空/缺失、且网关没配 OpenAPI 账号时：返回 `500 config_error`，不访问智邦。
 
 ```bash
 curl -s -X POST localhost:8099/v1/mobile/salesmanage/product/billlist.asp \
