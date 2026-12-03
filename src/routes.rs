@@ -290,6 +290,11 @@ async fn forward_to(
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
     let payload = if body.is_empty() { None } else { Some(body) };
+    // 调用方自带智邦 token 时按调用方身份转发，保留智邦侧的审计归属。
+    let caller_token = headers
+        .get("zbapi-token")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
 
     let result = if mobile {
         state
@@ -299,7 +304,7 @@ async fn forward_to(
     } else {
         state
             .upstream
-            .openapi(method.clone(), &target, payload, content_type)
+            .openapi(method.clone(), &target, payload, content_type, caller_token)
             .await
     };
     match result {
@@ -312,6 +317,7 @@ async fn forward_to(
                 upstream_ms = response.upstream_ms,
                 total_ms = started.elapsed().as_millis() as u64,
                 cached = response.cached,
+                identity = response.identity,
                 bytes = response.body.len(),
                 "转发完成"
             );
@@ -327,6 +333,10 @@ async fn forward_to(
             out.headers_mut().insert(
                 "x-bridge-cache",
                 HeaderValue::from_static(if response.cached { "hit" } else { "miss" }),
+            );
+            out.headers_mut().insert(
+                "x-bridge-identity",
+                HeaderValue::from_static(response.identity),
             );
             Ok(out)
         }

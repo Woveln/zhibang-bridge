@@ -61,8 +61,22 @@ Authorization: Bearer <token>
 | --- | --- | --- |
 | `x-bridge-cache` | `hit` | 命中网关本地 TTL 缓存，未访问智邦 |
 | `x-bridge-cache` | `miss` | 访问了智邦（或该请求不可缓存） |
+| `x-bridge-identity` | `gateway` | 请求用的是网关自己维护的智邦账号 |
+| `x-bridge-identity` | `caller` | 请求沿用了调用方自带的智邦身份（token 或 session） |
 
-缓存只作用于 **GET + `ZB_FORWARD_CACHE_PATHS` 前缀命中** 的 OpenAPI 转发；移动端 POST 不缓存。
+缓存只作用于 **GET + `ZB_FORWARD_CACHE_PATHS` 前缀命中 + 未自带身份** 的 OpenAPI 转发；移动端 POST 不缓存。
+
+### 1.5 身份：沿用调用方，还是用网关账号
+
+| 调用方 | 网关行为 | `x-bridge-identity` |
+| --- | --- | --- |
+| 不带身份 | 用网关账号登录并注入 | `gateway` |
+| 带 `ZBAPI-Token` 头（OpenAPI） | 原样使用，只发一次 | `caller` |
+| body 里带非空 `session`（移动端） | 原样使用，只发一次 | `caller` |
+| 自带身份被智邦拒绝 | 原样返回错误，**不**替换成网关身份 | `caller` |
+
+沿用调用方身份的目的是保住智邦侧的审计归属：谁开的单就是谁。网关不会在调用方身份失效时
+偷偷换成自己的账号，因为那会让智邦合同显示成"网关账号开的单"。调用方要自己处理重登。
 
 ---
 
@@ -339,7 +353,8 @@ curl -s -X POST localhost:8099/v1/openapi/sales/contract/detail \
 
 - 方法、查询串、请求体、`Content-Type` 原样透传；
 - 响应状态码、`Content-Type`、响应体原样返回（不包 `ok` 信封）；
-- 智邦返回「token无效」时自动重新登录并重试一次；
+- 请求头里已带 `ZBAPI-Token` 时按调用方身份转发（见 1.5），不会覆盖；
+- 未带 token 且智邦返回「token无效」时自动重新登录并重试一次；
 - GET 且路径命中 `ZB_FORWARD_CACHE_PATHS` 时走 TTL 缓存，带 `x-bridge-cache`。
 
 **兼容别名**：`ANY /webapi/v3/{path}` 与上面完全等价。把主系统的 `ZHIBANG_URL` 指向网关后，
@@ -349,8 +364,10 @@ curl -s -X POST localhost:8099/v1/openapi/sales/contract/detail \
 
 目标：`{ZB_BASE_URL}/sysa/mobilephone/{path}`。智邦的商品、客户、合同列表都走这组接口。
 
-与 OpenAPI 的区别：移动端用**请求体里的 `session` 字段**鉴权，不是请求头。网关会把请求体
-JSON 里的 `session` 替换成自己维护的 token，调用方不需要（也不应该）自己管会话。
+与 OpenAPI 的区别：移动端用**请求体里的 `session` 字段**鉴权，不是请求头。
+
+- 请求体里 `session` 为空或缺失：网关填入自己的 token，失效自动重登并重试一次（`gateway` 身份）；
+- 请求体里 `session` 非空：原样透传，不做替换（`caller` 身份，主系统按用户会话调用的场景）。
 
 ```bash
 curl -s -X POST localhost:8099/v1/mobile/salesmanage/product/billlist.asp \

@@ -23,6 +23,8 @@
 
 1. **OpenAPI 转发**：`ANY /v1/openapi/{path}` → `{base}/webapi/v3/{path}`，自动注入 `ZBAPI-Token`，token 失效自动刷新并重试一次。
 2. **移动端转发**：`ANY /v1/mobile/{path}` → `{base}/sysa/mobilephone/{path}`，把请求体里的 `session` 换成网关维护的会话，失效自动重登。
+   调用方自带 `ZBAPI-Token`（OpenAPI）或非空 `session`（移动端）时按调用方身份转发，网关不覆盖、不代换身份，
+   响应头 `x-bridge-identity: caller|gateway` 标明本次用的是谁。
 3. **逆向接口本地实现**：价格方案列表/详情/按客户+商品+单位取价；方案镜像定时刷新、落盘、重启即用。
 4. **会话管理**：Web 账号密码登录（无验证码依赖）、Cookie 复用、失效自动重登；状态可查。
 5. **缓存**：转发层按路径前缀做 TTL 缓存；价格方案走整包镜像。

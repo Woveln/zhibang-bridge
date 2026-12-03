@@ -28,6 +28,8 @@ pub struct ForwardResponse {
     pub body: Bytes,
     pub cached: bool,
     pub upstream_ms: u64,
+    /// 本次请求用的是调用方身份（caller）还是网关自己的账号（gateway）。
+    pub identity: &'static str,
 }
 
 struct Token {
@@ -124,16 +126,21 @@ impl Upstream {
         Ok(format!("{}{}", self.cfg.base_url, path))
     }
 
-    /// OpenAPI 转发：注入 ZBAPI-Token，token 失效自动换一次。
+    /// OpenAPI 转发：优先沿用调用方自带 token，没有才注入本进程的 token。
+    ///
+    /// 自带 token 时只发一次、失败原样返回：换用网关身份会造成审计日志里"单据是别人开的"。
     pub async fn openapi(
         &self,
         method: Method,
         path_and_query: &str,
         body: Option<Bytes>,
         content_type: Option<String>,
+        caller_token: Option<String>,
     ) -> Result<ForwardResponse> {
+        let caller_token = caller_token.filter(|t| !t.trim().is_empty());
         let cache_key = format!("{method} {path_and_query}");
-        let cacheable = method == Method::GET && self.cfg.caches_path(path_and_query);
+        let cacheable =
+            caller_token.is_none() && method == Method::GET && self.cfg.caches_path(path_and_query);
 
         if cacheable {
             if let Some(hit) = self.cache.lock().await.get(&cache_key) {
@@ -145,8 +152,12 @@ impl Upstream {
         }
 
         let mut last_error = None;
-        for attempt in 0..2 {
-            let token = self.api_token(attempt > 0).await?;
+        let attempts = if caller_token.is_some() { 1 } else { 2 };
+        for attempt in 0..attempts {
+            let token = match &caller_token {
+                Some(token) => token.clone(),
+                None => self.api_token(attempt > 0).await?,
+            };
             let url = format!("{}{}", self.cfg.base_url, path_and_query);
             let started = Instant::now();
             let mut request = self
@@ -175,7 +186,7 @@ impl Upstream {
             let bytes = response.bytes().await.context("读取智邦响应失败")?;
             let upstream_ms = started.elapsed().as_millis() as u64;
 
-            if token_rejected(&bytes) {
+            if token_rejected(&bytes) && caller_token.is_none() {
                 *self.token.lock().await = None;
                 last_error = Some(anyhow!("智邦拒绝 OpenAPI token，已尝试重新登录"));
                 continue;
@@ -187,6 +198,11 @@ impl Upstream {
                 body: bytes,
                 cached: false,
                 upstream_ms,
+                identity: if caller_token.is_some() {
+                    "caller"
+                } else {
+                    "gateway"
+                },
             };
             if cacheable {
                 let ttl = self.cfg.forward_cache_ttl;
@@ -211,10 +227,18 @@ impl Upstream {
         body: Option<Bytes>,
         content_type: Option<String>,
     ) -> Result<ForwardResponse> {
+        // 调用方已经在 body 里带了非空 session，就沿用它，不要改成网关账号。
+        let caller_session = body_session(body.as_ref());
         let mut last_error = None;
-        for attempt in 0..2 {
-            let token = self.api_token(attempt > 0).await?;
-            let payload = inject_session(body.as_ref(), &token);
+        let attempts = if caller_session.is_some() { 1 } else { 2 };
+        for attempt in 0..attempts {
+            let payload = match &caller_session {
+                Some(_) => body.clone(),
+                None => {
+                    let token = self.api_token(attempt > 0).await?;
+                    inject_session(body.as_ref(), &token)
+                }
+            };
             let url = format!("{}{}", self.cfg.base_url, path_and_query);
             let started = Instant::now();
             let mut request = self
@@ -242,6 +266,17 @@ impl Upstream {
             let upstream_ms = started.elapsed().as_millis() as u64;
 
             if token_rejected(&bytes) || session_rejected(&bytes) {
+                if caller_session.is_some() {
+                    // 调用方会话失效由调用方负责重登，网关不替他换身份。
+                    return Ok(ForwardResponse {
+                        status,
+                        content_type,
+                        body: bytes,
+                        cached: false,
+                        upstream_ms,
+                        identity: "caller",
+                    });
+                }
                 *self.token.lock().await = None;
                 last_error = Some(anyhow!("智邦拒绝移动端会话，已尝试重新登录"));
                 continue;
@@ -252,6 +287,11 @@ impl Upstream {
                 body: bytes,
                 cached: false,
                 upstream_ms,
+                identity: if caller_session.is_some() {
+                    "caller"
+                } else {
+                    "gateway"
+                },
             });
         }
         Err(last_error.unwrap_or_else(|| anyhow!("移动端请求失败")))
@@ -319,6 +359,13 @@ impl Upstream {
 }
 
 /// 把调用方请求体里的 session 换成网关自己的会话；非 JSON 或非对象时原样透传。
+/// 读取请求体里已有的 session；空字符串视为未提供。
+fn body_session(body: Option<&Bytes>) -> Option<String> {
+    let value: Value = serde_json::from_slice(body?).ok()?;
+    let session = value.get("session")?.as_str()?.trim();
+    (!session.is_empty()).then(|| session.to_string())
+}
+
 fn inject_session(body: Option<&Bytes>, token: &str) -> Option<Bytes> {
     let body = body?;
     let Ok(mut value) = serde_json::from_slice::<Value>(body) else {
@@ -383,6 +430,17 @@ mod tests {
     #[test]
     fn missing_body_stays_missing() {
         assert!(inject_session(None, "fresh").is_none());
+    }
+
+    #[test]
+    fn reads_caller_session_only_when_non_empty() {
+        let body = Bytes::from_static(br#"{"session":"abc123"}"#);
+        assert_eq!(body_session(Some(&body)).as_deref(), Some("abc123"));
+        let blank = Bytes::from_static(br#"{"session":"  "}"#);
+        assert!(body_session(Some(&blank)).is_none());
+        let missing = Bytes::from_static(br#"{"cmdkey":"refresh"}"#);
+        assert!(body_session(Some(&missing)).is_none());
+        assert!(body_session(None).is_none());
     }
 
     #[test]
