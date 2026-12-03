@@ -1,0 +1,298 @@
+# 逆向笔记
+
+记录"智邦 ERP 没有公开接口、但我们确实需要"的那部分：**怎么发现、怎么验证、字段怎么映射、哪里容易踩坑**。
+
+> 约定：本文件只写结论和可复现步骤，不写任何真实账号口令。所有示例账号都用占位符。
+
+## 0. 适用实例
+
+| 项 | 值 |
+| --- | --- |
+| 地址 | `http://192.168.2.49:2022`（示例；其他实例把主机端口替换即可） |
+| 服务 | Microsoft-IIS/10.0 + ASP.NET（ASP + ashx 混合） |
+| 版本 | 登录页脚本带 `?ver=32.19.20261026.173608` |
+| 时区 | 服务器时间 = 北京时间（+08:00），有效期、创建时间都是本地时间字符串 |
+| 字符集 | 页面 UTF-8；登录参数用 JS `escape`（`\uXXXX` 形式） |
+
+升级后请重新验证：登录协议、方案详情页结构、移动端响应结构三处（见文末清单）。
+
+## 1. 智邦的三种"身份"
+
+同一台 ERP 上有三套互不相通的鉴权，混淆它们是最大的坑。
+
+| 身份 | 取得方式 | 用在哪 | 特征 |
+| --- | --- | --- | --- |
+| **Web Cookie** | 登录页两步 POST，得到 `ZBCCSN` | 逆向页面（价格方案、产品档案等 `SYSN/SYSA` 页面） | 绑浏览器外壳，裸导航可能被踢回登录页 |
+| **OpenAPI Token** | `POST /webapi/v3/ov1/login`，取 `header.session` | `/webapi/v3/*` 接口，放在 **`ZBAPI-Token` 请求头** | 48 位字符串，不需要验证码 |
+| **移动端 session** | 就是上面那个 OpenAPI Token | `/sysa/mobilephone/*`，放在 **请求体 `session` 字段** | 同一个值，换个位置用 |
+
+关键结论：
+
+- OpenAPI Token **不能**当 Web Cookie 用（`checkin2.asp` 会返回 `{result:41,message:"sign参数无效"}`）；
+- Web Cookie 也**不能**当 OpenAPI Token 用；
+- 但 OpenAPI Token 可以在移动端请求体里用——所以网关只需要维护两份凭据，不需要模拟浏览器。
+
+## 2. Web 登录协议
+
+### 2.1 两步
+
+```
+① POST {base}/sysn/view/init/login.ashx?jax=zb
+   Content-Type: application/x-www-form-urlencoded
+   body: __zbservices_endata=<编码串>
+   → {"result":0,"message":"<48 位 sign>"}
+
+② POST {base}/SYSA/checkin2.asp?dvn=<13 位毫秒时间戳>
+   Content-Type: application/x-www-form-urlencoded
+   body: sign=<上一步的 sign>&loginUrl=<urlencoded 登录页地址>&systemType=1&__ajaxsign=1
+   → {"result":0,"message":"SYSA端登录成功"}
+   响应头 Set-Cookie: ZBCCSN=...（可能还有 ASP.NET_SessionId）
+```
+
+- **不需要**先 GET 登录页预热 Cookie，裸 POST 两次即可；
+- 成功后把 `Set-Cookie` 里的 `name=value` 用 `; ` 拼起来就是后续请求的 `Cookie` 头；
+- `loginUrl` 必须是登录页地址且 `:` 被编码成 `%3A`（智邦前端就是这么发的）。
+
+### 2.2 `__zbservices_endata` 编码
+
+来自登录页引用的 `comm.js` 的 `app.ajax.encodeProc`，**不加密**，只是混淆：
+
+```text
+enc_value(v):
+    b = base64(utf8(v))                  # 标准 base64，带 = 填充
+    b = swap_adjacent(b)                 # s[0]<->s[1], s[2]<->s[3], ... 末尾落单不动
+    b = b.replace("==", "mss2gdhb", 1)   # 只替换第一处
+    b = b.replace("=",  "mssgdhb",  1)   # 只替换第一处
+    return rand_digit() + rand_digit() + "2TebEh4m6d7g9z" + b
+
+enc_body(pairs):
+    return pairs.map((k,v) => enc_value(k) + "\x02" + enc_value(v)).join("\x01")
+
+body: __zbservices_endata = urlencode(enc_body(pairs))
+```
+
+盐值固定为 `2TebEh4m6d7g9z`，前两位是随机数字（每次请求不同，服务端不校验）。
+
+**顺序不能错**：必须"先换位、再替换填充"。反过来写，服务端不报错，直接返回 4KB 登录页 HTML，
+看起来像"账号密码错误"，极难排查。
+
+### 2.3 参数表
+
+顺序无关，但字段必须齐（缺字段可能被当成旧版客户端）：
+
+| key | 值 | 说明 |
+| --- | --- | --- |
+| `usname` | JS escape 后的账号，如 `%u9093%u4F0A%u534E` | 中文必须 escape |
+| `password` | 明文 | 编码层不做加密 |
+| `remberus` | `1` | 记住账号 |
+| `remberps` | 空 | 记住密码 |
+| `yzmcode` | 空 | 验证码；实例关闭验证码时留空即可 |
+| `subsystemkey` | 空 | |
+| `subsystemuid` | `-1` | |
+| `jmgpwd` / `jmgguid` / `jmgmiyao` | 空 | 加密狗相关 |
+| `MACAddr` | 空 | |
+| `mobileloginkey` | 空 | |
+| `clientrndsign` | 16 位随机数字 | |
+| `loginUrl` | 登录页地址，`:` → `%3A` | |
+| `loginway` | `1` | |
+| `LangIndex` | `zh_cn` | |
+| `__msgid` | `DoLogin` | |
+| `__syscurr_cmd_text` | `%u767B%20%20%u5F55`（"登  录"） | |
+| `__ajaxsign` | `1` | |
+
+### 2.4 失败怎么判断
+
+- 响应首字符不是 `{`（通常是 `<`，返回登录页 HTML）→ **编码写错了**，不是账号问题；
+- `{"result":0,...}` → 成功；
+- `result` 非 0 → 账号/密码/验证码/锁定问题，看 `message`。
+
+登录失败次数过多会触发实例锁定（默认 5 次 / 10 分钟）——**调试编码时不要拿生产账号猛试**，
+先用一个错误账号确认"返回的是 JSON 还是 HTML"，能区分编码问题和凭据问题。
+
+### 2.5 验证码开关
+
+验证码是实例级开关，不是客户端能绕的：
+
+- 登录页内联 `PageInitParams[0].IsOpenVerifyCode`；
+- 开关位置：`系统设置 → 系统参数设置（/SYSN/view/comm/syssettings.ashx）→ 系统安全策略（/SYSN/view/settings/login/safesetting.ashx）`；
+- 表单项 `radio name=IsOpenVerifyCode`：**value=0 开启 / value=1 关闭**（与直觉相反）；
+- 关闭后 `yzmcode` 留空即可登录；回滚就是勾回"开启"；
+- 影响整台实例（所有终端），ERP 升级可能复位，升级后要复查：
+
+```bash
+curl -s 'http://<host>:<port>/sysn/view/init/login.ashx' | grep -o '"IsOpenVerifyCode":[a-z]*'
+```
+
+## 3. 价格方案
+
+### 3.1 为什么必须逆向
+
+- OpenAPI 230 个接口里没有任何"价格/方案/报价"端点；
+- 产品列表（billlist）只返回 `price2jy`（建议售价）与 `unitPrices`（**产品档案单位价**）；
+- 实测：给 billlist 传 `company=4787`（有专属价格方案的客户），返回的价格与 `company=0` 完全一致；
+  加 `quantity`、`isScheme`、`scheme`、`priceScheme`、`psid`、`priceType` 等参数都无效。
+
+结论：**价格方案只在销售单据内部生效，不进入商品接口**。要拿到它，只能读方案页面。
+
+### 3.2 方案详情页
+
+```
+GET {base}/SYSN/view/sales/ladderPrice/CustomerPriceSchemes.ashx?ord=<掩码>&view=details
+```
+
+- 掩码：`"PW2_" + base64(方案 Id 的十进制字符串倒序)`。例：Id=7 → `"7"` → `"7"` 倒序还是 `"7"` → `Nw==` → `PW2_Nw==`；Id=123 → `"321"` → `MzIx` → `PW2_MzIx`。
+- 有效页 42–44KB；无效 Id 返回 200 + 约 8.2KB 的"空壳"页面——**不能只看 HTTP 状态**。
+- 判据：页面里含 `PageInitParams[0]=` 且长度 > 20KB。
+
+页面数据在 `window.PageInitParams[0]=<JSON>;` 里。JSON 内可能有嵌套的 `__json:{...}` 字符串，
+所以**不能用正则截到分号**，要按花括号配平并在字符串状态里跳过 `\"` 与 `\\`（实现见 `schemes.rs::extract_page_params`）。
+
+### 3.3 结构
+
+```text
+PageInitParams[0]
+├── name: "价格方案"                     # 页面标题，不是方案主题
+├── groups[0].fields[]                  # 方案基本字段（{dbname,title,value}）
+├── groups[1].fields[0].listview        # 客户表 {headers[], rows[][]}
+└── groups[2].fields[0].listview        # 商品表 {headers[], rows[][]}
+```
+
+**方案字段**（按 `dbname` 取）：
+
+| dbname | 含义 | 备注 |
+| --- | --- | --- |
+| `Title` | 方案主题 | |
+| `IsTax` | 是否含税 | |
+| `CustomerDimension` | 客户维度 | 2 = 指定客户 |
+| `LadderPrice` | 是否启用阶梯价 | 启用时本进程不计算 |
+| `EffectTime` | 有效期 | `"2026-12-03 13:14:49至2027-12-31 13:58:54"`，用"至"分隔 |
+| `OrderIndex` | 重要指数 | 取价优先级 |
+| `CreatorName` / `InDate` / `Remark` / `Id` | 创建人/时间/备注/Id | |
+
+**客户表**（`headers[].dbname` → 值）：
+
+| dbname | 含义 |
+| --- | --- |
+| `CustomerId` | 客户 Id（与 billlist 的 `company` 同体系） |
+| `TelId` | `__json`，`links[0].title` 是客户名称 |
+| `Khid` | 客户编号，如 `KH001` |
+| `PersonName` | 联系人 |
+
+**商品表**：
+
+| dbname | 含义 | 备注 |
+| --- | --- | --- |
+| `ProductId` | 商品 Id（与 billlist 的 `ord` 同体系） | |
+| `Title` / `Order1` / `Type1` | 名称 / 编号 / 型号 | |
+| `Unit` | 单位 | `__json`：`fieldvalue` = 单位 Id；`source.options` = 可选单位列表 `[{n:"件",v:368},...]` |
+| `Pricejy` | 建议进价 | |
+| `PriceSj` | 建议售价 | 数字 |
+| `SalePriceFormula` | 销售单价 | 字符串，**可能为空串** |
+| `StairPriceJson` | 阶梯价原始数据 | 不解析 |
+| `Remark` | 行备注 | 如「10送2」「月返利5+陈列费5」 |
+
+**取价**：`SalePriceFormula` 非空用它，否则用 `PriceSj`。金额保留 6 位小数字符串（如 `"53.000000"`），
+网关原样透传并额外给万分之一元整数 `price_e4`。
+
+### 3.4 枚举方案 Id
+
+详情接口只能按 Id 取，没有"列出所有方案"的可用接口：
+
+- 列表页 `CustomerPriceSchemesList.ashx` 的 `PageInitParams` 只有表头，**rows 为空**（数据走二次 ajax，未逆向）；
+- 所以镜像靠枚举 `1..=ZB_SCHEME_SCAN_MAX_ID`，按"页面 > 20KB 且含 PageInitParams"判有效；
+- 方案 Id 稀疏或很大时，用 `ZB_SCHEME_IDS=3,4,5,6,7` 显式指定，避免无谓请求。
+
+实测：`1..15` 中有效为 3/4/5/6/7，其余 8.2KB 空壳。
+
+## 4. 移动端接口
+
+```
+POST {base}/sysa/mobilephone/salesmanage/product/billlist.asp
+Content-Type: application/json
+{"session":"<OpenAPI Token>","cmdkey":"refresh","datas":[{"id":"company","val":"4787"},...]}
+```
+
+- 响应是 `{"header":{...},"body":{"source":{"table":{"layout":...,"cols":[...],"rows":[...]}}}}`；
+  数据在 `body.source.table`，不是 `body.rows`；
+- 商品列表固定列：`ord, cpname, cpbh, cpxh, unit, unitname, price2jy, fenlei, url, btnurl, unitPrices, units, unitjb`；
+  `units` 是 `{单位Id: 单位名}`，`unitPrices` 是 `{单位Id: "价格字符串"}`，`unitjb` 是客户默认单位 Id；
+- **不要**把 `/webapi/v3/ov1/salesmanage/...` 当成移动端路径：那个路径返回空 body（content-length 0），
+  数据接口只有 `/sysa/mobilephone/...` 这一套。
+
+## 5. 经验与坑
+
+| 现象 | 原因 | 解法 |
+| --- | --- | --- |
+| 登录 POST 返回 4KB HTML | 编码顺序写反（先替换填充后换位） | 严格按 §2.2 |
+| `{"Code":400,"Msg":"token无效"}` | Token 放在 body 或用了 Cookie | Token 必须放 `ZBAPI-Token` 头 |
+| 移动端返回"需要登录" | 没传 `session` 或传了过期值 | 网关自动注入并重登 |
+| 方案详情返回 8KB | Id 无效（已删除或不存在） | 用页面大小 + PageInitParams 双判据 |
+| `PageInitParams` 解析出半个 JSON | 按分号截断 | 花括号配平 + 字符串状态机 |
+| 有效期判断总是 false | 用 UTC 和北京时间字符串比较 | 固定按 +08:00 解释 |
+| 合同单据价格对不上 | 方案价是"开单时"的价，历史合同不重算 | 以订单快照为准 |
+| 浏览器裸导航方案页被踢回登录 | 页面依赖 ERP 外壳会话 | 用网关的 Cookie 直接 GET，不走浏览器导航 |
+
+## 6. 未解问题
+
+1. **方案启用状态**：列表页 `IsOpen` 在表头里、数据行要二次 ajax，详情页没有该字段。目前镜像不区分停用方案。
+   规避：业务停用方案时直接改有效期，或提供 `ZB_SCHEME_IDS` 白名单。
+2. **阶梯价**：`LadderPrice=1` 时 `StairPriceJson` 的原样结构未验证；当前只透传不算价。
+3. **单位换算率**：方案行只有单位 Id，没有"1 件 = 多少包"。换算率在商品档案里（`/SYSA/product/content.asp`），
+   未纳入镜像；主系统如需换算要先自行取档案。
+4. **合同写入时的价格校验**：智邦是否用方案价校验合同行价格（而不是只做提示），未验证。
+   如果会校验，主系统提交的 `Price` 必须与方案价一致（含小数位）。
+5. **价格精度**：实例 `SysConfig` 中 `PriceBit.Sale=6`，合同明细显示 4 位小数。方案价是 6 位小数字符串，
+   主系统若只存"分"，会出现 0.0001 元级误差；建议按万分之一元（`price_e4`）存。
+
+## 7. 复现脚手架
+
+Python（无第三方依赖）最小复现，用于升级后快速回归：
+
+```python
+import base64, json, random, urllib.parse, urllib.request
+
+SALT = "2TebEh4m6d7g9z"
+BASE = "http://<host>:<port>"
+
+def swap(s):
+    out = list(s)
+    for i in range(0, len(out) - 1, 2):
+        out[i], out[i + 1] = out[i + 1], out[i]
+    return "".join(out)
+
+def enc_value(v):
+    b = base64.b64encode(v.encode()).decode()
+    b = swap(b).replace("==", "mss2gdhb", 1).replace("=", "mssgdhb", 1)
+    return f"{random.randint(0,9)}{random.randint(0,9)}{SALT}{b}"
+
+def enc_body(pairs):
+    return "\x01".join(enc_value(k) + "\x02" + enc_value(v) for k, v in pairs)
+
+def login(user, password):
+    body = urllib.parse.urlencode({"__zbservices_endata": enc_body([
+        ("usname", "".join(f"%u{ord(c):04X}" for c in user)),
+        ("password", password),
+        ("yzmcode", ""),
+        ("loginway", "1"),
+        ("LangIndex", "zh_cn"),
+        ("__msgid", "DoLogin"),
+        ("__ajaxsign", "1"),
+    ])}).encode()
+    req = urllib.request.Request(f"{BASE}/sysn/view/init/login.ashx?jax=zb", data=body)
+    req.add_header("Content-Type", "application/x-www-form-urlencoded")
+    text = urllib.request.urlopen(req).read().decode()
+    assert text.lstrip().startswith("{"), "编码写错了，服务端返回了登录页"
+    return json.loads(text)
+```
+
+页面抓取与方案解析建议直接用网关的 `/v1/raw?path=...` 和 `/v1/price-schemes/{id}`，
+避免再维护一份解析代码。
+
+## 8. 升级后回归清单
+
+- [ ] `GET /v1/raw?path=/sysn/view/init/login.ashx` 里 `IsOpenVerifyCode` 仍为 false（或改回手工验证码方案）
+- [ ] `POST /v1/session/login` 成功，`phase=logged_in`
+- [ ] `POST /v1/price-schemes/refresh` 的 `schemes` 数量与智邦列表页一致
+- [ ] `GET /v1/price-schemes/{id}` 的 `effect_time`、`items[].unit_id`、`price` 与页面一致
+- [ ] `POST /v1/mobile/salesmanage/product/billlist.asp` 返回 `body.source.table.rows`
+- [ ] `POST /v1/openapi/sales/contract/detail` 返回合同详情（用一张真实合同的 ord）

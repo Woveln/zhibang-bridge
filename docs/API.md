@@ -1,0 +1,449 @@
+# 接口契约
+
+本文件是 `zhibang-bridge` 对外承诺的稳定契约。主系统（`erp-sales-ordering`）只依赖这里的字段与语义；
+下游实现细节（智邦页面结构、登录编码）变化时，由本进程内部消化，不改这里。
+
+- 基地址：`http://127.0.0.1:8099`（默认只监听回环，见 [OPERATIONS.md](OPERATIONS.md)）
+- 传输：HTTP/1.1，请求与响应均为 `application/json; charset=utf-8`（转发与 `/v1/raw` 除外）
+- 金额：**一律整数分或万分之一元整数**，不使用浮点累加
+
+## 1. 通用约定
+
+### 1.1 响应信封
+
+成功：
+
+```json
+{ "ok": true, "...": "..." }
+```
+
+失败：
+
+```json
+{
+  "ok": false,
+  "error": {
+    "code": "upstream_error",
+    "message": "智邦返回登录页（HTTP 200）",
+    "hint": null
+  }
+}
+```
+
+`code` 是稳定枚举，调用方按它分支；`message` 是给人看的中文，可能随版本调整；`hint` 是可选的操作建议。
+
+### 1.2 错误码
+
+| code | HTTP | 含义 | 调用方建议 |
+| --- | --- | --- | --- |
+| `bad_request` | 400 | 参数缺失或格式错误 | 修正参数，不要重试 |
+| `unauthorized` | 401 | 缺少/错误的 Bearer Token | 检查 `ZB_ACCESS_TOKEN` 配置 |
+| `not_found` | 404 | 镜像里没有该方案 | 换成"按客户+商品+单位取价"，不要按 Id 猜 |
+| `upstream_error` | 502 | 智邦不可达、返回登录页、返回非 JSON | 可重试 1 次；持续失败查 [OPERATIONS.md](OPERATIONS.md#排障) |
+| `config_error` | 500 | 网关自身配置缺失（如未配 OpenAPI 账号） | 修配置后重启 |
+
+### 1.3 鉴权
+
+设置 `ZB_ACCESS_TOKEN` 后，除健康检查外所有接口都要求：
+
+```
+Authorization: Bearer <token>
+```
+
+未设置时不校验，只应配合 `ZB_BIND=127.0.0.1:...` 使用。网关**不**把调用方的凭据透传给智邦：
+智邦侧的账号密码只存在于网关进程环境里。
+
+### 1.4 缓存标记
+
+转发类接口会带响应头：
+
+| 头 | 值 | 含义 |
+| --- | --- | --- |
+| `x-bridge-cache` | `hit` | 命中网关本地 TTL 缓存，未访问智邦 |
+| `x-bridge-cache` | `miss` | 访问了智邦（或该请求不可缓存） |
+
+缓存只作用于 **GET + `ZB_FORWARD_CACHE_PATHS` 前缀命中** 的 OpenAPI 转发；移动端 POST 不缓存。
+
+---
+
+## 2. 健康与会话
+
+### GET /healthz
+
+一次性拿到进程、会话、镜像、缓存状态，供监控和排障使用。
+
+```bash
+curl -s localhost:8099/healthz | jq
+```
+
+```json
+{
+  "ok": true,
+  "service": "zhibang-bridge",
+  "version": "0.1.0",
+  "uptime_s": 18,
+  "base_url": "http://192.168.2.49:2022",
+  "session": {
+    "phase": "logged_in",
+    "account": "邓伊***",
+    "logged_in_at": "2026-12-03T10:51:00.517502Z",
+    "login_count": 1,
+    "relogin_count": 0,
+    "last_login_ms": 357,
+    "last_error": null
+  },
+  "price_schemes": {
+    "count": 5,
+    "refreshed_at": "2026-12-03T10:51:01.105672Z",
+    "last_error": null
+  },
+  "forward_cache": { "enabled": false, "ttl_s": 0, "hits": 0, "misses": 0, "entries": 0 }
+}
+```
+
+`session.phase` 取值：
+
+| phase | 含义 |
+| --- | --- |
+| `logged_out` | 还没登录过（进程刚启动） |
+| `logged_in` | 有可用 Cookie |
+| `expired` | 收到登录页/失效响应，已作废，下次调用会重登 |
+| `failed` | 登录失败，`last_error` 有原因（账号错、被锁定、网络不通） |
+
+### GET /v1/session
+
+只返回会话部分：
+
+```json
+{ "ok": true, "session": { "phase": "logged_in", "account": "邓伊***", "login_count": 1 } }
+```
+
+### POST /v1/session/login
+
+强制丢弃现有 Cookie 并立即重新登录，用于"改了密码/换账号/怀疑会话异常"后的即时生效（不必重启进程）。
+
+```bash
+curl -s -X POST localhost:8099/v1/session/login | jq
+```
+
+返回同 `GET /v1/session`。登录失败返回 502 + `upstream_error`，`session.last_error` 保留原因。
+
+---
+
+## 3. 价格方案（逆向接口，本地实现）
+
+价格方案是智邦销售单据内部的对象，OpenAPI 没有对应端点；本进程用 Web 会话读取方案详情页，
+解析成结构化数据落到本地镜像，再对外提供查询。**镜像不是实时价**：默认每 30 分钟刷新一次，
+`refreshed_at` 就是这批价格的采样时间。
+
+### GET /v1/price-schemes
+
+列出镜像里的所有方案（不含商品行，避免响应过大）。
+
+```bash
+curl -s localhost:8099/v1/price-schemes | jq
+```
+
+```json
+{
+  "ok": true,
+  "refreshed_at": "2026-12-03T10:51:01.105672Z",
+  "count": 5,
+  "schemes": [
+    {
+      "id": 7,
+      "title": "杭州三新冷冻姜建军",
+      "is_tax": true,
+      "customers": [
+        { "customer_id": 4787, "customer_name": "杭州三新冷冻姜建军", "customer_code": "KH001" }
+      ],
+      "items_count": 2,
+      "effect_from": "2026-12-03 13:14:49",
+      "effect_to": "2027-12-31 13:58:54",
+      "order_index": 1,
+      "refreshed_at": "2026-12-03T10:51:01.105672Z"
+    }
+  ]
+}
+```
+
+`effect_from`/`effect_to` 是**智邦本地时间（+08:00）字符串**，不是 RFC3339；`refreshed_at` 是 UTC。
+
+### GET /v1/price-schemes/{id}
+
+单个方案详情，含客户表与商品行（含单位）。`id` 是智邦方案 Id（数字）。
+
+```bash
+curl -s localhost:8099/v1/price-schemes/7 | jq
+```
+
+```json
+{
+  "ok": true,
+  "scheme": {
+    "id": 7,
+    "title": "杭州三新冷冻姜建军",
+    "is_tax": true,
+    "customer_dimension": 2,
+    "ladder_price": false,
+    "order_index": 1,
+    "creator": "超级管理员",
+    "created_at": "2026-12-03 13:59:05",
+    "remark": "",
+    "effect_time": "2026-12-03 13:14:49至2027-12-31 13:58:54",
+    "effect_from": "2026-12-03 13:14:49",
+    "effect_to": "2027-12-31 13:58:54",
+    "fetched_at": "2026-12-03T10:51:01.105672Z",
+    "customers": [
+      { "customer_id": 4787, "customer_name": "杭州三新冷冻姜建军", "customer_code": "KH001", "contact": "姜建军" }
+    ],
+    "items": [
+      {
+        "product_id": 2139,
+        "product_name": "原点荞麦窝窝头235g*20包",
+        "product_code": "3.01.001.0003",
+        "product_model": "235g*20包",
+        "unit_id": 368,
+        "unit_name": "件",
+        "units": [
+          { "unit_id": 368, "unit_name": "件" },
+          { "unit_id": 369, "unit_name": "包" }
+        ],
+        "price": "53",
+        "sale_price": "53",
+        "suggested_price": "53",
+        "purchase_price": "0",
+        "remark": "10送2"
+      }
+    ]
+  }
+}
+```
+
+字段语义：
+
+| 字段 | 说明 |
+| --- | --- |
+| `title` | 方案主题（智邦里就是客户名的情况很常见） |
+| `customer_dimension` | 客户维度原始枚举值，镜像不改写 |
+| `ladder_price` | 是否启用阶梯价；启用时本进程**不**做阶梯计算，只保留原始数据 |
+| `order_index` | 方案重要指数，取价时数值大的优先 |
+| `items[].unit_id` | 该行价格绑定的单位 Id；同一商品不同单位是不同行 |
+| `items[].price` | 实际取用价：销售单价非空用它，否则用建议售价；十进制字符串原样透传 |
+| `items[].units` | 商品可选单位（来自方案页单位列的下拉选项），用于前端选择单位 |
+| `items[].remark` | 方案行备注，如「10送2」 |
+
+### GET /v1/price-schemes/lookup
+
+按「客户 + 商品 + 单位」取价，主系统开单时调用这个。
+
+| 参数 | 必填 | 说明 |
+| --- | --- | --- |
+| `customer_id` | 是 | 智邦客户 Id（与 billlist 的 `company` 同体系） |
+| `product_id` | 是 | 智邦商品 Id（与 billlist 的 `ord` 同体系） |
+| `unit_id` | 否 | 智邦单位 Id；省略或 0 表示不限单位，命中后返回该行实际单位 |
+
+```bash
+curl -s 'localhost:8099/v1/price-schemes/lookup?customer_id=4787&product_id=2139&unit_id=368' | jq
+```
+
+```json
+{
+  "ok": true,
+  "lookup": {
+    "found": true,
+    "customer_id": 4787,
+    "product_id": 2139,
+    "unit_id": 368,
+    "unit_name": "件",
+    "price": "53",
+    "price_e4": 530000,
+    "scheme_id": 7,
+    "scheme_title": "杭州三新冷冻姜建军",
+    "effect_from": "2026-12-03 13:14:49",
+    "effect_to": "2027-12-31 13:58:54",
+    "effective_now": true,
+    "source": "scheme",
+    "refreshed_at": "2026-12-03T10:51:01.105672Z"
+  }
+}
+```
+
+未命中（该客户没有这个商品的方案价）：
+
+```json
+{
+  "ok": true,
+  "lookup": {
+    "found": false, "customer_id": 4787, "product_id": 2139, "unit_id": 369,
+    "price": null, "price_e4": null, "scheme_id": null, "effective_now": false,
+    "source": "scheme", "refreshed_at": "2026-12-03T10:51:01.105672Z"
+  }
+}
+```
+
+**取价规则**（实现见 `src/schemes.rs` 的 `Mirror::lookup`）：
+
+1. 只考虑客户表里包含该 `customer_id` 的方案；
+2. 商品 Id 必须相等；`unit_id` 非 0 时单位 Id 必须相等（不做单位换算）；
+3. 排序键 =（是否在有效期内, 方案重要指数），**有效期内的方案优先**，其次重要指数大的优先；
+4. `effective_now=false` 表示命中的方案已过期或未生效——调用方应自行决定是拒绝还是回退到商品档案价。
+
+`price_e4` 是万分之一元整数（`"53"` → `530000`），给需要整数运算的调用方；字符串解析失败时为 `null`。
+
+### POST /v1/price-schemes/refresh
+
+立即同步一次镜像（不等定时器）。同步是**全量替换**：抓取成功才替换，抓取失败保留旧镜像并返回错误。
+
+```bash
+curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
+```
+
+```json
+{
+  "ok": true,
+  "sync": {
+    "scanned": 5,
+    "schemes": 5,
+    "skipped": 0,
+    "failures": 0,
+    "duration_ms": 946,
+    "refreshed_at": "2026-12-03T10:51:01.105672Z",
+    "reason": "manual"
+  }
+}
+```
+
+| 字段 | 说明 |
+| --- | --- |
+| `scanned` | 实际请求过的方案 Id 数（枚举范围或 `ZB_SCHEME_IDS`） |
+| `schemes` | 解析成功并写入镜像的方案数 |
+| `skipped` | 返回页面过小/没有 `PageInitParams` 的 Id（多数是已删除的 Id） |
+| `failures` | 请求失败或解析失败的个数；>0 时本次不替换镜像（避免用残缺数据覆盖） |
+
+---
+
+## 4. 转发（智邦已有接口）
+
+网关不重新发明智邦接口。调用方把原来的路径换成网关前缀即可，网关负责鉴权注入、失效重登、缓存与日志。
+
+### 4.1 OpenAPI：ANY /v1/openapi/{path}
+
+目标：`{ZB_BASE_URL}/webapi/v3/{path}`，注入 `ZBAPI-Token` 头（网关自己登录取 token）。
+
+```bash
+curl -s -X POST localhost:8099/v1/openapi/sales/contract/detail \
+  -H 'Content-Type: application/json' \
+  -d '{"ord": 123456}'
+```
+
+- 方法、查询串、请求体、`Content-Type` 原样透传；
+- 响应状态码、`Content-Type`、响应体原样返回（不包 `ok` 信封）；
+- 智邦返回「token无效」时自动重新登录并重试一次；
+- GET 且路径命中 `ZB_FORWARD_CACHE_PATHS` 时走 TTL 缓存，带 `x-bridge-cache`。
+
+**兼容别名**：`ANY /webapi/v3/{path}` 与上面完全等价。把主系统的 `ZHIBANG_URL` 指向网关后，
+原有 `/webapi/v3/...` 调用不需要改路径。
+
+### 4.2 移动端：ANY /v1/mobile/{path}
+
+目标：`{ZB_BASE_URL}/sysa/mobilephone/{path}`。智邦的商品、客户、合同列表都走这组接口。
+
+与 OpenAPI 的区别：移动端用**请求体里的 `session` 字段**鉴权，不是请求头。网关会把请求体
+JSON 里的 `session` 替换成自己维护的 token，调用方不需要（也不应该）自己管会话。
+
+```bash
+curl -s -X POST localhost:8099/v1/mobile/salesmanage/product/billlist.asp \
+  -H 'Content-Type: application/json' \
+  -d '{
+        "session": "ignored",
+        "cmdkey": "refresh",
+        "datas": [
+          {"id": "company", "val": "4787"},
+          {"id": "pagesize", "val": 10},
+          {"id": "pageindex", "val": 1}
+        ]
+      }'
+```
+
+- 请求体不是 JSON 对象时原样透传（不注入 session）；
+- 智邦返回「需要登录 / 会话已失效」时自动重登并重试一次；
+- 响应体原样返回（移动端响应结构是 `{"header":...,"body":{"source":{"table":...}}}`）。
+
+**兼容别名**：`ANY /sysa/mobilephone/{path}` 等价。
+
+### 4.3 逆向排障：GET /v1/raw?path=/SYSN/...
+
+原样返回一个 Web 页面的文本，只用于确认"页面结构变了"这类问题。不带任何解析，也不触发重登判断
+（可以专门抓登录页看验证码开关状态）。
+
+```bash
+curl -s 'localhost:8099/v1/raw?path=/sysn/view/init/login.ashx' | grep -o '"IsOpenVerifyCode":[a-z]*'
+```
+
+限制：`path` 必须是站内绝对路径（以 `/` 开头且不含 `://`），防止被当成开放代理。
+
+---
+
+## 5. 主系统接入对照表
+
+原 `erp-sales-ordering` 的调用与网关路径的对应关系：
+
+| 原调用 | 网关路径 | 说明 |
+| --- | --- | --- |
+| `{ZHIBANG}/sysa/mobilephone/...` | `{GATEWAY}/sysa/mobilephone/...` | 路径不变（兼容别名），请求体里的 session 随便填 |
+| `{ZHIBANG}/webapi/v3/...` | `{GATEWAY}/webapi/v3/...` | 路径不变（兼容别名） |
+| `{ZHIBANG}/webapi/v3/ov1/login` | 不需要 | 网关自己登录，主系统不再持有智邦会话 |
+| 取价 | `{GATEWAY}/v1/price-schemes/lookup` | 新接口；未命中时回退到 `unitPrices` |
+
+建议接入顺序：
+
+1. 先把 `ZHIBANG_URL` 指向网关（完全透传，行为不变）；
+2. 再把取价切到 `/v1/price-schemes/lookup`；
+3. 最后删掉主系统里的智邦登录与会话缓存代码。
+
+### Rust 调用示例
+
+```rust
+#[derive(serde::Deserialize)]
+struct Envelope<T> { ok: bool, lookup: Option<T> }
+
+#[derive(serde::Deserialize)]
+struct Lookup {
+    found: bool,
+    price_e4: Option<i64>,
+    unit_id: u64,
+    unit_name: Option<String>,
+    effective_now: bool,
+}
+
+async fn price(
+    http: &reqwest::Client,
+    gateway: &str,
+    customer_id: u64,
+    product_id: u64,
+    unit_id: u64,
+) -> anyhow::Result<Option<Lookup>> {
+    let value: Envelope<Lookup> = http
+        .get(format!("{gateway}/v1/price-schemes/lookup"))
+        .query(&[
+            ("customer_id", customer_id.to_string()),
+            ("product_id", product_id.to_string()),
+            ("unit_id", unit_id.to_string()),
+        ])
+        .send()
+        .await?
+        .json()
+        .await?;
+    Ok(value.lookup.filter(|l| l.found && l.effective_now))
+}
+```
+
+---
+
+## 6. 兼容性承诺
+
+- `/v1/*` 下的字段**只增不改**：新增字段不视为破坏性变更；删除或改语义需要主系统同步升级并记进本文件。
+- 转发接口（`/v1/openapi`、`/v1/mobile`、兼容别名）的响应体是智邦原文，网关不承诺其结构——但也不改写。
+- 错误码是稳定枚举；新增错误码会在本文件登记。
+- 镜像文件格式（`price-schemes.json`）属于内部实现，可以随版本变化；升级不要求清空它，反序列化失败会自动从空镜像重建。
