@@ -28,7 +28,10 @@
     }
   },
   "frozenRequest": null,
-  "lease": null,
+  "lease": {
+    "ownerInstanceId": "executor-instance-a2c3778c-8841-4fed-a1e6-dc71a1d12107",
+    "expiresAt": "2026-12-03T16:41:24.892Z"
+  },
   "completion": "accepted",
   "stamp": {
     "taskVersion": 1,
@@ -46,10 +49,10 @@
     "nativeRef": null,
     "branchRef": null
   },
-  "state": "planned",
-  "attempts": 0,
+  "state": "in_flight",
+  "attempts": 1,
   "receipt": null,
   "owner": "local-operator",
   "createdAt": "2026-12-03T16:40:24.586Z",
-  "updatedAt": "2026-12-03T16:40:24.586Z"
+  "updatedAt": "2026-12-03T16:40:24.892Z"
 }
