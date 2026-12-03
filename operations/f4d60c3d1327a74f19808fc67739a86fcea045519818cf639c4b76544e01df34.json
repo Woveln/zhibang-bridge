@@ -1,0 +1,55 @@
+{
+  "operationId": "native-issue-998f18a7142420643841e47bc1d109a2220da3c60f80c2ca9136d9c124afb61b",
+  "requestDigest": "e8f6f7b65de21c5597f58f8759c49cdcfedcb84900b0716701c1c7efdd22945e",
+  "requestId": "smoke-20261204",
+  "action": {
+    "actionId": "native-issue-998f18a7142420643841e47bc1d109a2220da3c60f80c2ca9136d9c124afb61b",
+    "kind": "create_native_issue",
+    "stamp": {
+      "taskVersion": 1,
+      "requirementsVersion": 1,
+      "feedbackVersion": 0,
+      "configRevision": 0,
+      "designHash": null,
+      "revisionId": null,
+      "head": null,
+      "targetRef": "refs/heads/main",
+      "baseOid": "d9f358ca1e9a021e0dd4143fca52426878555785"
+    },
+    "payload": {
+      "project": {
+        "type": "forgejo",
+        "instance": "https://forgejo.oveln.icu:6080",
+        "project": "oveln/zhibang-bridge"
+      },
+      "title": "ov-taskflow 配置验证（可关闭）",
+      "body": "由 ov-taskflow init --backend forgejo 后的连通性冒烟创建，验证 issue/任务映射后即可关闭。",
+      "marker": "0b5213b7c1b3783e934ad1193a36f8bbd1f315b70d04321af0d331d601291055"
+    }
+  },
+  "frozenRequest": null,
+  "lease": null,
+  "completion": "accepted",
+  "stamp": {
+    "taskVersion": 1,
+    "requirementsVersion": 1,
+    "feedbackVersion": 0,
+    "configRevision": 0,
+    "designHash": null,
+    "revisionId": null,
+    "head": null,
+    "targetRef": "refs/heads/main",
+    "baseOid": "d9f358ca1e9a021e0dd4143fca52426878555785"
+  },
+  "target": {
+    "kind": "task",
+    "nativeRef": null,
+    "branchRef": null
+  },
+  "state": "planned",
+  "attempts": 0,
+  "receipt": null,
+  "owner": "local-operator",
+  "createdAt": "2026-12-03T16:40:24.586Z",
+  "updatedAt": "2026-12-03T16:40:24.586Z"
+}
