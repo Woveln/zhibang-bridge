@@ -260,18 +260,77 @@ fn within(scheme: &Scheme, now: chrono::NaiveDateTime) -> bool {
     within_bounds(&scheme.effect_from, &scheme.effect_to, now)
 }
 
+/// 有效期时间串的格式：智邦 ERP 本地时间，精确到秒。
+const EFFECT_TIME_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
+
+/// 解析单个边界：None / 空串 = 不限；其余必须能解析，否则视为畸形。
+fn bound(raw: &Option<String>) -> std::result::Result<Option<chrono::NaiveDateTime>, ()> {
+    match raw.as_deref().map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(s) => chrono::NaiveDateTime::parse_from_str(s, EFFECT_TIME_FORMAT)
+            .map(Some)
+            .map_err(|_| ()),
+    }
+}
+
+/// 有效期判定。任一边界畸形都返回 false（不生效），绝不把畸形值当成“不限”。
 fn within_bounds(
     effect_from: &Option<String>,
     effect_to: &Option<String>,
     now: chrono::NaiveDateTime,
 ) -> bool {
-    let parse = |s: &Option<String>| {
-        s.as_deref()
-            .and_then(|s| chrono::NaiveDateTime::parse_from_str(s.trim(), "%Y-%m-%d %H:%M:%S").ok())
+    let (Ok(from), Ok(to)) = (bound(effect_from), bound(effect_to)) else {
+        return false;
     };
-    let from = parse(effect_from);
-    let to = parse(effect_to);
     from.is_none_or(|f| now >= f) && to.is_none_or(|t| now <= t)
+}
+
+/// 单次刷新第一阶段的结果：抓到什么、跳过了什么、失败了什么。
+struct Collected {
+    /// 本次枚举的 Id 数
+    scanned: usize,
+    /// 本次成功解析的方案
+    schemes: Vec<Scheme>,
+    /// 无效空壳 Id 数（页面过小 / 没有 PageInitParams）
+    skipped: usize,
+    /// 抓取或解析失败的 Id 数
+    failures: usize,
+    /// 失败样例（最多 FAILURE_SAMPLES 条），用于日志与错误文案
+    failure_samples: Vec<String>,
+}
+
+/// 错误文案里保留的失败样例条数
+const FAILURE_SAMPLES: usize = 5;
+
+/// 全有或全无：有失败或一个方案都没解析到，就整次失败、保留旧镜像；
+/// 错误文案里的失败样例最多 `FAILURE_SAMPLES` 条。
+fn refresh_verdict(collected: &Collected) -> std::result::Result<(), String> {
+    if collected.failures > 0 {
+        let mut message = format!(
+            "本次刷新有 {} 个方案抓取或解析失败（扫描 {}，成功 {}，跳过 {}），保留旧镜像",
+            collected.failures,
+            collected.scanned,
+            collected.schemes.len(),
+            collected.skipped
+        );
+        if !collected.failure_samples.is_empty() {
+            let samples: Vec<&str> = collected
+                .failure_samples
+                .iter()
+                .take(FAILURE_SAMPLES)
+                .map(String::as_str)
+                .collect();
+            message.push_str(&format!("；失败样例：{}", samples.join("；")));
+        }
+        return Err(message);
+    }
+    if collected.schemes.is_empty() {
+        return Err(format!(
+            "本次刷新没有解析到任何价格方案（扫描 {}，失败 {}），保留旧镜像",
+            collected.scanned, collected.failures
+        ));
+    }
+    Ok(())
 }
 
 pub struct Syncer {
@@ -293,26 +352,36 @@ impl Syncer {
         &self.mirror
     }
 
+    /// 刷新镜像：先完整抓取解析，再一次性替换。任一步失败都不动旧镜像。
     pub async fn refresh(&self, reason: &str) -> Result<SyncSummary> {
         let started = Instant::now();
+        let collected = self.collect().await;
+        self.commit(reason, collected, started).await
+    }
+
+    /// 第一阶段：枚举、抓取、解析。只读上游，不触碰镜像与状态文件。
+    async fn collect(&self) -> Collected {
         let ids: Vec<u32> = match &self.cfg.scheme_ids {
             Some(ids) => ids.clone(),
             None => (1..=self.cfg.scheme_scan_max_id).collect(),
         };
-        let scanned = ids.len();
-        let mut schemes = Vec::new();
-        let mut failures = 0usize;
-        let mut skipped = 0usize;
+        let mut collected = Collected {
+            scanned: ids.len(),
+            schemes: Vec::new(),
+            skipped: 0,
+            failures: 0,
+            failure_samples: Vec::new(),
+        };
 
         for id in ids {
             let path = format!(
                 "/SYSN/view/sales/ladderPrice/CustomerPriceSchemes.ashx?ord={}&view=details",
                 encode_mask(&crypto::mask_ord(id as u64))
             );
-            match self.upstream.web_get(&path).await {
+            let reason = match self.upstream.web_get(&path).await {
                 Ok(page) => {
                     if page.body.len() < 20_000 || !page.body.contains("PageInitParams") {
-                        skipped += 1;
+                        collected.skipped += 1;
                         tracing::debug!(target: "mirror", id, bytes = page.body.len(), "跳过无效方案 Id");
                         continue;
                     }
@@ -326,49 +395,74 @@ impl Syncer {
                                 items = scheme.items.len(),
                                 "解析价格方案"
                             );
-                            schemes.push(scheme);
+                            collected.schemes.push(scheme);
+                            continue;
                         }
-                        Err(err) => {
-                            failures += 1;
-                            tracing::warn!(target: "mirror", id, error = %format!("{err:#}"), "解析价格方案失败");
-                        }
+                        Err(err) => format!("{err:#}"),
                     }
                 }
-                Err(err) => {
-                    failures += 1;
-                    tracing::warn!(target: "mirror", id, error = %format!("{err:#}"), "抓取价格方案失败");
-                }
+                Err(err) => format!("{err:#}"),
+            };
+            collected.failures += 1;
+            tracing::warn!(target: "mirror", id, error = %reason, "价格方案抓取或解析失败");
+            if collected.failure_samples.len() < FAILURE_SAMPLES {
+                collected.failure_samples.push(format!("{id}: {reason}"));
             }
         }
+        collected
+    }
 
-        if schemes.is_empty() {
-            let message = format!(
-                "本次刷新没有解析到任何价格方案（扫描 {scanned} 个 Id，失败 {failures}），保留旧镜像"
-            );
+    /// 第二阶段：判定、落盘。判定失败时写 last_error 并保留旧镜像。
+    async fn commit(
+        &self,
+        reason: &str,
+        collected: Collected,
+        started: Instant,
+    ) -> Result<SyncSummary> {
+        if let Err(message) = refresh_verdict(&collected) {
             *self.mirror.last_error.write().await = Some(message.clone());
+            tracing::error!(
+                target: "mirror",
+                reason = %reason,
+                error = %message,
+                "价格方案刷新失败，保留旧镜像"
+            );
             bail!(message);
         }
 
+        let parsed = collected.schemes.len();
+        let mut schemes = collected.schemes;
         schemes.sort_by_key(|a| a.id);
         let refreshed_at = Utc::now();
         for scheme in &mut schemes {
             scheme.fetched_at = Some(refreshed_at);
         }
-        self.mirror.replace(schemes, refreshed_at).await?;
+        if let Err(err) = self.mirror.replace(schemes, refreshed_at).await {
+            let message = format!("价格方案镜像写入失败，保留旧镜像：{err:#}");
+            *self.mirror.last_error.write().await = Some(message.clone());
+            tracing::error!(
+                target: "mirror",
+                reason = %reason,
+                error = %format!("{err:#}"),
+                "价格方案镜像写入失败，保留旧镜像"
+            );
+            bail!(message);
+        }
 
         let summary = SyncSummary {
             reason: reason.to_string(),
-            scanned,
-            parsed: self.mirror.snapshot().await.schemes.len(),
-            skipped,
-            failures,
-            schemes: self.mirror.snapshot().await.schemes.len(),
+            scanned: collected.scanned,
+            parsed,
+            skipped: collected.skipped,
+            failures: collected.failures,
+            schemes: parsed,
             duration_ms: started.elapsed().as_millis() as u64,
             refreshed_at,
         };
         tracing::info!(
             target: "mirror",
             scanned = summary.scanned,
+            parsed = summary.parsed,
             schemes = summary.schemes,
             skipped = summary.skipped,
             failures = summary.failures,
@@ -404,8 +498,12 @@ pub fn parse_scheme(html: &str, requested_id: u64) -> Result<Scheme> {
     let id = text(&fields, "Id")
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(requested_id);
+    if !fields.contains_key("EffectTime") {
+        bail!("方案 {id} 缺少 EffectTime 字段，页面结构可能已变化");
+    }
     let effect_time = text(&fields, "EffectTime").unwrap_or_default();
-    let (effect_from, effect_to) = split_effect_time(&effect_time);
+    let (effect_from, effect_to) = split_effect_time(&effect_time)
+        .with_context(|| format!("方案 {id} 的有效期无法解析，原始值 {effect_time:?}"))?;
 
     let customers = groups
         .get(1)
@@ -660,12 +758,38 @@ fn non_empty(value: String) -> Option<String> {
     }
 }
 
-fn split_effect_time(raw: &str) -> (Option<String>, Option<String>) {
-    if let Some((from, to)) = raw.split_once('至') {
-        (non_empty(from.to_string()), non_empty(to.to_string()))
-    } else {
-        (None, None)
+fn parse_bound(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    chrono::NaiveDateTime::parse_from_str(trimmed, EFFECT_TIME_FORMAT)
+        .with_context(|| format!("有效期时间必须形如 YYYY-MM-DD HH:MM:SS，实际为 {trimmed:?}"))?;
+    Ok(trimmed.to_string())
+}
+
+/// ""/"   " 表示不限；"<起>至<止>"、"<起>至"、"至<止>" 是合法窗口；
+/// 缺“至”、日期非法、两侧都空都算解析失败。
+fn split_effect_time(raw: &str) -> Result<(Option<String>, Option<String>)> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok((None, None));
     }
+    let Some((from, to)) = raw.split_once('至') else {
+        bail!("EffectTime 缺少「至」分隔符：{raw:?}");
+    };
+    let (from, to) = (from.trim(), to.trim());
+    if from.is_empty() && to.is_empty() {
+        bail!("EffectTime 两侧都为空：{raw:?}");
+    }
+    let from = if from.is_empty() {
+        None
+    } else {
+        Some(parse_bound(from)?)
+    };
+    let to = if to.is_empty() {
+        None
+    } else {
+        Some(parse_bound(to)?)
+    };
+    Ok((from, to))
 }
 
 /// 十进制定价字符串 → 万分之一元整数（四舍五入）。
@@ -756,9 +880,94 @@ mod tests {
 
     #[test]
     fn splits_effect_time() {
-        let (from, to) = split_effect_time("2026-12-03 13:14:49至2027-12-31 13:58:54");
+        let (from, to) = split_effect_time("2026-12-03 13:14:49至2027-12-31 13:58:54").unwrap();
         assert_eq!(from.as_deref(), Some("2026-12-03 13:14:49"));
         assert_eq!(to.as_deref(), Some("2027-12-31 13:58:54"));
+    }
+
+    #[test]
+    fn split_effect_time_empty_means_unbounded() {
+        assert_eq!(split_effect_time("").unwrap(), (None, None));
+        assert_eq!(split_effect_time("   ").unwrap(), (None, None));
+    }
+
+    #[test]
+    fn split_effect_time_accepts_single_bound() {
+        let (from, to) = split_effect_time("2026-12-03 13:14:49至").unwrap();
+        assert_eq!(from.as_deref(), Some("2026-12-03 13:14:49"));
+        assert_eq!(to, None);
+
+        let (from, to) = split_effect_time("  至2027-12-31 13:58:54 ").unwrap();
+        assert_eq!(from, None);
+        assert_eq!(to.as_deref(), Some("2027-12-31 13:58:54"));
+    }
+
+    #[test]
+    fn split_effect_time_rejects_missing_separator() {
+        let err = split_effect_time("2026-12-03 13:14:49").unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains('至'), "错误必须指出缺少分隔符: {message}");
+    }
+
+    #[test]
+    fn split_effect_time_rejects_malformed_date() {
+        let err = split_effect_time("2026/12/03 13:14:49至2027-12-31 13:58:54").unwrap_err();
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("2026/12/03 13:14:49"),
+            "错误必须带原始值: {message}"
+        );
+    }
+
+    #[test]
+    fn split_effect_time_rejects_both_sides_empty() {
+        assert!(split_effect_time("至").is_err());
+        assert!(split_effect_time("  至  ").is_err());
+    }
+
+    #[test]
+    fn within_bounds_treats_malformed_bounds_as_inactive() {
+        let now = chrono::NaiveDate::from_ymd_opt(2026, 12, 3)
+            .unwrap()
+            .and_hms_opt(10, 0, 0)
+            .unwrap();
+        let good = Some("2026-01-01 00:00:00".to_string());
+        let broken = Some("not-a-date".to_string());
+        assert!(!within_bounds(&broken, &None, now));
+        assert!(!within_bounds(&None, &broken, now));
+        assert!(!within_bounds(&good, &broken, now));
+    }
+
+    #[test]
+    fn within_bounds_window_inverted_is_never_effective() {
+        let now = chrono::NaiveDate::from_ymd_opt(2026, 6, 1)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap();
+        let from = Some("2027-01-01 00:00:00".to_string());
+        let to = Some("2026-01-01 00:00:00".to_string());
+        assert!(!within_bounds(&from, &to, now));
+    }
+
+    #[test]
+    fn parse_scheme_rejects_page_without_effect_time_field() {
+        let err = parse_scheme(&synthetic_page_without_effect_time(), 7).unwrap_err();
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("页面结构可能已变化"),
+            "错误必须提示结构变化: {message}"
+        );
+    }
+
+    #[test]
+    fn parse_scheme_rejects_malformed_effect_time() {
+        let err =
+            parse_scheme(&synthetic_page_with_effect_time("2026-12-03 00:00:00"), 7).unwrap_err();
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("有效期无法解析"),
+            "错误必须指出有效期: {message}"
+        );
     }
 
     #[test]
@@ -773,6 +982,20 @@ mod tests {
         assert_eq!(scheme.items[0].unit_id, 368);
         assert_eq!(scheme.items[0].unit_name, "件");
         assert_eq!(scheme.items[0].price.as_deref(), Some("155"));
+    }
+
+    const SYNTHETIC_EFFECT_TIME: &str = "2026-12-03 00:00:00至2027-12-31 00:00:00";
+
+    fn synthetic_page_with_effect_time(value: &str) -> String {
+        synthetic_page().replace(SYNTHETIC_EFFECT_TIME, value)
+    }
+
+    fn synthetic_page_without_effect_time() -> String {
+        let page = synthetic_page();
+        let field = format!(r#"{{"dbname":"EffectTime","value":"{SYNTHETIC_EFFECT_TIME}"}}"#);
+        let without = page.replace(&format!("{field},"), "");
+        assert_ne!(without, page, "合成页面里应能删掉 EffectTime 字段");
+        without
     }
 
     fn synthetic_page() -> String {
@@ -808,5 +1031,317 @@ mod tests {
             ]
         });
         format!("<html><script>window.PageInitParams[0]={json};</script></html>")
+    }
+
+    fn test_scheme(id: u64, title: &str) -> Scheme {
+        Scheme {
+            id,
+            title: title.to_string(),
+            is_tax: false,
+            customer_dimension: 2,
+            ladder_price: false,
+            effect_time: String::new(),
+            effect_from: None,
+            effect_to: None,
+            order_index: 0,
+            creator: String::new(),
+            created_at: String::new(),
+            remark: String::new(),
+            customers: Vec::new(),
+            items: Vec::new(),
+            fetched_at: None,
+        }
+    }
+
+    /// 临时的镜像状态目录：离开作用域自动删除，测试不在 /tmp 残留 zhibang-bridge-* 目录。
+    struct TempStateDir(PathBuf);
+
+    impl TempStateDir {
+        fn new(tag: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("系统时间应晚于 UNIX 纪元")
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!(
+                "zhibang-bridge-{tag}-{}-{nanos}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).expect("创建临时状态目录");
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempStateDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn test_syncer(tag: &str) -> (Arc<Syncer>, Arc<Mirror>, TempStateDir) {
+        let dir = TempStateDir::new(tag);
+        let cfg = Arc::new(Config::for_test("http://127.0.0.1:9"));
+        let http = reqwest::Client::new();
+        let session = Arc::new(crate::session::SessionManager::new(
+            cfg.clone(),
+            http.clone(),
+        ));
+        let upstream = Arc::new(Upstream::new(cfg.clone(), http, session));
+        let mirror = Mirror::new(dir.path());
+        let syncer = Arc::new(Syncer::new(cfg, upstream, mirror.clone()));
+        (syncer, mirror, dir)
+    }
+
+    fn test_item(product_id: u64, unit_id: u64) -> SchemeItem {
+        SchemeItem {
+            product_id,
+            product_name: format!("商品 {product_id}"),
+            product_code: format!("P{product_id}"),
+            product_model: String::new(),
+            unit_id,
+            unit_name: format!("单位 {unit_id}"),
+            units: Vec::new(),
+            purchase_price: None,
+            suggested_price: Some("10.00".into()),
+            sale_price: Some("8.50".into()),
+            price: Some("8.50".into()),
+            remark: String::new(),
+        }
+    }
+
+    #[test]
+    fn refresh_verdict_accepts_complete_refresh() {
+        let collected = collected_of(5, (1..=5).map(|id| test_scheme(id, "方案")).collect(), 0, 0);
+        assert!(refresh_verdict(&collected).is_ok());
+    }
+
+    #[test]
+    fn refresh_verdict_rejects_partial_failure() {
+        let collected = collected_of(5, (1..=4).map(|id| test_scheme(id, "方案")).collect(), 0, 1);
+        let message = refresh_verdict(&collected).unwrap_err();
+        assert!(
+            message.contains("本次刷新有 1 个方案抓取或解析失败"),
+            "错误必须带失败计数: {message}"
+        );
+        assert!(
+            message.contains("扫描 5，成功 4，跳过 0"),
+            "错误必须带扫描/成功/跳过计数: {message}"
+        );
+        assert!(message.contains("保留旧镜像"));
+        assert!(
+            message.contains("；失败样例：3: 解析失败样例"),
+            "失败样例必须由 refresh_verdict 追加: {message}"
+        );
+    }
+
+    #[test]
+    fn refresh_verdict_rejects_empty_result() {
+        let collected = collected_of(3, Vec::new(), 3, 0);
+        let message = refresh_verdict(&collected).unwrap_err();
+        assert!(message.contains("没有解析到任何价格方案"));
+        assert!(message.contains("保留旧镜像"));
+    }
+
+    #[test]
+    fn refresh_verdict_accepts_skipped_only() {
+        let collected = collected_of(5, (1..=3).map(|id| test_scheme(id, "方案")).collect(), 2, 0);
+        assert!(refresh_verdict(&collected).is_ok());
+    }
+
+    fn collected_of(
+        scanned: usize,
+        schemes: Vec<Scheme>,
+        skipped: usize,
+        failures: usize,
+    ) -> Collected {
+        Collected {
+            scanned,
+            schemes,
+            skipped,
+            failures,
+            failure_samples: if failures == 0 {
+                Vec::new()
+            } else {
+                vec!["3: 解析失败样例".to_string()]
+            },
+        }
+    }
+
+    #[test]
+    fn refresh_verdict_keeps_at_most_five_failure_samples() {
+        let collected = Collected {
+            scanned: 8,
+            schemes: Vec::new(),
+            skipped: 0,
+            failures: 8,
+            failure_samples: (1..=6).map(|id| format!("{id}: 解析失败")).collect(),
+        };
+        let message = refresh_verdict(&collected).unwrap_err();
+        assert!(
+            message.contains(
+                "失败样例：1: 解析失败；2: 解析失败；3: 解析失败；4: 解析失败；5: 解析失败"
+            ),
+            "错误文案必须保留前 {FAILURE_SAMPLES} 条样例: {message}"
+        );
+        assert!(
+            !message.contains("6: 解析失败"),
+            "样例必须按 FAILURE_SAMPLES 截断: {message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn lookup_matches_customer_table_regardless_of_dimension() {
+        let dir = TempStateDir::new("lookup-dimension");
+        let mirror = Mirror::new(dir.path());
+        let mut scheme = test_scheme(7, "全客户方案");
+        // customer_dimension != 2 的方案只要客户表包含该客户就会命中：当前实现不校验维度。
+        scheme.customer_dimension = 0;
+        scheme.customers = vec![SchemeCustomer {
+            customer_id: 42,
+            customer_name: "客户 42".into(),
+            customer_code: "C42".into(),
+            contact: String::new(),
+        }];
+        scheme.items = vec![test_item(100, 5)];
+        mirror.replace(vec![scheme], Utc::now()).await.unwrap();
+
+        let hit = mirror.lookup(42, 100, 5).await;
+        assert!(hit.found, "客户表包含该客户就应命中，与维度无关");
+        assert_eq!(hit.scheme_id, Some(7));
+
+        let miss = mirror.lookup(43, 100, 5).await;
+        assert!(!miss.found, "客户表不含该客户时不应命中");
+    }
+
+    #[tokio::test]
+    async fn commit_keeps_previous_mirror_on_partial_failure() {
+        let (syncer, mirror, _dir) = test_syncer("partial");
+        let old_time = Utc::now() - chrono::Duration::seconds(60);
+        mirror
+            .replace(vec![test_scheme(3, "旧方案")], old_time)
+            .await
+            .unwrap();
+        let disk_before = std::fs::read_to_string(&mirror.path).unwrap();
+
+        let collected = collected_of(2, vec![test_scheme(4, "新方案")], 0, 1);
+        let err = syncer
+            .commit("manual", collected, Instant::now())
+            .await
+            .unwrap_err();
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("保留旧镜像"),
+            "错误必须说明保留旧镜像: {message}"
+        );
+
+        let after = mirror.snapshot().await;
+        assert_eq!(after.refreshed_at, Some(old_time));
+        assert_eq!(after.schemes.len(), 1);
+        assert_eq!(after.schemes[0].id, 3);
+        assert_eq!(
+            std::fs::read_to_string(&mirror.path).unwrap(),
+            disk_before,
+            "失败时不得改写磁盘镜像"
+        );
+        let last_error = mirror.last_error().await.unwrap();
+        assert!(last_error.contains("保留旧镜像"));
+    }
+
+    #[tokio::test]
+    async fn commit_keeps_previous_mirror_on_empty_result() {
+        let (syncer, mirror, _dir) = test_syncer("empty");
+        let old_time = Utc::now() - chrono::Duration::seconds(60);
+        mirror
+            .replace(vec![test_scheme(3, "旧方案")], old_time)
+            .await
+            .unwrap();
+
+        let collected = collected_of(3, Vec::new(), 3, 0);
+        let err = syncer
+            .commit("interval", collected, Instant::now())
+            .await
+            .unwrap_err();
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("没有解析到任何价格方案"),
+            "错误必须说明空结果: {message}"
+        );
+
+        let after = mirror.snapshot().await;
+        assert_eq!(after.refreshed_at, Some(old_time));
+        assert_eq!(after.schemes.len(), 1);
+        assert!(mirror
+            .last_error()
+            .await
+            .unwrap()
+            .contains("没有解析到任何价格方案"));
+    }
+
+    #[tokio::test]
+    async fn commit_replaces_mirror_and_clears_last_error() {
+        let (syncer, mirror, _dir) = test_syncer("replace");
+        mirror
+            .replace(vec![test_scheme(1, "旧方案")], Utc::now())
+            .await
+            .unwrap();
+
+        // 先制造一次失败，让 last_error 有内容。
+        let failing = collected_of(1, Vec::new(), 0, 1);
+        assert!(syncer
+            .commit("manual", failing, Instant::now())
+            .await
+            .is_err());
+        assert!(mirror.last_error().await.is_some());
+
+        let good = collected_of(
+            2,
+            vec![test_scheme(2, "方案二"), test_scheme(1, "方案一")],
+            0,
+            0,
+        );
+        let summary = syncer.commit("manual", good, Instant::now()).await.unwrap();
+        assert_eq!(summary.reason, "manual");
+        assert_eq!(summary.parsed, 2);
+        assert_eq!(summary.schemes, 2);
+        assert!(mirror.last_error().await.is_none());
+
+        let data = mirror.snapshot().await;
+        assert_eq!(
+            data.schemes.iter().map(|s| s.id).collect::<Vec<_>>(),
+            vec![1, 2],
+            "镜像按方案 Id 排序"
+        );
+        assert!(data
+            .schemes
+            .iter()
+            .all(|s| s.fetched_at == Some(summary.refreshed_at)));
+        assert_eq!(data.refreshed_at, Some(summary.refreshed_at));
+    }
+
+    #[tokio::test]
+    async fn scheme_summary_counts_parsed_not_mirror_size() {
+        let (syncer, mirror, _dir) = test_syncer("parsed-count");
+        let existing: Vec<Scheme> = (1..=10).map(|id| test_scheme(id, "旧方案")).collect();
+        mirror.replace(existing, Utc::now()).await.unwrap();
+
+        let collected = collected_of(
+            3,
+            (101..=103).map(|id| test_scheme(id, "新方案")).collect(),
+            0,
+            0,
+        );
+        let summary = syncer
+            .commit("manual", collected, Instant::now())
+            .await
+            .unwrap();
+        assert_eq!(summary.parsed, 3, "parsed 是本次成功解析数，不是镜像总数");
+        assert_eq!(summary.schemes, 3);
+        assert_eq!(summary.scanned, 3);
+        assert_eq!(summary.skipped, 0);
+        assert_eq!(summary.failures, 0);
+        assert_eq!(mirror.snapshot().await.schemes.len(), 3);
     }
 }

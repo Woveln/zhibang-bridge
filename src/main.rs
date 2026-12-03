@@ -63,6 +63,7 @@ async fn main() -> Result<()> {
         bind = %cfg.bind,
         base_url = %cfg.base_url,
         account = %session_account(&cfg),
+        openapi_identity = cfg.has_api_credentials(),
         cache_ttl_s = cfg.forward_cache_ttl.as_secs(),
         "智邦接入网关已启动"
     );

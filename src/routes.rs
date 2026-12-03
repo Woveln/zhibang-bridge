@@ -43,13 +43,23 @@ pub fn router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
-/// 可选的 Bearer 鉴权：配置了 ZB_ACCESS_TOKEN 才生效。
+/// 免鉴权路径白名单：只有健康检查。使用精确匹配，避免 /healthzfoo 被误豁免。
+const AUTH_EXEMPT_PATHS: &[&str] = &["/healthz"];
+
+fn auth_exempt(path: &str) -> bool {
+    AUTH_EXEMPT_PATHS.contains(&path)
+}
+
+/// 可选的 Bearer 鉴权：配置了 ZB_ACCESS_TOKEN 才生效；白名单路径不校验。
 async fn guard(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     request: axum::extract::Request,
     next: Next,
 ) -> Response {
+    if auth_exempt(request.uri().path()) {
+        return next.run(request).await;
+    }
     let Some(expected) = &state.cfg.access_token else {
         return next.run(request).await;
     };
@@ -189,7 +199,6 @@ async fn refresh(State(state): State<Arc<AppState>>) -> ApiResult<Json<Value>> {
 }
 
 /// OpenAPI 透传：/v1/openapi/sales/contract/detail → {base}/webapi/v3/sales/contract/detail
-/// OpenAPI 透传：/v1/openapi/sales/contract/detail → {base}/webapi/v3/sales/contract/detail
 async fn forward_openapi(
     State(state): State<Arc<AppState>>,
     Path(path): Path<String>,
@@ -271,6 +280,31 @@ async fn forward_mobile_compat(
     .await
 }
 
+/// 需要网关身份、但网关没配 OpenAPI 账号时，直接 500 config_error，不发上游请求。
+///
+/// 调用方自带身份（OpenAPI 的 ZBAPI-Token 或移动端 body.session）时照常转发，网关不替他换身份。
+fn gateway_identity_precheck(
+    cfg: &Config,
+    mobile: bool,
+    caller_token: Option<&str>,
+    body: Option<&Bytes>,
+) -> ApiResult<()> {
+    let caller_has_identity = if mobile {
+        crate::upstream::body_session(body).is_some()
+    } else {
+        caller_token.is_some_and(|token| !token.is_empty())
+    };
+    if caller_has_identity || cfg.has_api_credentials() {
+        return Ok(());
+    }
+    Err(ApiError::config(
+        "网关未配置智邦 OpenAPI 账号，无法以网关身份转发；调用方也未提供 ZBAPI-Token 或移动端 session",
+    )
+    .with_hint(
+        "在 .env 设置 ZB_API_USER / ZB_API_PASSWORD（或 *_FILE 变体）后重启网关；或让调用方自带 ZBAPI-Token（OpenAPI） / body.session（移动端）",
+    ))
+}
+
 async fn forward_to(
     state: Arc<AppState>,
     method: Method,
@@ -295,6 +329,14 @@ async fn forward_to(
         .get("zbapi-token")
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
+
+    // 需要网关身份、但网关没配 OpenAPI 账号时直接 500 config_error，不发上游请求。
+    gateway_identity_precheck(
+        &state.cfg,
+        mobile,
+        caller_token.as_deref(),
+        payload.as_ref(),
+    )?;
 
     let result = if mobile {
         state
@@ -411,4 +453,59 @@ pub fn route_list() -> Vec<(&'static str, &'static str)> {
         ("ANY", "/sysa/mobilephone/{path}  (兼容别名)"),
         ("GET", "/v1/raw?path=/SYSN/..."),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auth_exempt_only_covers_healthz() {
+        assert!(auth_exempt("/healthz"));
+        assert!(!auth_exempt("/healthz/"));
+        assert!(!auth_exempt("/healthzfoo"));
+        assert!(!auth_exempt("/v1/session"));
+        assert!(!auth_exempt("/"));
+    }
+
+    #[test]
+    fn guard_uses_exempt_allowlist() {
+        assert_eq!(AUTH_EXEMPT_PATHS.len(), 1);
+        assert_eq!(AUTH_EXEMPT_PATHS[0], "/healthz");
+    }
+
+    fn cfg_without_api_account() -> Config {
+        Config::for_test("http://127.0.0.1:9")
+    }
+
+    #[test]
+    fn precheck_rejects_gateway_identity_without_account() {
+        let cfg = cfg_without_api_account();
+        let err = gateway_identity_precheck(&cfg, false, None, None).unwrap_err();
+        assert_eq!(err.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(err.code, "config_error");
+        assert!(err.hint.is_some(), "config_error 必须带可操作 hint");
+    }
+
+    #[test]
+    fn precheck_allows_caller_token_without_account() {
+        let cfg = cfg_without_api_account();
+        assert!(gateway_identity_precheck(&cfg, false, Some("caller-token"), None).is_ok());
+    }
+
+    #[test]
+    fn precheck_allows_mobile_session_without_account() {
+        let cfg = cfg_without_api_account();
+        let body = Bytes::from_static(br#"{"session":"caller-session"}"#);
+        assert!(gateway_identity_precheck(&cfg, true, None, Some(&body)).is_ok());
+    }
+
+    #[test]
+    fn precheck_rejects_non_json_mobile_body_without_account() {
+        let cfg = cfg_without_api_account();
+        let body = Bytes::from_static(b"hello");
+        assert!(gateway_identity_precheck(&cfg, true, None, Some(&body)).is_err());
+        let blank_session = Bytes::from_static(br#"{"session":"  "}"#);
+        assert!(gateway_identity_precheck(&cfg, true, None, Some(&blank_session)).is_err());
+    }
 }

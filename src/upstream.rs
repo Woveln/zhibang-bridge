@@ -298,6 +298,9 @@ impl Upstream {
     }
 
     async fn api_token(&self, force: bool) -> Result<String> {
+        // 局部前置检查：路由层已拦截，走到这里说明账号缺失属于配置错误，明确报出来而不是发空账号。
+        let (api_user, api_password) =
+            self.cfg.api_credentials().map_err(|err| anyhow!("{err}"))?;
         {
             let guard = self.token.lock().await;
             if !force {
@@ -319,8 +322,8 @@ impl Upstream {
         };
         let payload = serde_json::json!({
             "datas": [
-                { "id": "user", "val": format!("txt:{}", self.cfg.api_user) },
-                { "id": "password", "val": format!("txt:{}", self.cfg.api_password) },
+                { "id": "user", "val": format!("txt:{api_user}") },
+                { "id": "password", "val": format!("txt:{api_password}") },
                 { "id": "serialnum", "val": format!("txt:{serial}") }
             ]
         });
@@ -358,12 +361,14 @@ impl Upstream {
     }
 }
 
-/// 把调用方请求体里的 session 换成网关自己的会话；非 JSON 或非对象时原样透传。
-/// 读取请求体里已有的 session；空字符串视为未提供。
-fn body_session(body: Option<&Bytes>) -> Option<String> {
-    let value: Value = serde_json::from_slice(body?).ok()?;
-    let session = value.get("session")?.as_str()?.trim();
-    (!session.is_empty()).then(|| session.to_string())
+/// 读取调用方请求体里已有的 session；空字符串、非 JSON、无该字段都视为未提供。
+pub(crate) fn body_session(body: Option<&Bytes>) -> Option<&str> {
+    #[derive(serde::Deserialize)]
+    struct SessionProbe<'a> {
+        session: Option<&'a str>,
+    }
+    let probe: SessionProbe<'_> = serde_json::from_slice(body?).ok()?;
+    probe.session.map(str::trim).filter(|s| !s.is_empty())
 }
 
 fn inject_session(body: Option<&Bytes>, token: &str) -> Option<Bytes> {
@@ -432,10 +437,24 @@ mod tests {
         assert!(inject_session(None, "fresh").is_none());
     }
 
+    #[tokio::test]
+    async fn api_token_fails_with_missing_credentials_before_network() {
+        let cfg = Arc::new(Config::for_test("http://127.0.0.1:9"));
+        let http = reqwest::Client::new();
+        let session = Arc::new(SessionManager::new(cfg.clone(), http.clone()));
+        let upstream = Upstream::new(cfg, http, session);
+        let err = upstream.api_token(false).await.unwrap_err();
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("ZB_API_USER"),
+            "错误文案应提示缺失变量：{text}"
+        );
+    }
+
     #[test]
     fn reads_caller_session_only_when_non_empty() {
         let body = Bytes::from_static(br#"{"session":"abc123"}"#);
-        assert_eq!(body_session(Some(&body)).as_deref(), Some("abc123"));
+        assert_eq!(body_session(Some(&body)), Some("abc123"));
         let blank = Bytes::from_static(br#"{"session":"  "}"#);
         assert!(body_session(Some(&blank)).is_none());
         let missing = Bytes::from_static(br#"{"cmdkey":"refresh"}"#);
