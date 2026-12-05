@@ -92,8 +92,10 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
-          provenance: true
-          sbom: true
+          # 关掉 attestation：buildx 会额外挂一个 media type 为 application/vnd.oci.empty.v1+json
+          # 的引用清单，阿里云 ACR（以及部分私有 registry）会拒收，导致镜像同步失败。
+          provenance: false
+          sbom: false
 
   mirror:
     name: 同步到自建仓库（可选）
