@@ -31,6 +31,16 @@ curl -s localhost:8099/healthz | jq
 
 提交前至少跑 `cargo fmt --check`、`cargo test`、`cargo clippy --all-targets -- -D warnings`。
 
+发版（Docker 镜像只在打标签时构建）：
+
+```bash
+git tag -a v0.2.0 -m "..."     # 标签必须等于 Cargo.toml 的 version，否则 CI 失败
+git push origin v0.2.0          # 触发 fmt/clippy/test → 构建 amd64+arm64 → 推 GHCR
+```
+
+托管：`origin` = [github.com/Woveln/zhibang-bridge](https://github.com/Woveln/zhibang-bridge)（私有）；
+原 Forgejo（`forgejo` 远端）保留为备份。镜像 `ghcr.io/woveln/zhibang-bridge`，详见 [docs/OPERATIONS.md](docs/OPERATIONS.md)。
+
 ## 代码地图
 
 | 文件 | 职责 |
