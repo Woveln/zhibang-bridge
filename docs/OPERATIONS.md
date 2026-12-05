@@ -59,7 +59,10 @@ curl -s localhost:8099/healthz | jq
 `docker logs -f zhibang-bridge` 和 `curl localhost:8099/healthz`；`HEALTHCHECK` 由二进制自带的
 `--healthcheck` 子命令完成（连本机 `/healthz`，200 才算健康）。
 
-国内拉取慢时，可以把镜像同步一份到阿里云 ACR 个人版（免费、支持公开仓库）或腾讯云 TCR：
+国内拉取慢时，可以把镜像同步一份到阿里云 ACR 个人版（免费、支持公开仓库）或腾讯云 TCR——
+个人版实例有自己的域名（形如 `crpi-xxxxxxxx.cn-hangzhou.personal.cr.aliyuncs.com`），别用公共的
+`registry.cn-hangzhou.aliyuncs.com`。镜像不带 attestation（provenance/SBOM），因为 ACR 不认
+`application/vnd.oci.empty.v1+json` 这种清单，带了会同步失败。
 在仓库 **Settings → Variables** 设 `MIRROR_IMAGE`（例：`registry.cn-hangzhou.aliyuncs.com/<命名空间>/zhibang-bridge`），
 **Secrets** 设 `MIRROR_USERNAME` / `MIRROR_PASSWORD`（该仓库的访问令牌，需要推送权限）。
 配好后每次发版会用 `docker buildx imagetools create` 把每个标签复制过去（不重新构建，digest 不变）；不配则整步跳过。
