@@ -98,7 +98,7 @@ jobs:
   mirror:
     name: 同步到自建仓库（可选）
     needs: image
-    # 仓库 Variables 里设了 MIRROR_IMAGE 才启用（例：forgejo.oveln.icu:6080/oveln/zhibang-bridge），
+    # 仓库 Variables 里设了 MIRROR_IMAGE 才启用（例：registry.cn-hangzhou.aliyuncs.com/<命名空间>/zhibang-bridge），
     # 配套 Secrets：MIRROR_USERNAME / MIRROR_PASSWORD。没配就整个 job 跳过，不阻塞发版。
     if: vars.MIRROR_IMAGE != ''
     runs-on: ubuntu-latest

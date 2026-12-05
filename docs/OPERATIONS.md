@@ -55,7 +55,7 @@ curl -s localhost:8099/healthz | jq
 `127.0.0.1:8099`，要暴露给同网段开单系统时改 `ports:`。
 
 国内机器拉 GHCR 慢时，可以加一个镜像同步（不是重新构建，只复制清单）：在仓库
-**Settings → Variables** 设 `MIRROR_IMAGE`（例：`forgejo.oveln.icu:6080/oveln/zhibang-bridge`），
+**Settings → Variables** 设 `MIRROR_IMAGE`（例：`registry.cn-hangzhou.aliyuncs.com/<命名空间>/zhibang-bridge`），
 **Secrets** 设 `MIRROR_USERNAME` / `MIRROR_PASSWORD`（该仓库的访问令牌，需要 `package:write`）。
 配好后每次发版会把每个标签用 `docker buildx imagetools create` 复制过去；不配则整步跳过。
 
