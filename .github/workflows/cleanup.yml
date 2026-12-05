@@ -1,0 +1,44 @@
+name: 清理镜像
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "只打印要删的版本，不真删"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  prune:
+    name: 删除只剩 sha-* 标签的镜像版本
+    runs-on: ubuntu-latest
+    steps:
+      - name: 列出并清理
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          repo="Woveln/zhibang-bridge"
+          pkg="zhibang-bridge"
+          gh api --paginate "/orgs/Woveln/packages/container/${pkg}/versions" \
+            -q '.[] | [.id, ([.metadata.container.tags[]?] | join(","))] | @tsv' > /tmp/versions.tsv
+          echo "共 $(wc -l < /tmp/versions.tsv) 个版本"
+          deleted=0
+          while IFS=$'\t' read -r id tags; do
+            [ -n "${tags}" ] || continue
+            # 只删"标签全是 sha-*"的版本：带正式版本号的版本一律保留
+            if echo "${tags}" | tr ',' '\n' | grep -qv '^sha-'; then
+              continue
+            fi
+            echo "候选: id=${id} tags=${tags}"
+            if [ "${DRY_RUN}" = "true" ]; then
+              continue
+            fi
+            gh api --method DELETE "/orgs/Woveln/packages/container/${pkg}/versions/${id}" && deleted=$((deleted+1))
+          done < /tmp/versions.tsv
+          echo "已删除 ${deleted} 个版本"
