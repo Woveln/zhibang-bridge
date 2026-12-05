@@ -27,6 +27,33 @@ cargo build --release
 
 首次运行会自动创建 `var/`。**不要**把 `.env` 或 `var/` 提交到仓库。
 
+### Docker（可选）
+
+镜像在**打标签**时由 GitHub Actions 构建并推到 GHCR，普通提交不产出镜像：
+
+```bash
+# 发版：标签必须与 Cargo.toml 的 version 一致，否则 CI 直接失败
+git tag -a v0.1.0 -m "zhibang-bridge 0.1.0" && git push origin v0.1.0
+
+docker pull ghcr.io/woveln/zhibang-bridge:0.1.0
+```
+
+- 平台：`linux/amd64`、`linux/arm64`；
+- 标签：`0.1.0`、`0.1`、`0`、`latest`、`sha-<短提交>`；
+- 仓库私有，部署机先登录：`echo "$GH_PAT" | docker login ghcr.io -u <用户名> --password-stdin`（PAT 只需 `read:packages`）。
+
+容器内已固定 `ZB_BIND=0.0.0.0:8099`、`ZB_STATE_DIR=/var/lib/zhibang-bridge`（uid 10001 可写），
+价格方案镜像落在卷里，容器重建不丢。示例见 [deploy/docker-compose.yml](../deploy/docker-compose.yml)：
+
+```bash
+cp .env.example .env
+docker compose -f deploy/docker-compose.yml up -d
+curl -s localhost:8099/healthz | jq
+```
+
+`docker stop` 发 SIGTERM，进程优雅退出（compose 里 `stop_grace_period: 30s`）；端口默认只绑
+`127.0.0.1:8099`，要暴露给同网段开单系统时改 `ports:`。
+
 ## 3. 配置
 
 全部来自环境变量（前缀 `ZB_`），也可以写进 `.env` 后由 systemd `EnvironmentFile` 注入。

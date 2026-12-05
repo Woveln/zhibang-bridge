@@ -129,6 +129,26 @@ fn spawn_sync_loop(syncer: Arc<Syncer>, cfg: Arc<Config>) {
 }
 
 async fn shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
+    // 容器里 docker stop 发的是 SIGTERM，只等 Ctrl-C 会让进程在 10 秒后被 SIGKILL。
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "注册 SIGTERM 失败，只响应 Ctrl-C");
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
     tracing::info!(target: "bridge", "收到退出信号，正在关闭");
 }

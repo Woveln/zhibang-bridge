@@ -1,0 +1,21 @@
+# 单机部署示例：cp .env.example .env 填好账号后 docker compose up -d
+services:
+  zhibang-bridge:
+    image: ${ZB_IMAGE:-ghcr.io/woveln/zhibang-bridge:latest}
+    container_name: zhibang-bridge
+    restart: unless-stopped
+    env_file:
+      - ../.env
+    environment:
+      # 覆盖 .env 里的回环地址：容器内必须监听 0.0.0.0
+      ZB_BIND: 0.0.0.0:8099
+      ZB_STATE_DIR: /var/lib/zhibang-bridge
+    ports:
+      # 只对本机暴露；开单系统同机调用，或改成 127.0.0.1 侧反代
+      - "127.0.0.1:8099:8099"
+    volumes:
+      - zhibang-state:/var/lib/zhibang-bridge
+    stop_grace_period: 30s
+
+volumes:
+  zhibang-state:

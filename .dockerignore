@@ -1,0 +1,12 @@
+target
+.git
+.github
+.dsh-project-memory
+.DS_Store
+.env
+.env.*
+!.env.example
+var
+docs
+*.md
+deploy

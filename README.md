@@ -46,6 +46,18 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
 curl -s 'localhost:8099/v1/price-schemes/lookup?customer_id=4787&product_id=2139&unit_id=368' | jq
 ```
 
+## Docker
+
+镜像在打 `v*` 标签时由 GitHub Actions 构建并推到 GHCR（私有仓库，需要 `docker login ghcr.io`）：
+
+```bash
+docker pull ghcr.io/woveln/zhibang-bridge:latest
+cp .env.example .env && $EDITOR .env
+docker compose -f deploy/docker-compose.yml up -d
+```
+
+镜像标签、卷、优雅退出等细节见 [docs/OPERATIONS.md](docs/OPERATIONS.md)。
+
 ## 接口一览
 
 | 方法 | 路径 | 说明 |
