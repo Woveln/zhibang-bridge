@@ -94,3 +94,53 @@ jobs:
           cache-to: type=gha,mode=max
           provenance: true
           sbom: true
+
+  mirror:
+    name: 同步到自建仓库（可选）
+    needs: image
+    # 仓库 Variables 里设了 MIRROR_IMAGE 才启用（例：forgejo.oveln.icu:6080/oveln/zhibang-bridge），
+    # 配套 Secrets：MIRROR_USERNAME / MIRROR_PASSWORD。没配就整个 job 跳过，不阻塞发版。
+    if: vars.MIRROR_IMAGE != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: docker/setup-buildx-action@v3
+
+      - name: 登录源仓库与目标仓库
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MIRROR_IMAGE: ${{ vars.MIRROR_IMAGE }}
+          MIRROR_USERNAME: ${{ secrets.MIRROR_USERNAME }}
+          MIRROR_PASSWORD: ${{ secrets.MIRROR_PASSWORD }}
+        run: |
+          set -eu
+          echo "${GITHUB_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+          registry="${MIRROR_IMAGE%%/*}"
+          echo "${MIRROR_PASSWORD}" | docker login "${registry}" -u "${MIRROR_USERNAME}" --password-stdin
+
+      - name: 生成目标标签
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ vars.MIRROR_IMAGE }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+            type=sha,prefix=sha-,format=short
+            type=raw,value=latest
+
+      - name: 复制镜像清单
+        env:
+          SOURCE: ${{ env.IMAGE }}
+          TARGETS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -eu
+          printf '%s\n' "${TARGETS}" | while IFS= read -r target; do
+            [ -n "${target}" ] || continue
+            tag="${target##*:}"
+            echo "同步 ${SOURCE}:${tag} -> ${target}"
+            docker buildx imagetools create -t "${target}" "${SOURCE}:${tag}"
+          done

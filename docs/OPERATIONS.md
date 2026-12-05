@@ -54,6 +54,11 @@ curl -s localhost:8099/healthz | jq
 `docker stop` 发 SIGTERM，进程优雅退出（compose 里 `stop_grace_period: 30s`）；端口默认只绑
 `127.0.0.1:8099`，要暴露给同网段开单系统时改 `ports:`。
 
+国内机器拉 GHCR 慢时，可以加一个镜像同步（不是重新构建，只复制清单）：在仓库
+**Settings → Variables** 设 `MIRROR_IMAGE`（例：`forgejo.oveln.icu:6080/oveln/zhibang-bridge`），
+**Secrets** 设 `MIRROR_USERNAME` / `MIRROR_PASSWORD`（该仓库的访问令牌，需要 `package:write`）。
+配好后每次发版会把每个标签用 `docker buildx imagetools create` 复制过去；不配则整步跳过。
+
 ## 3. 配置
 
 全部来自环境变量（前缀 `ZB_`），也可以写进 `.env` 后由 systemd `EnvironmentFile` 注入。
