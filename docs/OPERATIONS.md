@@ -38,7 +38,7 @@ git tag -a v0.1.0 -m "zhibang-bridge 0.1.0" && git push origin v0.1.0
 docker pull ghcr.io/woveln/zhibang-bridge:0.1.0
 ```
 
-- 平台：`linux/amd64`、`linux/arm64`；
+- 平台：`linux/amd64`（部署机是 x86_64；要 arm64 再在 workflow 里加回来）；
 - 标签：`0.1.0`、`0.1`、`0`、`latest`、`sha-<短提交>`；
 - 仓库私有，部署机先登录：`echo "$GH_PAT" | docker login ghcr.io -u <用户名> --password-stdin`（PAT 只需 `read:packages`）。
 
