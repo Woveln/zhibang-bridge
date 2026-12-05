@@ -48,7 +48,8 @@ curl -s 'localhost:8099/v1/price-schemes/lookup?customer_id=4787&product_id=2139
 
 ## Docker
 
-镜像在打 `v*` 标签时由 GitHub Actions 构建并推到 GHCR（私有仓库，需要 `docker login ghcr.io`）：
+打 `v*` 标签时 GitHub Actions 构建镜像并推到 GHCR。底座是 `scratch`：只有一个 musl 静态二进制，
+没有 shell / libc / 包管理器，镜像约 9 MB，**公开可直接拉取**：
 
 ```bash
 docker pull ghcr.io/woveln/zhibang-bridge:latest
@@ -56,7 +57,7 @@ cp .env.example .env && $EDITOR .env
 docker compose -f deploy/docker-compose.yml up -d
 ```
 
-镜像标签、卷、优雅退出等细节见 [docs/OPERATIONS.md](docs/OPERATIONS.md)。
+镜像标签、卷、优雅退出、国内加速等细节见 [docs/OPERATIONS.md](docs/OPERATIONS.md)。
 
 ## 接口一览
 

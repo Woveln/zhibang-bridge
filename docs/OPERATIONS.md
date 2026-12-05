@@ -29,18 +29,19 @@ cargo build --release
 
 ### Docker（可选）
 
-镜像在**打标签**时由 GitHub Actions 构建并推到 GHCR，普通提交不产出镜像：
+镜像在**打标签**时由 GitHub Actions 构建，底座是 `scratch`——镜像里只有一个 musl 静态二进制和一个空的状态目录，
+没有 shell、没有 libc、没有包管理器。**镜像公开**，拉取不需要登录任何账号：
 
 ```bash
 # 发版：标签必须与 Cargo.toml 的 version 一致，否则 CI 直接失败
-git tag -a v0.1.0 -m "zhibang-bridge 0.1.0" && git push origin v0.1.0
+git tag -a v0.2.0 -m "zhibang-bridge 0.2.0" && git push origin v0.2.0
 
-docker pull ghcr.io/woveln/zhibang-bridge:0.1.0
+docker pull ghcr.io/woveln/zhibang-bridge:0.2.0
 ```
 
 - 平台：`linux/amd64`（部署机是 x86_64；要 arm64 再在 workflow 里加回来）；
-- 标签：`0.1.0`、`0.1`、`0`、`latest`、`sha-<短提交>`；
-- 仓库私有，部署机先登录：`echo "$GH_PAT" | docker login ghcr.io -u <用户名> --password-stdin`（PAT 只需 `read:packages`）。
+- 标签：`0.2.0`、`0.2`、`0`、`latest`、`sha-<短提交>`；
+- 体积约 9 MB，一次拉取几十秒。
 
 容器内已固定 `ZB_BIND=0.0.0.0:8099`、`ZB_STATE_DIR=/var/lib/zhibang-bridge`（uid 10001 可写），
 价格方案镜像落在卷里，容器重建不丢。示例见 [deploy/docker-compose.yml](../deploy/docker-compose.yml)：
@@ -54,10 +55,14 @@ curl -s localhost:8099/healthz | jq
 `docker stop` 发 SIGTERM，进程优雅退出（compose 里 `stop_grace_period: 30s`）；端口默认只绑
 `127.0.0.1:8099`，要暴露给同网段开单系统时改 `ports:`。
 
-国内机器拉 GHCR 慢时，可以加一个镜像同步（不是重新构建，只复制清单）：在仓库
-**Settings → Variables** 设 `MIRROR_IMAGE`（例：`registry.cn-hangzhou.aliyuncs.com/<命名空间>/zhibang-bridge`），
-**Secrets** 设 `MIRROR_USERNAME` / `MIRROR_PASSWORD`（该仓库的访问令牌，需要 `package:write`）。
-配好后每次发版会把每个标签用 `docker buildx imagetools create` 复制过去；不配则整步跳过。
+**排障注意**：scratch 里没有 shell，`docker exec sh` 会失败。看状态只用两样东西——
+`docker logs -f zhibang-bridge` 和 `curl localhost:8099/healthz`；`HEALTHCHECK` 由二进制自带的
+`--healthcheck` 子命令完成（连本机 `/healthz`，200 才算健康）。
+
+国内拉取慢时，可以把镜像同步一份到阿里云 ACR 个人版（免费、支持公开仓库）或腾讯云 TCR：
+在仓库 **Settings → Variables** 设 `MIRROR_IMAGE`（例：`registry.cn-hangzhou.aliyuncs.com/<命名空间>/zhibang-bridge`），
+**Secrets** 设 `MIRROR_USERNAME` / `MIRROR_PASSWORD`（该仓库的访问令牌，需要推送权限）。
+配好后每次发版会用 `docker buildx imagetools create` 把每个标签复制过去（不重新构建，digest 不变）；不配则整步跳过。
 
 ## 3. 配置
 

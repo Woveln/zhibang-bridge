@@ -35,7 +35,7 @@ curl -s localhost:8099/healthz | jq
 
 ```bash
 git tag -a v0.2.0 -m "..."     # 标签必须等于 Cargo.toml 的 version，否则 CI 失败
-git push origin v0.2.0          # 触发 fmt/clippy/test → 构建 amd64 镜像 → 推 GHCR
+git push origin v0.2.0          # 触发 fmt/clippy/test → 构建 scratch 镜像（amd64）→ 推 GHCR（公开）
 ```
 
 托管：`origin` = [github.com/Woveln/zhibang-bridge](https://github.com/Woveln/zhibang-bridge)（私有，**唯一**托管位置）。

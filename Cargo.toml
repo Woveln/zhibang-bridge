@@ -1,6 +1,6 @@
 [package]
 name = "zhibang-bridge"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "智邦 ERP 接入网关：OpenAPI 转发 + 逆向接口本地实现"
 license = "MIT"

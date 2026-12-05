@@ -25,6 +25,11 @@ use crate::upstream::Upstream;
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // 容器是 scratch，没有 shell 也没有 curl，HEALTHCHECK 直接调这个子命令。
+    if std::env::args().skip(1).any(|arg| arg == "--healthcheck") {
+        std::process::exit(run_healthcheck());
+    }
+
     let cfg = Arc::new(Config::from_env()?);
     init_logging(&cfg);
 
@@ -151,4 +156,67 @@ async fn shutdown_signal() {
         let _ = tokio::signal::ctrl_c().await;
     }
     tracing::info!(target: "bridge", "收到退出信号，正在关闭");
+}
+
+/// 探活：连自己的 /healthz，200 退出码 0，其余一律 1。
+///
+/// 不加载 `Config`——探活不该因为缺 `ZB_BASE_URL` 之类的配置就报错。
+fn run_healthcheck() -> i32 {
+    use std::io::{Read, Write};
+    use std::net::{TcpStream, ToSocketAddrs};
+    use std::time::Duration;
+
+    let bind = std::env::var("ZB_BIND").unwrap_or_else(|_| "127.0.0.1:8099".to_string());
+    let addr = healthcheck_addr(&bind);
+    let Ok(mut addrs) = addr.to_socket_addrs() else {
+        return 1;
+    };
+    let Some(target) = addrs.next() else {
+        return 1;
+    };
+    let Ok(mut stream) = TcpStream::connect_timeout(&target, Duration::from_secs(3)) else {
+        return 1;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    if stream
+        .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .is_err()
+    {
+        return 1;
+    }
+    let mut head = [0u8; 16];
+    match stream.read(&mut head) {
+        Ok(n) if n >= 12 && head.starts_with(b"HTTP/1.1 200") => 0,
+        Ok(n) if n >= 12 && head.starts_with(b"HTTP/1.0 200") => 0,
+        _ => 1,
+    }
+}
+
+/// 把 `ZB_BIND` 归一成回环地址：容器里监听 `0.0.0.0:8099`，探活要连 `127.0.0.1:8099`。
+fn healthcheck_addr(bind: &str) -> String {
+    let port = bind
+        .rsplit(':')
+        .next()
+        .filter(|port| !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()))
+        .unwrap_or("8099");
+    format!("127.0.0.1:{port}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::healthcheck_addr;
+
+    #[test]
+    fn healthcheck_addr_always_targets_loopback() {
+        assert_eq!(healthcheck_addr("0.0.0.0:8099"), "127.0.0.1:8099");
+        assert_eq!(healthcheck_addr("127.0.0.1:9000"), "127.0.0.1:9000");
+        assert_eq!(healthcheck_addr("[::]:8099"), "127.0.0.1:8099");
+    }
+
+    #[test]
+    fn healthcheck_addr_falls_back_when_bind_is_unusable() {
+        assert_eq!(healthcheck_addr("garbage"), "127.0.0.1:8099");
+        assert_eq!(healthcheck_addr(""), "127.0.0.1:8099");
+        assert_eq!(healthcheck_addr("0.0.0.0:"), "127.0.0.1:8099");
+    }
 }
