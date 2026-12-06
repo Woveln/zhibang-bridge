@@ -428,6 +428,9 @@ struct DetailRowRequest {
     row_id: i64,
     #[serde(default)]
     business_type: Option<String>,
+    /// 其它明细列：页面 dbname → 文本值；数值列也按字符串原样提交。
+    #[serde(default)]
+    fields: std::collections::BTreeMap<String, String>,
 }
 
 /// 合同明细自定义字段写入（业务类型 / 销售行为）。
@@ -451,6 +454,7 @@ async fn contract_detail_fields(
         .map(|row| RowUpdate {
             row_id: row.row_id,
             business_type: row.business_type.unwrap_or_else(|| default_type.clone()),
+            fields: row.fields,
         })
         .collect();
     let report = contracts::save_business_types(&state.upstream, session, ord, &updates)
@@ -461,7 +465,8 @@ async fn contract_detail_fields(
         ord,
         rows = report.rows.len(),
         attempts = report.attempts,
-        "合同明细业务类型写入完成"
+        notes = report.notes.len(),
+        "合同明细字段写入完成"
     );
     Ok(Json(json!({ "ok": true, "report": report })))
 }
