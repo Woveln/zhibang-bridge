@@ -43,9 +43,17 @@ struct Inner {
     relogin_count: u64,
 }
 
+/// 一组 WebForms 登录凭据。默认用 ZB_WEB_USER；合同明细写入可单独配 ZB_SAVE_USER。
+#[derive(Clone, Debug)]
+struct Credentials {
+    user: String,
+    password: String,
+}
+
 pub struct SessionManager {
     cfg: Arc<Config>,
     http: reqwest::Client,
+    credentials: Credentials,
     inner: Mutex<Inner>,
     /// 串行化登录，避免并发请求同时触发重登
     login_lock: Mutex<()>,
@@ -53,9 +61,36 @@ pub struct SessionManager {
 
 impl SessionManager {
     pub fn new(cfg: Arc<Config>, http: reqwest::Client) -> Self {
+        let credentials = Credentials {
+            user: cfg.web_user.clone(),
+            password: cfg.web_password.clone(),
+        };
+        Self::with_credentials_inner(cfg, http, credentials)
+    }
+
+    /// 用另一组账号登录（合同明细写入账号），其余行为与默认会话一致。
+    pub fn with_credentials(
+        cfg: Arc<Config>,
+        http: reqwest::Client,
+        user: impl Into<String>,
+        password: impl Into<String>,
+    ) -> Self {
+        let credentials = Credentials {
+            user: user.into(),
+            password: password.into(),
+        };
+        Self::with_credentials_inner(cfg, http, credentials)
+    }
+
+    fn with_credentials_inner(
+        cfg: Arc<Config>,
+        http: reqwest::Client,
+        credentials: Credentials,
+    ) -> Self {
         Self {
             cfg,
             http,
+            credentials,
             inner: Mutex::new(Inner {
                 phase: Phase::LoggedOut,
                 cookie: None,
@@ -70,14 +105,14 @@ impl SessionManager {
     }
 
     pub fn account(&self) -> String {
-        mask_account(&self.cfg.web_user)
+        mask_account(&self.credentials.user)
     }
 
     pub async fn status(&self) -> Status {
         let inner = self.inner.lock().await;
         Status {
             phase: inner.phase,
-            account: mask_account(&self.cfg.web_user),
+            account: mask_account(&self.credentials.user),
             logged_in_at: inner.logged_in_at,
             login_count: inner.login_count,
             relogin_count: inner.relogin_count,
@@ -159,7 +194,7 @@ impl SessionManager {
 
     async fn login_once(&self) -> Result<String> {
         let base = &self.cfg.base_url;
-        let pairs = login_pairs(&self.cfg);
+        let pairs = login_pairs(&self.cfg, &self.credentials);
         let form = crypto::encode_form(&pairs);
 
         let response = self
@@ -223,14 +258,14 @@ impl SessionManager {
 }
 
 /// 登录表单的 19 个参数，顺序与实测一致（服务端不校验顺序，但保持一致便于对比抓包）。
-fn login_pairs(cfg: &Config) -> Vec<(&'static str, String)> {
+fn login_pairs(cfg: &Config, credentials: &Credentials) -> Vec<(&'static str, String)> {
     let login_url = format!(
         "{}/sysn/view/init/login.ashx",
         cfg.base_url.replace(':', "%3A")
     );
     vec![
-        ("usname", escape(cfg.web_user.as_str())),
-        ("password", cfg.web_password.clone()),
+        ("usname", escape(credentials.user.as_str())),
+        ("password", credentials.password.clone()),
         ("remberus", "1".into()),
         ("remberps", String::new()),
         ("yzmcode", String::new()),

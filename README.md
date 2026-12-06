@@ -26,6 +26,7 @@
    调用方自带 `ZBAPI-Token`（OpenAPI）或非空 `session`（移动端）时按调用方身份转发，网关不覆盖、不代换身份，
    响应头 `x-bridge-identity: caller|gateway` 标明本次用的是谁。
 3. **逆向接口本地实现**：价格方案列表/详情/按客户+商品+单位取价；方案镜像定时刷新、落盘、重启即用。
+   合同明细业务类型（4102）等自定义字段经老版「合同修改」页补写（OpenAPI 会静默忽略）。
 4. **会话管理**：Web 账号密码登录（无验证码依赖）、Cookie 复用、失效自动重登；状态可查。
 5. **缓存**：转发层按路径前缀做 TTL 缓存；价格方案走整包镜像。
 6. **可读日志**：登录、刷新、转发、失败都有结构化日志（可切 JSON）。
@@ -70,6 +71,7 @@ docker compose -f deploy/docker-compose.yml up -d
 | GET | `/v1/price-schemes/{id}` | 单个方案详情（含商品行与单位） |
 | GET | `/v1/price-schemes/lookup` | 按 `customer_id`+`product_id`+`unit_id` 取价 |
 | POST | `/v1/price-schemes/refresh` | 立即刷新镜像 |
+| POST | `/v1/contracts/{ord}/detail-fields` | 经老版「合同修改」页补写合同明细业务类型（4102） |
 | ANY | `/v1/openapi/{path}` | 原样转发到智邦 `/webapi/v3/{path}`（注入 `ZBAPI-Token`） |
 | ANY | `/v1/mobile/{path}` | 原样转发到智邦 `/sysa/mobilephone/{path}`（注入 body `session`） |
 | GET | `/v1/raw?path=/SYSN/...` | 原样返回 Web 页面（只用于逆向排障） |
@@ -87,6 +89,7 @@ docker compose -f deploy/docker-compose.yml up -d
 | --- | --- | --- | --- |
 | `ZB_BASE_URL` | 是 | — | 智邦实例根地址，如 `http://192.168.2.49:2022` |
 | `ZB_WEB_USER` / `ZB_WEB_PASSWORD` | 是 | — | 逆向接口使用的 Web 账号（建议专用只读账号） |
+| `ZB_SAVE_USER` / `ZB_SAVE_PASSWORD` | 否 | — | 有合同修改权限的 UI 账号；配置后才能补写合同明细自定义字段，支持 `ZB_SAVE_PASSWORD_FILE` |
 | `ZB_API_USER` / `ZB_API_PASSWORD` | 否 | — | OpenAPI 转发账号；**不配也能启动**（调用方自带 `ZBAPI-Token`/`session` 照常，需要网关身份时返回 500 `config_error`）；支持 `ZB_API_USER_FILE` / `ZB_API_PASSWORD_FILE` |
 | `ZB_BIND` | 否 | `127.0.0.1:8099` | 监听地址，默认只监听回环 |
 | `ZB_STATE_DIR` | 否 | `./var` | 镜像与状态文件目录 |

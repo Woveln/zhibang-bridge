@@ -114,6 +114,7 @@ curl -s localhost:8099/healthz | jq
     "refreshed_at": "2026-12-03T10:51:01.105672Z",
     "last_error": null
   },
+  "contract_save": { "configured": true },
   "forward_cache": { "enabled": false, "ttl_s": 0, "hits": 0, "misses": 0, "entries": 0 }
 }
 ```
@@ -365,6 +366,59 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
 
 失败时 `parsed=0` 或 `failures>0` 都不会用残缺数据覆盖旧镜像；错误文案带计数与失败样例，
 排障见 [OPERATIONS.md](OPERATIONS.md#排障)。
+
+### POST /v1/contracts/{ord}/detail-fields
+
+经老版 WebForms「合同修改」页补写合同**明细自定义字段**。目前只支持业务类型
+（`sysIcusIInheritIdIidI4102`，下拉值：正常/赠送/样品/促销/客情关系/补损/市场活动/展会样品）。
+
+为什么需要它：智邦 OpenAPI 的 `/webapi/v3/sale/contract/add` 对明细自定义字段**静默忽略**
+（返回 200 但详情不回写，UI 元数据里这些字段 `canimport=false`）；唯一可行通道是模拟浏览器保存
+`/SYSN/view/sales/contract/contract.ashx?view=Modify`。网关会：GET 修改页取最新
+`__billsavetimestamp` 与页面模型 → 重建全部表头与明细表单参数（含 `b_f_sv_contractlist`
+控制字符表格）→ POST 保存 → 校验响应。重复提交会换时间戳重试，上游瞬时错误最多尝试 2 次。
+
+请求：
+
+```json
+{
+  "business_type": "正常",
+  "rows": [
+    { "row_id": 64, "business_type": "正常" },
+    { "row_id": 65 }
+  ]
+}
+```
+
+- `rows[].row_id` 必填，是合同详情 `contractlist[].Id`，不是商品 Id。
+- `business_type` 可选：`rows[]` 内的值优先，缺省取顶层默认值；都缺省则保留页面原值不变。
+- 值必须与智邦下拉文本一致；非法值会被智邦保存校验拒绝并原样返回错误信息。
+
+响应：
+
+```json
+{
+  "ok": true,
+  "report": {
+    "ord": 48,
+    "saved": true,
+    "attempts": 1,
+    "rows": [
+      { "row_id": 64, "business_type": "正常", "previous": "" },
+      { "row_id": 65, "business_type": "赠送", "previous": "赠送" }
+    ]
+  }
+}
+```
+
+| 错误码 | 场景 |
+| --- | --- |
+| `config_error` | 未配置 `ZB_SAVE_USER` / `ZB_SAVE_PASSWORD`，或该账号没有合同修改权限（页面 `uistate` 不是 `modify`） |
+| `bad_request` | `ord`/行 Id 非法、行 Id 在合同里不存在 |
+| `upstream_error` | 修改页打不开、保存被智邦拒绝、重复尝试后仍失败 |
+
+注意：写入者审计是 `ZB_SAVE_USER` 这个 UI 账号，不是调用方的 OpenAPI 身份；主系统应在
+合同新增并回查成功后再调用本接口，失败时保留告警、提示人工在智邦合同详情补填。
 
 ---
 

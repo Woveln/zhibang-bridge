@@ -12,8 +12,10 @@ use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
 
+use crate::contracts::{self, RowUpdate};
 use crate::error::{ApiError, ApiResult};
 use crate::schemes::{Lookup, Syncer};
+use crate::session::SessionManager;
 use crate::upstream::Upstream;
 use crate::Config;
 
@@ -21,6 +23,8 @@ pub struct AppState {
     pub cfg: Arc<Config>,
     pub upstream: Arc<Upstream>,
     pub syncer: Arc<Syncer>,
+    /// 合同明细写入会话（ZB_SAVE_USER）；未配置时 /v1/contracts 路由返回配置错误。
+    pub save_session: Option<Arc<SessionManager>>,
     pub started: Instant,
 }
 
@@ -33,6 +37,11 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/price-schemes/refresh", post(refresh))
         .route("/v1/price-schemes/lookup", get(lookup))
         .route("/v1/price-schemes/{id}", get(scheme_detail))
+        // 合同明细自定义字段：OpenAPI 写不进，走老版 WebForms 保存。
+        .route(
+            "/v1/contracts/{ord}/detail-fields",
+            post(contract_detail_fields),
+        )
         .route("/v1/openapi/{*path}", any(forward_openapi))
         .route("/v1/mobile/{*path}", any(forward_mobile))
         // 兼容别名：主系统把智邦地址直接指向网关时，原有路径无需改动。
@@ -97,6 +106,9 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
             "hits": hits,
             "misses": misses,
             "entries": entries,
+        },
+        "contract_save": {
+            "configured": state.save_session.is_some(),
         }
     }))
 }
@@ -402,6 +414,58 @@ struct RawQueryParams {
 }
 
 /// 逆向排障入口：原样返回某个 Web 页面文本。
+#[derive(serde::Deserialize)]
+struct DetailFieldsRequest {
+    /// 默认业务类型，可被行级 business_type 覆盖。
+    #[serde(default)]
+    business_type: Option<String>,
+    rows: Vec<DetailRowRequest>,
+}
+
+#[derive(serde::Deserialize)]
+struct DetailRowRequest {
+    /// 智邦合同明细行 Id（合同详情 contractlist[].Id）。
+    row_id: i64,
+    #[serde(default)]
+    business_type: Option<String>,
+}
+
+/// 合同明细自定义字段写入（业务类型 / 销售行为）。
+///
+/// OpenAPI 的 contract/add 会静默忽略这些字段，只有老版单据保存能写进去，
+/// 因此这里用独立的写入账号会话复现浏览器保存。
+async fn contract_detail_fields(
+    State(state): State<Arc<AppState>>,
+    Path(ord): Path<u64>,
+    Json(request): Json<DetailFieldsRequest>,
+) -> ApiResult<Json<Value>> {
+    let Some(session) = state.save_session.as_ref() else {
+        return Err(ApiError::config("网关未配置合同明细写入账号").with_hint(
+            "设置 ZB_SAVE_USER / ZB_SAVE_PASSWORD（账号需具备智邦「合同修改」权限）后重启网关",
+        ));
+    };
+    let default_type = request.business_type.unwrap_or_default();
+    let updates: Vec<RowUpdate> = request
+        .rows
+        .into_iter()
+        .map(|row| RowUpdate {
+            row_id: row.row_id,
+            business_type: row.business_type.unwrap_or_else(|| default_type.clone()),
+        })
+        .collect();
+    let report = contracts::save_business_types(&state.upstream, session, ord, &updates)
+        .await
+        .map_err(ApiError::from)?;
+    tracing::info!(
+        target: "contracts",
+        ord,
+        rows = report.rows.len(),
+        attempts = report.attempts,
+        "合同明细业务类型写入完成"
+    );
+    Ok(Json(json!({ "ok": true, "report": report })))
+}
+
 async fn raw_page(
     State(state): State<Arc<AppState>>,
     Query(params): Query<RawQueryParams>,
@@ -447,6 +511,7 @@ pub fn route_list() -> Vec<(&'static str, &'static str)> {
         ),
         ("GET", "/v1/price-schemes/{id}"),
         ("POST", "/v1/price-schemes/refresh"),
+        ("POST", "/v1/contracts/{ord}/detail-fields"),
         ("ANY", "/v1/openapi/{path}"),
         ("ANY", "/v1/mobile/{path}"),
         ("ANY", "/webapi/v3/{path}  (兼容别名)"),

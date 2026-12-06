@@ -1,0 +1,812 @@
+//! 合同明细自定义字段写入：智邦只在老版 WebForms「合同修改」页保存这些字段。
+//!
+//! OpenAPI 的 contract/add 与 sales/contract/detail(/edit) 都写不进明细自定义字段
+//! （前者静默忽略，后者 500），唯一可行路径是复现浏览器保存：GET 修改页拿页面模型，
+//! 按 cansave 列重建 b_f_sv_* 表单再 POST。该路径需要具备「合同修改」权限的账号，
+//! 因此使用独立的 ZB_SAVE_USER 会话，不影响只读的 ZB_WEB_USER。
+
+use anyhow::{anyhow, bail, Context, Result};
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::error::ApiError;
+use crate::session::SessionManager;
+use crate::upstream::Upstream;
+
+/// 合同明细「业务类型」自定义字段（原点实例：正常/赠送/样品/…）。
+pub const BUSINESS_TYPE_DBNAME: &str = "sysIcusIInheritIdIidI4102";
+/// 单据自定义表格的字段分隔符：控制字符 01 03。
+const FIELD_SEP: &str = "\u{1}\u{3}";
+/// 单据自定义表格的行分隔符：控制字符 02 04。
+const ROW_SEP: &str = "\u{2}\u{4}";
+const SAVE_ATTEMPTS: usize = 2;
+/// 合同明细表格在单据页面里的 listview 名称。
+const CONTRACT_LIST: &str = "contractlist";
+
+/// 一行要写入的业务类型。
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct RowUpdate {
+    /// 智邦合同明细行 Id（合同详情 contractlist[].Id）。
+    pub row_id: i64,
+    /// 业务类型下拉文本，例如「赠送」「正常」。
+    pub business_type: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RowOutcome {
+    pub row_id: i64,
+    pub business_type: String,
+    pub previous: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SaveReport {
+    pub ord: u64,
+    pub saved: bool,
+    pub attempts: usize,
+    pub rows: Vec<RowOutcome>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SaveError {
+    #[error("{0}")]
+    Config(String),
+    #[error("{0}")]
+    BadRequest(String),
+    #[error("智邦合同保存失败：{0}")]
+    Upstream(String),
+}
+
+impl From<SaveError> for ApiError {
+    fn from(err: SaveError) -> Self {
+        match err {
+            SaveError::Config(message) => ApiError::config(message).with_hint(
+                "在网关配置 ZB_SAVE_USER / ZB_SAVE_PASSWORD（账号需具备智邦「合同修改」权限）",
+            ),
+            SaveError::BadRequest(message) => ApiError::bad(message),
+            SaveError::Upstream(message) => ApiError::upstream(message),
+        }
+    }
+}
+
+fn as_upstream(err: anyhow::Error) -> SaveError {
+    SaveError::Upstream(format!("{err:#}"))
+}
+
+/// 按行 Id 改写合同明细「业务类型」，返回实际写入了哪些行。
+pub async fn save_business_types(
+    upstream: &Upstream,
+    session: &SessionManager,
+    ord: u64,
+    updates: &[RowUpdate],
+) -> Result<SaveReport, SaveError> {
+    validate_updates(updates)?;
+    let path = format!("/SYSN/view/sales/contract/contract.ashx?view=Modify&ord={ord}");
+    let mut duplicate_retries = 0;
+    let mut last_error: Option<String> = None;
+    for attempt in 1..=SAVE_ATTEMPTS {
+        let page = match upstream.web_get_with(session, &path).await {
+            Ok(page) => page,
+            Err(err) => {
+                let message = format!("{err:#}");
+                if attempt == SAVE_ATTEMPTS {
+                    return Err(SaveError::Upstream(format!(
+                        "读取合同修改页失败：{message}"
+                    )));
+                }
+                tracing::warn!(ord, attempt, error = %message, "读取合同修改页失败，重试");
+                last_error = Some(format!("读取合同修改页失败：{message}"));
+                sleep_before_retry().await;
+                continue;
+            }
+        };
+        let parsed = parse_contract_page(&page.body).map_err(as_upstream)?;
+        check_modify(&parsed)?;
+        let prepared = build_save_form(&parsed, updates)?;
+        let response = match upstream
+            .web_post_form_with(session, &path, &prepared.form)
+            .await
+        {
+            Ok(response) => response,
+            Err(err) => {
+                let message = format!("{err:#}");
+                if attempt == SAVE_ATTEMPTS {
+                    return Err(SaveError::Upstream(format!("提交合同保存失败：{message}")));
+                }
+                tracing::warn!(ord, attempt, error = %message, "提交合同保存失败，重试");
+                last_error = Some(format!("提交合同保存失败：{message}"));
+                sleep_before_retry().await;
+                continue;
+            }
+        };
+        match classify_save(&response.body) {
+            SaveOutcome::Saved => {
+                return Ok(SaveReport {
+                    ord,
+                    saved: true,
+                    attempts: attempt,
+                    rows: prepared.rows,
+                });
+            }
+            SaveOutcome::Duplicate => {
+                duplicate_retries += 1;
+                last_error = Some("智邦判定重复提交".into());
+                tracing::info!(ord, attempt, "智邦判定重复提交，重新取页面时间戳后重试");
+            }
+            SaveOutcome::Transient(message) => {
+                tracing::warn!(ord, attempt, error = %message, "智邦保存合同明细返回临时错误，重试");
+                last_error = Some(message);
+                if attempt < SAVE_ATTEMPTS {
+                    sleep_before_retry().await;
+                }
+            }
+            SaveOutcome::Rejected(message) => return Err(SaveError::Upstream(message)),
+        }
+    }
+    Err(SaveError::Upstream(if duplicate_retries > 0 {
+        "智邦连续检测到重复提交，未能保存；请稍后重试".into()
+    } else if let Some(message) = last_error {
+        message
+    } else {
+        "智邦未返回明确的保存结果".into()
+    }))
+}
+
+async fn sleep_before_retry() {
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+}
+
+fn validate_updates(updates: &[RowUpdate]) -> Result<(), SaveError> {
+    if updates.is_empty() {
+        return Err(SaveError::BadRequest("没有需要写入的合同明细行".into()));
+    }
+    for update in updates {
+        if update.business_type.trim().is_empty() {
+            return Err(SaveError::BadRequest(format!(
+                "合同明细行 {} 的业务类型为空",
+                update.row_id
+            )));
+        }
+    }
+    Ok(())
+}
+
+struct ContractPage {
+    root: Value,
+    savetimestamp: String,
+    uistate: String,
+    uistate_text: String,
+}
+
+fn parse_contract_page(html: &str) -> Result<ContractPage> {
+    let marker = "window.PageInitParams[0]=";
+    let index = html
+        .find(marker)
+        .ok_or_else(|| anyhow!("页面里没有 PageInitParams（可能不是合同修改页，或会话已失效）"))?;
+    let tail = &html[index + marker.len()..];
+    let parsed = serde_json::Deserializer::from_str(tail)
+        .into_iter::<Value>()
+        .next();
+    let root = parsed
+        .transpose()
+        .context("解析合同修改页数据失败")?
+        .ok_or_else(|| anyhow!("合同修改页数据为空"))?;
+    if !root.is_object() {
+        bail!("合同修改页数据不是对象");
+    }
+    let text = |key: &str| {
+        root.get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    let savetimestamp = text("savetimestamp");
+    if savetimestamp.is_empty() {
+        bail!("合同修改页缺少 savetimestamp，无法保存");
+    }
+    Ok(ContractPage {
+        uistate: text("uistate"),
+        uistate_text: text("uistatetext"),
+        savetimestamp,
+        root,
+    })
+}
+
+fn check_modify(page: &ContractPage) -> Result<(), SaveError> {
+    if page.uistate == "modify" {
+        return Ok(());
+    }
+    Err(SaveError::Config(format!(
+        "智邦把合同页渲染成「{}」状态（uistate={}），写入账号没有合同修改权限",
+        if page.uistate_text.is_empty() {
+            page.uistate.as_str()
+        } else {
+            page.uistate_text.as_str()
+        },
+        page.uistate
+    )))
+}
+
+#[derive(Debug)]
+struct PreparedSave {
+    form: Vec<(String, String)>,
+    rows: Vec<RowOutcome>,
+}
+
+fn build_save_form(page: &ContractPage, updates: &[RowUpdate]) -> Result<PreparedSave, SaveError> {
+    let listviews = listview_ids(&page.root);
+    let mut form = collect_header_fields(&page.root).map_err(as_upstream)?;
+    // listview 字段在页面模型里的 value 是空串，真实数据要序列化成自定义表格参数；
+    // 先清掉同名占位值，避免同一个 b_f_sv_* 出现两次。
+    for name in &listviews {
+        form.retain(|(key, _)| key != &format!("b_f_sv_{name}"));
+    }
+
+    let grid = find_grid_by_id(&page.root, CONTRACT_LIST).ok_or_else(|| {
+        SaveError::Upstream("合同修改页里没有合同明细表格（contractlist）".into())
+    })?;
+    let built = grid_rows(grid, updates)?;
+    let contract_list = table_text(&built.columns, &built.rows);
+    form.push((format!("b_f_sv_{CONTRACT_LIST}"), contract_list));
+
+    for name in listviews
+        .iter()
+        .filter(|name| name.as_str() != CONTRACT_LIST)
+    {
+        let Some(grid) = find_grid_by_id(&page.root, name) else {
+            tracing::debug!(table = %name, "页面没有该 listview 的表格数据，跳过");
+            continue;
+        };
+        let columns = save_columns(grid);
+        let rows = plain_rows(grid, &columns);
+        form.push((format!("b_f_sv_{name}"), table_text(&columns, &rows)));
+    }
+
+    for (key, value) in [
+        ("__cmdtag", "__cmd_change"),
+        ("__tempbillord", "0"),
+        ("__billsavetimestamp", page.savetimestamp.as_str()),
+        ("__msgid", "SysBillSave"),
+        ("__ajaxsign", "1"),
+    ] {
+        form.push((key.to_string(), value.to_string()));
+    }
+
+    let rows = updates
+        .iter()
+        .zip(built.previous)
+        .map(|(update, previous)| RowOutcome {
+            row_id: update.row_id,
+            business_type: update.business_type.clone(),
+            previous: previous.unwrap_or_default(),
+        })
+        .collect();
+    Ok(PreparedSave { form, rows })
+}
+
+fn table_text(columns: &[(String, usize)], rows: &[Vec<String>]) -> String {
+    let names: Vec<&str> = columns.iter().map(|(name, _)| name.as_str()).collect();
+    let mut text = names.join(FIELD_SEP);
+    text.push_str(ROW_SEP);
+    text.push_str(
+        &rows
+            .iter()
+            .map(|row| row.join(FIELD_SEP))
+            .collect::<Vec<_>>()
+            .join(ROW_SEP),
+    );
+    text
+}
+
+struct GridBuild {
+    columns: Vec<(String, usize)>,
+    rows: Vec<Vec<String>>,
+    previous: Vec<Option<String>>,
+}
+
+fn grid_rows(grid: GridView<'_>, updates: &[RowUpdate]) -> Result<GridBuild, SaveError> {
+    let columns = save_columns(grid);
+    if columns.is_empty() {
+        return Err(SaveError::Upstream("明细表格没有可保存的列".into()));
+    }
+    let id_pos = columns
+        .iter()
+        .position(|(name, _)| name == "id")
+        .ok_or_else(|| SaveError::Upstream("明细表格缺少 id 列".into()))?;
+    let business_pos = columns
+        .iter()
+        .position(|(name, _)| name == BUSINESS_TYPE_DBNAME)
+        .ok_or_else(|| {
+            SaveError::Upstream(format!("明细表格没有业务类型列（{BUSINESS_TYPE_DBNAME}）"))
+        })?;
+    let mut rows = Vec::with_capacity(grid.rows.len());
+    let mut previous: Vec<Option<String>> = vec![None; updates.len()];
+    for row in grid.rows {
+        let cells = row
+            .as_array()
+            .ok_or_else(|| SaveError::Upstream("明细行不是数组".into()))?;
+        let mut values = row_values(cells, &columns);
+        let row_id = values[id_pos]
+            .parse::<i64>()
+            .map_err(|_| SaveError::Upstream(format!("明细行 Id 不是数字：{}", values[id_pos])))?;
+        if let Some((update_index, update)) = updates
+            .iter()
+            .enumerate()
+            .find(|(_, update)| update.row_id == row_id)
+        {
+            previous[update_index] = Some(values[business_pos].clone());
+            values[business_pos] = update.business_type.clone();
+        }
+        rows.push(values);
+    }
+    if let Some((_, update)) = updates
+        .iter()
+        .enumerate()
+        .find(|(index, _)| previous[*index].is_none())
+    {
+        let existing_ids = rows
+            .iter()
+            .map(|row| row[id_pos].as_str())
+            .collect::<Vec<_>>()
+            .join("、");
+        return Err(SaveError::BadRequest(format!(
+            "合同明细里没有行 Id={}（现有行：{}）",
+            update.row_id, existing_ids
+        )));
+    }
+    Ok(GridBuild {
+        columns,
+        rows,
+        previous,
+    })
+}
+
+fn save_columns(grid: GridView<'_>) -> Vec<(String, usize)> {
+    let mut columns = Vec::new();
+    for (index, header) in grid.headers.iter().enumerate() {
+        if header.get("cansave") != Some(&Value::Bool(true)) {
+            continue;
+        }
+        let dbname = header
+            .get("dbname")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if dbname.is_empty() {
+            continue;
+        }
+        columns.push((dbname.to_string(), index));
+    }
+    columns
+}
+
+fn row_values(cells: &[Value], columns: &[(String, usize)]) -> Vec<String> {
+    columns
+        .iter()
+        .map(|(_, index)| cell_text(cells.get(*index)))
+        .collect()
+}
+
+fn plain_rows(grid: GridView<'_>, columns: &[(String, usize)]) -> Vec<Vec<String>> {
+    grid.rows
+        .iter()
+        .filter_map(Value::as_array)
+        .map(|cells| row_values(cells, columns))
+        .collect()
+}
+
+#[derive(Clone, Copy)]
+struct GridView<'a> {
+    headers: &'a [Value],
+    rows: &'a [Value],
+}
+
+/// 按 listview 的 id 找表格：页面里 addresslist / ShipAddressList / contractlist 各有自己的网格。
+fn find_grid_by_id<'a>(value: &'a Value, id: &str) -> Option<GridView<'a>> {
+    if let Some(object) = value.as_object() {
+        if object.get("id").and_then(Value::as_str) == Some(id) {
+            if let (Some(headers), Some(rows)) = (
+                object.get("headers").and_then(Value::as_array),
+                object.get("rows").and_then(Value::as_array),
+            ) {
+                if !headers.is_empty() && rows.iter().all(|row| row.as_array().is_some()) {
+                    return Some(GridView { headers, rows });
+                }
+            }
+        }
+        for child in object.values() {
+            if let Some(grid) = find_grid_by_id(child, id) {
+                return Some(grid);
+            }
+        }
+    } else if let Some(items) = value.as_array() {
+        for child in items {
+            if let Some(grid) = find_grid_by_id(child, id) {
+                return Some(grid);
+            }
+        }
+    }
+    None
+}
+
+/// 页面上的自定义表格字段（uitype=listview），含合同明细与地址列表。
+fn listview_ids(root: &Value) -> Vec<String> {
+    let mut ids = Vec::new();
+    if let Some(groups) = root.get("groups").and_then(Value::as_array) {
+        for group in groups {
+            if let Some(fields) = group.get("fields").and_then(Value::as_array) {
+                collect_listview_ids(fields, &mut ids);
+            }
+        }
+    }
+    ids
+}
+
+fn collect_listview_ids(fields: &[Value], out: &mut Vec<String>) {
+    for field in fields {
+        let Some(object) = field.as_object() else {
+            continue;
+        };
+        if object.get("uitype").and_then(Value::as_str) == Some("listview") {
+            if let Some(dbname) = object.get("dbname").and_then(Value::as_str) {
+                if !dbname.is_empty() && !out.iter().any(|item| item == dbname) {
+                    out.push(dbname.to_string());
+                }
+            }
+            continue;
+        }
+        if let Some(children) = object.get("children").and_then(Value::as_array) {
+            collect_listview_ids(children, out);
+        }
+    }
+}
+
+fn collect_header_fields(root: &Value) -> Result<Vec<(String, String)>> {
+    let groups = root
+        .get("groups")
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow!("合同修改页缺少 groups"))?;
+    let mut fields = Vec::new();
+    for group in groups {
+        if let Some(list) = group.get("fields").and_then(Value::as_array) {
+            collect_leaf_fields(list, &mut fields);
+        }
+    }
+    if fields.is_empty() {
+        bail!("合同修改页没有可提交的表头字段");
+    }
+    Ok(fields)
+}
+
+fn collect_leaf_fields(fields: &[Value], out: &mut Vec<(String, String)>) {
+    for field in fields {
+        let Some(object) = field.as_object() else {
+            continue;
+        };
+        if object.get("uitype").and_then(Value::as_str) == Some("listview") {
+            continue;
+        }
+        let children = object
+            .get("children")
+            .and_then(Value::as_array)
+            .filter(|children| !children.is_empty());
+        if let Some(children) = children {
+            collect_leaf_fields(children, out);
+            continue;
+        }
+        let dbname = object
+            .get("dbname")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if dbname.is_empty() || dbname.starts_with('@') {
+            continue;
+        }
+        out.push((format!("b_f_sv_{dbname}"), cell_text(object.get("value"))));
+    }
+}
+
+/// 页面单元格 → 表单文本：__json 包装取 fieldvalue，空则回落到选项首值。
+fn cell_text(value: Option<&Value>) -> String {
+    match value {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(text)) => match text.strip_prefix("__json:") {
+            Some(raw) => serde_json::from_str::<Value>(raw)
+                .map(|value| json_field_value(&value))
+                .unwrap_or_default(),
+            None => text.clone(),
+        },
+        Some(Value::Number(number)) => number.to_string(),
+        Some(Value::Bool(flag)) => flag.to_string(),
+        Some(other) => other.to_string(),
+    }
+}
+
+fn json_field_value(value: &Value) -> String {
+    if let Some(text) = value.get("fieldvalue").and_then(option_text) {
+        if !text.is_empty() {
+            return text;
+        }
+    }
+    value
+        .pointer("/source/options/0/v")
+        .and_then(option_text)
+        .unwrap_or_default()
+}
+
+fn option_text(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => Some(text.clone()),
+        Value::Number(number) => Some(number.to_string()),
+        Value::Bool(flag) => Some(flag.to_string()),
+        _ => None,
+    }
+}
+
+enum SaveOutcome {
+    Saved,
+    Duplicate,
+    /// 智邦页面抛出的临时错误（例如明细临时表关联异常），重取页面后可能成功。
+    Transient(String),
+    Rejected(String),
+}
+
+fn classify_save(body: &str) -> SaveOutcome {
+    if body.contains("保存成功") || body.contains("ContractSimpleList.ashx") {
+        return SaveOutcome::Saved;
+    }
+    if body.contains("重复提交") {
+        return SaveOutcome::Duplicate;
+    }
+    if body.contains("SystemErrorSign") {
+        if let Some(message) = extract_json_message(body) {
+            return SaveOutcome::Transient(message);
+        }
+    }
+    if let Some(message) = extract_pop_message(body) {
+        return SaveOutcome::Rejected(format!("智邦拒绝保存：{message}"));
+    }
+    SaveOutcome::Rejected(format!(
+        "无法识别智邦保存响应（{} 字节）：{}",
+        body.len(),
+        truncate(body, 300)
+    ))
+}
+
+fn extract_pop_message(body: &str) -> Option<String> {
+    let marker = "PopMessage(\"";
+    let index = body.find(marker)?;
+    let rest = &body[index + marker.len()..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+/// 从智邦 SystemErrorSign 页面里取出 "Message" 文本。
+fn extract_json_message(body: &str) -> Option<String> {
+    let marker = "\"Message\":\"";
+    let index = body.find(marker)?;
+    let mut out = String::new();
+    let mut escaped = false;
+    for ch in body[index + marker.len()..].chars() {
+        if escaped {
+            out.push(match ch {
+                'n' => '\n',
+                't' => '\t',
+                other => other,
+            });
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            return (!out.is_empty()).then_some(out);
+        } else {
+            out.push(ch);
+        }
+    }
+    None
+}
+
+fn truncate(text: &str, limit: usize) -> String {
+    text.chars().take(limit).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn listview(dbname: &str) -> Value {
+        json!({"dbname": dbname, "uitype": "listview", "value": ""})
+    }
+
+    fn row(cells: &[Value]) -> Value {
+        Value::Array(cells.to_vec())
+    }
+
+    fn grid(id: &str, headers: Vec<Value>, rows: Vec<Value>) -> Value {
+        json!({"id": id, "headers": headers, "rows": rows})
+    }
+
+    fn headers() -> Vec<Value> {
+        let mut headers: Vec<Value> = (0..20)
+            .map(|index| json!({"dbname": format!("filler{index}"), "cansave": false}))
+            .collect();
+        headers.extend([
+            json!({"dbname": "id", "cansave": true}),
+            json!({"dbname": "GoodsId", "cansave": true}),
+            json!({"dbname": BUSINESS_TYPE_DBNAME, "cansave": true}),
+            json!({"dbname": "num1", "cansave": true}),
+            json!({"dbname": "money1", "cansave": true}),
+        ]);
+        headers
+    }
+
+    fn full_row(id: i64, goods: i64, business: &str, num: &str, money: &str) -> Value {
+        let mut cells = vec![Value::Null; 20];
+        cells.extend([
+            json!(id),
+            json!(goods),
+            json!(business),
+            json!(num),
+            json!(money),
+        ]);
+        row(&cells)
+    }
+
+    fn sample_page(uistate: &str) -> String {
+        let address_headers = vec![
+            json!({"dbname": "addressId", "cansave": true}),
+            json!({"dbname": "receiver", "cansave": true}),
+        ];
+        let address_rows = vec![row(&[json!(1), json!("张三")])];
+        let page = json!({
+            "uistate": uistate,
+            "uistatetext": "修改",
+            "savetimestamp": "ZB202601010000000000S0001",
+            "groups": [
+                {"fields": [
+                    {"dbname": "company", "value": "123"},
+                    {"dbname": "companydiv", "children": [
+                        {"dbname": "bz", "value": ""},
+                        {"dbname": "xxdj", "value": "1"}
+                    ]},
+                    {"dbname": "@field_i__1", "value": "忽略"},
+                    listview("addresslist"),
+                    listview("contractlist")
+                ]},
+                {"fields": [{"dbname": "title", "value": "测试合同"}]}
+            ],
+            "layers": [{"children": [
+                grid("addresslist", address_headers, address_rows),
+                grid("contractlist", headers(), vec![
+                    full_row(64, 2528, "正常", "2", "12.5"),
+                    full_row(65, 2529, "正常", "1", "0")
+                ])
+            ]}]
+        });
+        format!("<html><script>window.PageInitParams[0]={page};</script></html>")
+    }
+
+    fn updates() -> Vec<RowUpdate> {
+        vec![RowUpdate {
+            row_id: 64,
+            business_type: "赠送".into(),
+        }]
+    }
+
+    fn prepared(uistate: &str) -> PreparedSave {
+        let html = sample_page(uistate);
+        let page = parse_contract_page(&html).unwrap();
+        build_save_form(&page, &updates()).unwrap()
+    }
+
+    #[test]
+    fn rebuilds_header_and_grid_form() {
+        let save = prepared("modify");
+        let field = |name: &str| {
+            save.form
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.clone())
+        };
+        assert_eq!(field("b_f_sv_company").as_deref(), Some("123"));
+        assert_eq!(field("b_f_sv_bz").as_deref(), Some(""));
+        assert_eq!(field("b_f_sv_title").as_deref(), Some("测试合同"));
+        assert!(field("b_f_sv_companydiv").is_none());
+        assert!(field("b_f_sv_@field_i__1").is_none());
+        assert_eq!(field("__cmdtag").as_deref(), Some("__cmd_change"));
+        assert_eq!(
+            field("__billsavetimestamp").as_deref(),
+            Some("ZB202601010000000000S0001")
+        );
+        assert_eq!(
+            save.form
+                .iter()
+                .filter(|(key, _)| key == "b_f_sv_contractlist")
+                .count(),
+            1,
+            "合同明细参数只能出现一次"
+        );
+        assert_eq!(
+            field("b_f_sv_addresslist").as_deref(),
+            Some("addressId\u{1}\u{3}receiver\u{2}\u{4}1\u{1}\u{3}张三")
+        );
+        let list = field("b_f_sv_contractlist").unwrap();
+        let (names, rows) = list.split_once(ROW_SEP).unwrap();
+        let names: Vec<&str> = names.split(FIELD_SEP).collect();
+        assert_eq!(
+            names,
+            ["id", "GoodsId", BUSINESS_TYPE_DBNAME, "num1", "money1"]
+        );
+        let rows: Vec<Vec<&str>> = rows
+            .split(ROW_SEP)
+            .map(|row| row.split(FIELD_SEP).collect())
+            .collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0], ["64", "2528", "赠送", "2", "12.5"]);
+        assert_eq!(rows[1], ["65", "2529", "正常", "1", "0"]);
+        assert_eq!(save.rows[0].previous, "正常");
+    }
+
+    #[test]
+    fn rejects_page_without_modify_permission() {
+        let html = sample_page("details");
+        let page = parse_contract_page(&html).unwrap();
+        let err = check_modify(&page).unwrap_err();
+        assert!(matches!(err, SaveError::Config(_)));
+    }
+
+    #[test]
+    fn rejects_unknown_row_id() {
+        let html = sample_page("modify");
+        let page = parse_contract_page(&html).unwrap();
+        let err = build_save_form(
+            &page,
+            &[RowUpdate {
+                row_id: 999,
+                business_type: "赠送".into(),
+            }],
+        )
+        .unwrap_err();
+        assert!(matches!(err, SaveError::BadRequest(message) if message.contains("999")));
+    }
+
+    #[test]
+    fn cell_text_unwraps_json_and_falls_back_to_options() {
+        assert_eq!(cell_text(Some(&json!(null))), "");
+        assert_eq!(cell_text(Some(&json!(358))), "358");
+        assert_eq!(cell_text(Some(&json!("普通"))), "普通");
+        let filled = json!({"fieldvalue": "358", "source": {}});
+        assert_eq!(
+            cell_text(Some(&Value::String(format!("__json:{filled}")))),
+            "358"
+        );
+        let empty = json!({"fieldvalue": "", "source": {"options": [{"v": 204}]}});
+        assert_eq!(
+            cell_text(Some(&Value::String(format!("__json:{empty}")))),
+            "204"
+        );
+    }
+
+    #[test]
+    fn classify_save_recognizes_success_duplicate_and_rejection() {
+        assert!(matches!(
+            classify_save("<ajaxscript>保存成功</ajaxscript>"),
+            SaveOutcome::Saved
+        ));
+        assert!(matches!(
+            classify_save("PopMessage(\"无法保存，系统检测到重复提交。\")"),
+            SaveOutcome::Duplicate
+        ));
+        let outcome = classify_save(
+            "<ajaxscript>(app||parent.app).PopMessage(\"请选择关联客户！\",1)</ajaxscript>",
+        );
+        assert!(
+            matches!(outcome, SaveOutcome::Rejected(message) if message.contains("请选择关联客户"))
+        );
+        let transient = classify_save(
+            "<script>window.PageInitParams[0]={\"SystemErrorSign\":true,\"Message\":\"GetValue失败(列名 'id' 无效。)\"}</script>",
+        );
+        assert!(
+            matches!(transient, SaveOutcome::Transient(message) if message.contains("GetValue失败"))
+        );
+    }
+}

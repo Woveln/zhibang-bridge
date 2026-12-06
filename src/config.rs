@@ -19,6 +19,10 @@ pub struct Config {
     /// OpenAPI 账号（用于转发 /webapi/v3/*）；未配置时仍可启动，转发按调用方身份或返回 config_error
     pub api_user: Option<String>,
     pub api_password: Option<String>,
+    /// 合同明细写入账号（可选）：智邦合同明细自定义字段只能走老版 WebForms 保存，
+    /// 需要具备「合同修改」权限的账号；与只读的 ZB_WEB_USER 分开配置，避免扩大读账号权限。
+    pub save_user: Option<String>,
+    pub save_password: Option<String>,
     pub http_timeout: Duration,
     /// 镜像与状态文件目录
     pub state_dir: PathBuf,
@@ -86,6 +90,13 @@ impl Config {
                 .collect::<Vec<_>>()
         });
 
+        let save_user = secret_optional("ZB_SAVE_USER")?;
+        let save_password = secret_optional("ZB_SAVE_PASSWORD")?;
+        anyhow::ensure!(
+            save_user.is_some() == save_password.is_some(),
+            "ZB_SAVE_USER 与 ZB_SAVE_PASSWORD 必须同时配置（合同明细写入账号）"
+        );
+
         Ok(Self {
             base_url,
             bind: var("ZB_BIND").unwrap_or_else(|| "127.0.0.1:8099".into()),
@@ -93,6 +104,8 @@ impl Config {
             web_password: secret("ZB_WEB_PASSWORD")?,
             api_user: secret_optional("ZB_API_USER")?,
             api_password: secret_optional("ZB_API_PASSWORD")?,
+            save_user,
+            save_password,
             http_timeout: seconds("ZB_HTTP_TIMEOUT_SECONDS", 30),
             state_dir: PathBuf::from(var("ZB_STATE_DIR").unwrap_or_else(|| "./var".into())),
             scheme_sync_interval: seconds("ZB_SCHEME_SYNC_SECONDS", 1800),
@@ -149,6 +162,14 @@ impl Config {
         self.api_credentials().is_ok()
     }
 
+    /// 合同明细写入账号；未配置时为 None（写入路由返回配置错误）。
+    pub fn save_credentials(&self) -> Option<(&str, &str)> {
+        match (&self.save_user, &self.save_password) {
+            (Some(user), Some(password)) => Some((user.as_str(), password.as_str())),
+            _ => None,
+        }
+    }
+
     /// 测试用配置：不读环境变量，默认不带 OpenAPI 账号。
     #[cfg(test)]
     pub(crate) fn for_test(base_url: &str) -> Self {
@@ -159,6 +180,8 @@ impl Config {
             web_password: "test-password".into(),
             api_user: None,
             api_password: None,
+            save_user: None,
+            save_password: None,
             http_timeout: Duration::from_secs(5),
             state_dir: PathBuf::from("./var"),
             scheme_sync_interval: Duration::from_secs(1800),

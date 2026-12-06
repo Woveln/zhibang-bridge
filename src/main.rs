@@ -4,6 +4,7 @@
 
 mod cache;
 mod config;
+mod contracts;
 mod crypto;
 mod error;
 mod routes;
@@ -41,6 +42,15 @@ async fn main() -> Result<()> {
         .context("构建 HTTP 客户端失败")?;
 
     let session = Arc::new(SessionManager::new(cfg.clone(), http.clone()));
+    // 合同明细写入账号：只在配置了 ZB_SAVE_USER 时创建，读接口仍用 ZB_WEB_USER。
+    let save_session = cfg.save_credentials().map(|(user, password)| {
+        Arc::new(SessionManager::with_credentials(
+            cfg.clone(),
+            http.clone(),
+            user,
+            password,
+        ))
+    });
     let upstream = Arc::new(Upstream::new(cfg.clone(), http, session));
     let mirror = Mirror::new(&cfg.state_dir);
     if let Err(err) = mirror.load_from_disk().await {
@@ -52,6 +62,7 @@ async fn main() -> Result<()> {
         cfg: cfg.clone(),
         upstream,
         syncer: syncer.clone(),
+        save_session,
         started: std::time::Instant::now(),
     });
 
@@ -69,6 +80,7 @@ async fn main() -> Result<()> {
         base_url = %cfg.base_url,
         account = %session_account(&cfg),
         openapi_identity = cfg.has_api_credentials(),
+        contract_save = cfg.save_credentials().is_some(),
         cache_ttl_s = cfg.forward_cache_ttl.as_secs(),
         "智邦接入网关已启动"
     );

@@ -70,19 +70,80 @@ impl Upstream {
 
     /// 取一个 Web 页面；遇到登录页自动重登并重试一次。
     pub async fn web_get(&self, path: &str) -> Result<WebPage> {
-        self.web_get_inner(path, true).await
+        self.web_get_session(&self.session, path, true).await
     }
 
     /// 取原始页面，不把登录页当作会话失效（/v1/raw 排障用，可以专门抓登录页本身）。
     pub async fn web_get_lenient(&self, path: &str) -> Result<WebPage> {
-        self.web_get_inner(path, false).await
+        self.web_get_session(&self.session, path, false).await
     }
 
-    async fn web_get_inner(&self, path: &str, detect_login: bool) -> Result<WebPage> {
+    /// 用指定会话取页面：合同明细写入走独立的写入账号，避免扩大只读账号权限。
+    pub async fn web_get_with(&self, session: &SessionManager, path: &str) -> Result<WebPage> {
+        self.web_get_session(session, path, true).await
+    }
+
+    /// 用指定会话提交 WebForms 表单（application/x-www-form-urlencoded）。
+    ///
+    /// 智邦老版单据保存只认表单 POST + 页面 Cookie；响应可能是 ajaxscript 片段。
+    pub async fn web_post_form_with(
+        &self,
+        session: &SessionManager,
+        path: &str,
+        form: &[(String, String)],
+    ) -> Result<WebPage> {
+        let url = self.web_url(path)?;
+        let payload = encode_form(form);
+        let mut last_error = None;
+        for attempt in 0..2 {
+            let cookie = session.cookie(attempt > 0).await?;
+            let started = Instant::now();
+            let response = self
+                .http
+                .post(&url)
+                .header(reqwest::header::COOKIE, cookie)
+                .header(
+                    reqwest::header::CONTENT_TYPE,
+                    "application/x-www-form-urlencoded",
+                )
+                .header(reqwest::header::USER_AGENT, "zhibang-bridge/0.1")
+                .body(payload.clone())
+                .send()
+                .await
+                .with_context(|| format!("请求 {url} 失败"))?;
+            let status = response.status().as_u16();
+            let content_type = response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let body = response.text().await.context("读取响应失败")?;
+            let page = WebPage {
+                status,
+                content_type,
+                body,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+            };
+            if looks_like_login(&page) {
+                session.invalidate("提交表单后被重定向到登录页").await;
+                last_error = Some(anyhow!("智邦返回登录页（HTTP {}）", page.status));
+                continue;
+            }
+            return Ok(page);
+        }
+        Err(last_error.unwrap_or_else(|| anyhow!("请求 {url} 失败")))
+    }
+
+    async fn web_get_session(
+        &self,
+        session: &SessionManager,
+        path: &str,
+        detect_login: bool,
+    ) -> Result<WebPage> {
         let url = self.web_url(path)?;
         let mut last_error = None;
         for attempt in 0..2 {
-            let cookie = self.session.cookie(attempt > 0).await?;
+            let cookie = session.cookie(attempt > 0).await?;
             let started = Instant::now();
             let response = self
                 .http
@@ -107,7 +168,7 @@ impl Upstream {
             };
 
             if detect_login && looks_like_login(&page) {
-                self.session.invalidate("响应被重定向到登录页").await;
+                session.invalidate("响应被重定向到登录页").await;
                 last_error = Some(anyhow!("智邦返回登录页（HTTP {}）", page.status));
                 continue;
             }
@@ -397,6 +458,26 @@ fn token_rejected(body: &[u8]) -> bool {
     text.contains("token无效") || text.contains("token expired") || text.contains("token失效")
 }
 
+/// application/x-www-form-urlencoded 编码：空格编码为 %20，服务端同样接受。
+fn encode_form(form: &[(String, String)]) -> String {
+    use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
+    const FORM: &AsciiSet = &NON_ALPHANUMERIC
+        .remove(b'*')
+        .remove(b'-')
+        .remove(b'.')
+        .remove(b'_');
+    form.iter()
+        .map(|(key, value)| {
+            format!(
+                "{}={}",
+                utf8_percent_encode(key, FORM),
+                utf8_percent_encode(value, FORM)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
 fn looks_like_login(page: &WebPage) -> bool {
     if page.status == 302 || page.status == 401 || page.status == 403 {
         return true;
@@ -415,6 +496,19 @@ fn truncate(input: &str, limit: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encode_form_matches_urlencoded_rules() {
+        let encoded = encode_form(&[
+            ("__cmdtag".into(), "__cmd_change".into()),
+            ("b_f_sv_company".into(), "测试 客户".into()),
+            ("b_f_sv_contractlist".into(), "abc".into()),
+        ]);
+        assert_eq!(
+            encoded,
+            "__cmdtag=__cmd_change&b_f_sv_company=%E6%B5%8B%E8%AF%95%20%E5%AE%A2%E6%88%B7&b_f_sv_contractlist=a%01%03b%02%04c"
+        );
+    }
 
     #[test]
     fn injects_session_into_json_object() {
