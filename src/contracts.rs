@@ -5,6 +5,8 @@
 //! 按 cansave 列重建 b_f_sv_* 表单再 POST。该路径需要具备「合同修改」权限的账号，
 //! 因此使用独立的 ZB_SAVE_USER 会话，不影响只读的 ZB_WEB_USER。
 
+use std::collections::BTreeMap;
+
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Serialize;
 use serde_json::Value;
@@ -23,13 +25,17 @@ const SAVE_ATTEMPTS: usize = 2;
 /// 合同明细表格在单据页面里的 listview 名称。
 const CONTRACT_LIST: &str = "contractlist";
 
-/// 一行要写入的业务类型。
-#[derive(Debug, Clone, serde::Deserialize)]
+/// 一行要写入的明细字段。
+#[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct RowUpdate {
     /// 智邦合同明细行 Id（合同详情 contractlist[].Id）。
     pub row_id: i64,
     /// 业务类型下拉文本，例如「赠送」「正常」。
     pub business_type: String,
+    /// 其它明细列：页面 dbname → 文本值。智邦页面按文本提交，这里不做数值转换；
+    /// 不在合同明细可保存列里的键会被跳过，并在响应的 notes 里说明。
+    #[serde(default)]
+    pub fields: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -45,6 +51,9 @@ pub struct SaveReport {
     pub saved: bool,
     pub attempts: usize,
     pub rows: Vec<RowOutcome>,
+    /// 被跳过或需要人工留意的项（如明细列不存在）；为空时不输出，保持与旧版响应一致。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -126,6 +135,7 @@ pub async fn save_business_types(
                     saved: true,
                     attempts: attempt,
                     rows: prepared.rows,
+                    notes: prepared.notes,
                 });
             }
             SaveOutcome::Duplicate => {
@@ -231,6 +241,7 @@ fn check_modify(page: &ContractPage) -> Result<(), SaveError> {
 struct PreparedSave {
     form: Vec<(String, String)>,
     rows: Vec<RowOutcome>,
+    notes: Vec<String>,
 }
 
 fn build_save_form(page: &ContractPage, updates: &[RowUpdate]) -> Result<PreparedSave, SaveError> {
@@ -281,7 +292,11 @@ fn build_save_form(page: &ContractPage, updates: &[RowUpdate]) -> Result<Prepare
             previous: previous.unwrap_or_default(),
         })
         .collect();
-    Ok(PreparedSave { form, rows })
+    Ok(PreparedSave {
+        form,
+        rows,
+        notes: built.skipped,
+    })
 }
 
 fn table_text(columns: &[(String, usize)], rows: &[Vec<String>]) -> String {
@@ -302,6 +317,8 @@ struct GridBuild {
     columns: Vec<(String, usize)>,
     rows: Vec<Vec<String>>,
     previous: Vec<Option<String>>,
+    /// 请求里给了、但合同明细表格没有可保存的列：跳过并记录，不中断保存。
+    skipped: Vec<String>,
 }
 
 fn grid_rows(grid: GridView<'_>, updates: &[RowUpdate]) -> Result<GridBuild, SaveError> {
@@ -321,6 +338,7 @@ fn grid_rows(grid: GridView<'_>, updates: &[RowUpdate]) -> Result<GridBuild, Sav
         })?;
     let mut rows = Vec::with_capacity(grid.rows.len());
     let mut previous: Vec<Option<String>> = vec![None; updates.len()];
+    let mut skipped: Vec<String> = Vec::new();
     for row in grid.rows {
         let cells = row
             .as_array()
@@ -335,6 +353,18 @@ fn grid_rows(grid: GridView<'_>, updates: &[RowUpdate]) -> Result<GridBuild, Sav
             .find(|(_, update)| update.row_id == row_id)
         {
             previous[update_index] = Some(values[business_pos].clone());
+            // 先按 dbname 批量写其它列，业务类型最后写，保持原有优先级。
+            for (dbname, text) in &update.fields {
+                if dbname == BUSINESS_TYPE_DBNAME {
+                    continue;
+                }
+                match columns.iter().position(|(name, _)| name == dbname) {
+                    Some(position) => values[position] = text.clone(),
+                    None => skipped.push(format!(
+                        "明细列 {dbname} 不在合同明细可保存列中，已跳过（行 Id={row_id}）"
+                    )),
+                }
+            }
             values[business_pos] = update.business_type.clone();
         }
         rows.push(values);
@@ -358,6 +388,7 @@ fn grid_rows(grid: GridView<'_>, updates: &[RowUpdate]) -> Result<GridBuild, Sav
         columns,
         rows,
         previous,
+        skipped,
     })
 }
 
@@ -689,7 +720,27 @@ mod tests {
         vec![RowUpdate {
             row_id: 64,
             business_type: "赠送".into(),
+            fields: BTreeMap::new(),
         }]
+    }
+
+    fn prepared_with(updates: &[RowUpdate]) -> PreparedSave {
+        let html = sample_page("modify");
+        let page = parse_contract_page(&html).unwrap();
+        build_save_form(&page, updates).unwrap()
+    }
+
+    fn contract_list_rows(save: &PreparedSave) -> Vec<Vec<String>> {
+        let text = save
+            .form
+            .iter()
+            .find(|(key, _)| key == "b_f_sv_contractlist")
+            .map(|(_, value)| value.clone())
+            .unwrap();
+        let (_, rows) = text.split_once(ROW_SEP).unwrap();
+        rows.split(ROW_SEP)
+            .map(|row| row.split(FIELD_SEP).map(str::to_string).collect())
+            .collect()
     }
 
     fn prepared(uistate: &str) -> PreparedSave {
@@ -747,6 +798,56 @@ mod tests {
     }
 
     #[test]
+    fn patches_additional_columns_by_dbname() {
+        let mut fields = BTreeMap::new();
+        fields.insert("num1".to_string(), "3".to_string());
+        fields.insert("money1".to_string(), "9.99".to_string());
+        let save = prepared_with(&[RowUpdate {
+            row_id: 64,
+            business_type: "赠送".into(),
+            fields,
+        }]);
+        let rows = contract_list_rows(&save);
+        assert_eq!(rows[0], ["64", "2528", "赠送", "3", "9.99"]);
+        assert_eq!(rows[1], ["65", "2529", "正常", "1", "0"]);
+        assert!(save.notes.is_empty());
+    }
+
+    #[test]
+    fn skips_unknown_columns_with_note_and_keeps_business_type() {
+        let mut fields = BTreeMap::new();
+        fields.insert("nosuchcolumn".to_string(), "1".to_string());
+        let save = prepared_with(&[RowUpdate {
+            row_id: 65,
+            business_type: "赠送".into(),
+            fields,
+        }]);
+        let rows = contract_list_rows(&save);
+        assert_eq!(rows[1], ["65", "2529", "赠送", "1", "0"]);
+        assert_eq!(save.notes.len(), 1);
+        assert!(save.notes[0].contains("nosuchcolumn"));
+        assert!(save.notes[0].contains("65"));
+    }
+
+    #[test]
+    fn empty_fields_keeps_legacy_payload_byte_for_byte() {
+        let save = prepared_with(&updates());
+        let text = save
+            .form
+            .iter()
+            .find(|(key, _)| key == "b_f_sv_contractlist")
+            .map(|(_, value)| value.clone())
+            .unwrap();
+        let expected = ["id", "GoodsId", BUSINESS_TYPE_DBNAME, "num1", "money1"].join(FIELD_SEP)
+            + ROW_SEP
+            + &["64", "2528", "赠送", "2", "12.5"].join(FIELD_SEP)
+            + ROW_SEP
+            + &["65", "2529", "正常", "1", "0"].join(FIELD_SEP);
+        assert_eq!(text, expected);
+        assert!(save.notes.is_empty(), "旧版请求不产生 notes");
+    }
+
+    #[test]
     fn rejects_page_without_modify_permission() {
         let html = sample_page("details");
         let page = parse_contract_page(&html).unwrap();
@@ -763,6 +864,7 @@ mod tests {
             &[RowUpdate {
                 row_id: 999,
                 business_type: "赠送".into(),
+                fields: BTreeMap::new(),
             }],
         )
         .unwrap_err();
