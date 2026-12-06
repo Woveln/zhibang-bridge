@@ -34,13 +34,13 @@ cargo build --release
 
 ```bash
 # 发版：标签必须与 Cargo.toml 的 version 一致，否则 CI 直接失败
-git tag -a v0.2.0 -m "zhibang-bridge 0.2.0" && git push origin v0.2.0
+git tag -a v2.0.1 -m "zhibang-bridge 2.0.1" && git push origin v2.0.1
 
-docker pull ghcr.io/woveln/zhibang-bridge:0.2.0
+docker pull ghcr.io/woveln/zhibang-bridge:2.0.1
 ```
 
 - 平台：`linux/amd64`（部署机是 x86_64；要 arm64 再在 workflow 里加回来）；
-- 标签：`0.2.0`、`0.2`、`0`、`latest`；手动触发的校验构建额外产 `sha-<短提交>`，正式发版不产；
+- 标签：`2.0.1`、`2.0`、`2`、`latest`；手动触发的校验构建额外产 `sha-<短提交>`，正式发版不产；
 - 体积约 9 MB，一次拉取几十秒。
 
 容器内已固定 `ZB_BIND=0.0.0.0:8099`、`ZB_STATE_DIR=/var/lib/zhibang-bridge`（uid 10001 可写），
