@@ -248,7 +248,7 @@ impl Mirror {
 
 /// 智邦实例运行在 +08:00，方案有效期是本地时间字符串；固定按 +08:00 解释，
 /// 避免宿主机时区不同导致有效期判断偏移。
-const ERP_UTC_OFFSET_HOURS: i32 = 8;
+pub(crate) const ERP_UTC_OFFSET_HOURS: i32 = 8;
 
 fn erp_now() -> chrono::NaiveDateTime {
     let offset =

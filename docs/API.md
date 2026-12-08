@@ -39,6 +39,7 @@
 | `bad_request` | 400 | 参数缺失或格式错误 | 修正参数，不要重试 |
 | `unauthorized` | 401 | 缺少/错误的 Bearer Token | 检查 `ZB_ACCESS_TOKEN` 配置 |
 | `not_found` | 404 | 镜像里没有该方案 | 换成"按客户+商品+单位取价"，不要按 Id 猜 |
+| `field_not_found` | 404 | 字段在合同添加页不存在，或存在但没有 `source.options`（不是下拉） | 检查 `dbname`；不要按字段名猜下拉值 |
 | `upstream_error` | 502 | 智邦不可达、返回登录页、返回非 JSON | 可重试 1 次；持续失败查 [OPERATIONS.md](OPERATIONS.md#排障) |
 | `config_error` | 500 | 网关自身配置缺失：需要以网关身份访问智邦，但没配 `ZB_API_USER`/`ZB_API_PASSWORD`，调用方也没自带身份 | 按 `hint` 补齐网关 OpenAPI 账号后重启，或让调用方自带 `ZBAPI-Token`/`body.session` |
 
@@ -419,6 +420,69 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
 
 注意：写入者审计是 `ZB_SAVE_USER` 这个 UI 账号，不是调用方的 OpenAPI 身份；主系统应在
 合同新增并回查成功后再调用本接口，失败时保留告警、提示人工在智邦合同详情补填。
+
+### GET /v1/fields/{dbname}/options
+
+按 `dbname` 读取智邦后台为自定义字段配置的下拉选项，供开单页「业务类型」等下拉实时渲染。
+`dbname` 就是智邦页面里的字段名，**不要求**拼 `@contractlist_` 前缀：网关会在整份合同添加页的
+`PageInitParams` 里递归查找同名字段，明细网格 `headers`、表头 `groups` 字段、内置字段都能命中。
+
+**鉴权**：与其它 `/v1/*` 接口一致；设置 `ZB_ACCESS_TOKEN` 后要求
+`Authorization: Bearer <token>`。
+
+**数据来源**：只读
+
+```
+GET /SYSN/view/sales/contract/contract.ashx?view=Add
+```
+
+这个页面只读、不加锁、不产生单据。**绝不使用** `view=Modify` 的合同修改页取选项：那是写操作会话，
+会给合同加锁，还需要 `ZB_SAVE_USER` 权限。取选项只用网关的 `ZB_WEB_USER` 只读 Web 会话。
+
+查询参数：
+
+| 参数 | 必填 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `refresh` | 否 | — | `1`（或 `true`）= 绕过 TTL 强制抓取一次 |
+
+成功响应：
+
+```json
+{
+  "ok": true,
+  "dbname": "sysIcusIInheritIdIidI4102",
+  "label": "业务类型",
+  "options": [
+    { "value": "正常", "label": "正常" },
+    { "value": "赠送", "label": "赠送" },
+    { "value": "样品", "label": "样品" }
+  ],
+  "fetched_at": "2026-12-08T21:30:00+08:00",
+  "stale": false
+}
+```
+
+- `label` 取字段的 `title`；`options[].value` 取页面里的 `v`，`options[].label` 取 `n`，顺序与页面一致。
+- `fetched_at` 是**上次成功抓取**的时间，RFC3339 带 `+08:00` 本地偏移。
+- `stale=false` 表示本次返回的是新鲜值或 TTL 内缓存；`stale=true` 表示本次刷新失败，返回的是
+  上次成功值（`fetched_at` 不前进）。
+
+错误：
+
+| code | HTTP | 场景 |
+| --- | --- | --- |
+| `unauthorized` | 401 | 未带/带错 Bearer Token |
+| `field_not_found` | 404 | `dbname` 在添加页里不存在，或存在但没有 `source.options`（不是下拉） |
+| `upstream_error` | 502 | 添加页打不开、没有 `PageInitParams`、整页找不到任何下拉选项（页面结构变化），且没有可回退的旧值 |
+
+**缓存与刷新语义**：
+
+- 缓存的是**整份添加页解析结果**，一次抓取服务所有 `dbname`；默认 TTL 300 秒，可用
+  `ZB_FIELD_OPTIONS_TTL_SECONDS` 调整，`0` 表示不缓存、每次请求都重新抓。
+- 单飞：并发请求只触发一次上游抓取，并发 `refresh=1` 也只抓一次。
+- 启动时不预热，首次请求才抓；`refresh=1` 强制抓一次。
+- TTL 过期后刷新失败：有上次成功值 → `200` + `stale: true`；从未成功过 → `502 upstream_error`。
+- 刷新失败不会清掉旧值；下一次请求会继续尝试刷新。
 
 ---
 
