@@ -1,98 +1,110 @@
 # AGENTS.md
 
-面向在本仓库工作的自动化代理和开发者。先读本文件和 [README.md](README.md)。
+你正在一个从 `main` 切出的 Orca worktree 里为 **zhibang-bridge** 工作。这是一个 Rust/Axum
+编写的**智邦 ERP 接入网关**：把智邦公开的 OpenAPI 和逆向得到的 Web 接口收敛成一个本地进程，
+供 `erp-sales-ordering`（销售开单系统，另一个仓库）调用。默认分支是 `main`，对外契约见
+[docs/API.md](docs/API.md)。它不是业务系统：不存订单、不做审批、不做单位换算、不算阶梯价；
+它是**唯一**允许直接访问智邦的进程，`/v1/*` 的字段一旦发布只增不改。
 
-## 这个项目是什么
+## Worktree 初始化
 
-`zhibang-bridge` 是智邦 ERP 的**接入网关**：把智邦公开的 OpenAPI 和我们逆向出来的 Web 接口
-收敛成一个本地进程，供 `erp-sales-ordering`（销售开单系统）调用。
+仓库根的 [`orca.yaml`](orca.yaml) 定义 Orca 钩子，实际逻辑在
+[`scripts/worktree-setup.sh`](scripts/worktree-setup.sh)：
 
-- 它不是业务系统：不存订单、不做审批、不做单位换算、不算阶梯价。
-- 它是**唯一**允许直接访问智邦的进程。主系统只与它对话。
-- 它的输出是契约：`/v1/*` 的字段一旦发布就只增不改（见 [docs/API.md](docs/API.md)）。
+- `scripts.initialize`（每台机器首次准备仓库时跑一次）→ `bash scripts/worktree-setup.sh --initialize`，
+  通过 `rustup component add rustfmt clippy` 准备格式化与 lint 组件；没有 `rustup` 时只告警；
+- `scripts.setup`（每次 Orca 新建 worktree 时跑）→ `bash scripts/worktree-setup.sh`，
+  检查 `cargo`/`rustc` 并打印版本、检查 rustfmt/clippy、执行 `cargo fetch --locked` 预取依赖；
+  **默认不构建**，不生成 `target/`。原因：每个 worktree 的 `target/` 约 800M，而冷构建只要约 15 秒，
+  预构建反而把 99.9% 的 worktree 写入花在了一次性产物上。
 
-## 常用命令
+需要预热 `target/` 时（例如要立刻跑测试）用 `BUILD=1 bash scripts/worktree-setup.sh` 或
+`bash scripts/worktree-setup.sh --build`；构建失败只告警，不阻塞 worktree。脚本幂等，不碰 Docker、
+不部署、不访问智邦。
+
+**注意**：Orca 首次打开本仓库时会请求一次性的 workspace **信任（trust）授权**；授权之前不会执行
+仓库内的钩子，需要手动跑上面的命令。
+
+## 目录与模块
+
+| 路径 | 职责 |
+| --- | --- |
+| `src/main.rs` | 装配、日志、启动序列、价格方案定时同步、优雅退出、`--healthcheck` |
+| `src/config.rs` | 环境变量（`ZB_` 前缀）→ 配置；凭据支持 `*_FILE` |
+| `src/routes.rs` | HTTP 路由、Bearer 中间件、调用方/网关身份透传、错误映射 |
+| `src/upstream.rs` | 出站请求：Web 页面、OpenAPI 转发、移动端转发、转发层 TTL 缓存 |
+| `src/session.rs` | Web 会话：账号密码登录、Cookie 复用、失效自动重登 |
+| `src/schemes.rs` | 价格方案：详情页解析、镜像落盘与同步、按客户+商品+单位取价 |
+| `src/contracts.rs` | 合同明细自定义字段（业务类型 4102）：经老版「合同修改」页写入，用独立 `ZB_SAVE_USER` 会话 |
+| `src/crypto.rs` | 登录表单编码（base64 + 换位 + 盐）与 `ord` 掩码 |
+| `src/cache.rs` | 极简 TTL 缓存（无 LRU，超容量清最旧） |
+| `src/error.rs` | `ApiError` → `{"ok":false,"error":{...}}` 统一信封 |
+| `docs/` | `API.md` 对外契约、`ARCHITECTURE.md` 模块与数据流、`REVERSE-ENGINEERING.md` 逆向结论、`OPERATIONS.md` 部署运维 |
+| `deploy/` | `docker-compose.yml` 单机部署示例 |
+| `.github/workflows/` | `ci.yml`（fmt/clippy/test；仅 `v*` 标签构建镜像）、`cleanup.yml`（手动清理镜像） |
+| `scripts/` | `worktree-setup.sh`，由 `orca.yaml` 调用 |
+
+## 常用命令（与 CI 一致）
+
+CI 的 check job（`.github/workflows/ci.yml`）跑下面三条；`--locked` 保证不悄悄改 `Cargo.lock`：
 
 ```bash
-cargo fmt --check                 # 格式
-cargo test                        # 单元测试
-cargo clippy --all-targets -- -D warnings
-cargo build --release             # 单二进制产物
+cargo fmt --check
+cargo test --locked
+cargo clippy --all-targets --locked -- -D warnings
 ```
 
-联调（需要能访问智邦实例）：
+本地运行（需要能访问智邦实例的地址与账号）：
 
 ```bash
-cp .env.example .env && $EDITOR .env
+cp .env.example .env && $EDITOR .env     # 至少填 ZB_BASE_URL、ZB_WEB_USER、ZB_WEB_PASSWORD
 set -a && . ./.env && set +a
 cargo run
 curl -s localhost:8099/healthz | jq
 ```
 
-提交前至少跑 `cargo fmt --check`、`cargo test`、`cargo clippy --all-targets -- -D warnings`。
-
-发版（Docker 镜像只在打标签时构建）：
+构建与部署：
 
 ```bash
-git tag -a v2.0.1 -m "..."     # 标签必须等于 Cargo.toml 的 version，否则 CI 失败
-git push origin v2.0.1          # 触发 fmt/clippy/test → 构建 scratch 镜像（amd64）→ 推 GHCR（公开）
+cargo build --release                    # 产物 target/release/zhibang-bridge
+docker compose -f deploy/docker-compose.yml up -d   # 镜像 ghcr.io/woveln/zhibang-bridge:latest
 ```
 
-托管：`origin` = [github.com/Woveln/zhibang-bridge](https://github.com/Woveln/zhibang-bridge)（私有，**唯一**托管位置）。
-镜像 `ghcr.io/woveln/zhibang-bridge`，详见 [docs/OPERATIONS.md](docs/OPERATIONS.md)。
+配置全部来自 `ZB_*` 环境变量（默认只监听 `127.0.0.1:8099`，状态目录 `./var`）。`.env`、`var/`
+和镜像文件不入库。发版由维护者在 `main` 上打 `v*` 标签触发，标签必须等于 `Cargo.toml` 的
+`version`，否则 CI 失败——**不要**自行改版本号或发版，除非任务明确要求。
 
-## 代码地图
+## 工作流约定
 
-| 文件 | 职责 |
-| --- | --- |
-| `src/main.rs` | 装配、日志、定时刷新、优雅退出 |
-| `src/config.rs` | 环境变量 → 配置；凭据支持 `*_FILE` |
-| `src/crypto.rs` | 登录表单编码（base64 + 换位 + 盐）与 `ord` 掩码 |
-| `src/session.rs` | Web 会话：登录、Cookie 缓存、失效标记 |
-| `src/upstream.rs` | 出站请求：Web 页面、OpenAPI 转发、移动端转发、TTL 缓存 |
-| `src/schemes.rs` | 价格方案解析、镜像落盘、取价、同步 |
-| `src/cache.rs` | 极简 TTL 缓存 |
-| `src/routes.rs` | HTTP 路由、Bearer 中间件、错误映射 |
-| `src/error.rs` | `ApiError` → `{"ok":false,"error":{...}}` |
+- **分支从 `main` 起**，一个任务一个 worktree/分支/PR。命名用 `feat/<简短主题>`、
+  `fix/<简短主题>`、`chore/<简短主题>`、`docs/<简短主题>`。
+- **提交信息沿用仓库现有风格**：`feat:`、`fix:`、`chore:`、`chore(release):`、`docs(ops):`、
+  `ci:` 等前缀 + 中文摘要（可带括号 scope），例如 `fix(ci): 关闭 provenance/sbom attestation`。
+- 改动**必须带测试**；解析、金额、会话、编码一类的纯逻辑要有单测，页面解析用合成页面固件，
+  不要把生产页面（含客户名、价格）贴进仓库。网络逻辑不写集成测试，用 `/v1/raw` + 真机冒烟，
+  冒烟结论写进提交说明/PR。
+- **PR 描述写清三件事**：根因、改法、验证命令与输出结论。不要写不存在的 `Closes #...`。
+- **不要直接改 `main`、不要自行合并 PR、不要改版本号/发版流程**，除非任务明确要求；合并留给
+  维护者/协调者。
+- **只改本仓库**。`erp-sales-ordering`（销售开单）是另一个仓库，网关侧问题不越界改它，只保证
+  对外契约稳定；新接口或字段变更必须同步更新 [docs/API.md](docs/API.md)。
 
-文档：
+## 关键约定
 
-- [docs/API.md](docs/API.md)：对外契约，**改接口必须同步改这里**；
+1. **错误必须显式**：解析失败返回 `upstream_error`，不要猜默认值、不要用空数组冒充成功。
+2. **金额不用浮点**：内部用整数（分或万分之一元），对外字符串原样透传并额外给 `price_e4`。
+3. **凭据永不落盘、永不进日志**：只从环境变量或 `*_FILE` 读，日志里的账号必须打码。
+4. **写操作不自动重试**：智邦写接口没有幂等键，只对读请求和 token 失效重试一次。
+5. **解析按列名，不按下标**：自定义字段会增删，`headers[].dbname` 才是稳定标识。
+6. **新接口三件套**：实现 + 单测（含“结构变化必须报错”）+ 文档（API 与逆向文档两处）。
+7. **不新增依赖**，除非确有必要并在 PR 里写清理由。
+8. **逆向只读**：不在生产实例做写入式验证；用专用账号；先确认响应形态，避免触发登录失败锁定。
+   新发现的页面结构/参数**当天**写进 `docs/REVERSE-ENGINEERING.md`。
+
+## 文档索引
+
+- [README.md](README.md)：能力概览、接口一览、快速开始；
+- [docs/API.md](docs/API.md)：对外契约，改接口必须同步；
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)：模块、数据流、失败语义、如何新增逆向接口；
-- [docs/REVERSE-ENGINEERING.md](docs/REVERSE-ENGINEERING.md)：登录协议、方案页结构、字段映射、坑；
-- [docs/OPERATIONS.md](docs/OPERATIONS.md)：部署、配置、日志、排障、安全。
-
-## 修改约定
-
-1. **错误必须显式**。解析失败返回 `upstream_error`，不要猜默认值、不要返回空数组冒充成功。
-2. **金额不用浮点**。内部用整数（分或万分之一元），对外字符串原样透传并额外给 `price_e4`。
-3. **凭据永不落盘、永不进日志**。口令只从环境变量或 `*_FILE` 读；日志里的账号必须打码。
-4. **写操作不自动重试**。智邦写接口没有幂等键，重试会产生重复单据。只对读请求和"token 失效"重试一次。
-5. **解析按列名，不按下标**。智邦的自定义字段会增删，`headers[].dbname` 才是稳定标识。
-6. **新接口要三件套**：实现 + 单测（含"结构变化必须报错"）+ 文档（API/RE 两处）。
-7. **不新增依赖**，除非确有必要并在 PR/提交说明里写清理由。
-8. **不动主系统**。`erp-sales-ordering` 的改造是另一个仓库的事，这里只保证契约稳定。
-
-## 逆向工作守则
-
-- 只读。不要在生产实例上做写入式验证（改价、建单、删数据），需要写入时先在测试实例复现。
-- 不要用真人账号做自动化；用专用账号，避免审计日志里出现"某人凌晨在抓价格"。
-- 调试编码时先用错误账号确认响应形态，避免触发实例的登录失败锁定（默认 5 次/10 分钟）。
-- 任何新发现的页面结构、参数、判据，**当天**写进 `docs/REVERSE-ENGINEERING.md`，不要留在脑子里。
-- 升级智邦后按 [回归清单](docs/REVERSE-ENGINEERING.md#8-升级后回归清单) 逐项验证。
-
-## 测试要求
-
-- 纯函数（编码、掩码、解析、有效期判断、session 注入）必须有单测；
-- 页面解析用**合成页面**做固件，不要把生产页面整页贴进仓库（含客户名、价格等业务数据）；
-- 网络相关逻辑不写集成测试，用 `/v1/raw` + 真机冒烟代替，冒烟结论写进提交说明。
-
-## 与主系统的边界
-
-| 主系统关心 | 网关负责 | 主系统负责 |
-| --- | --- | --- |
-| 价格 | 按客户+商品+单位给方案价 | 决定未命中时是否回退档案价、是否允许零价 |
-| 会话 | 自动登录、自动重登 | 什么都不做（不再持有智邦会话） |
-| 单位 | 透传单位 Id 与名称 | 单位换算、默认单位选择 |
-| 客户/商品档案 | 原样转发 | 缓存策略、字段映射 |
-| 合同写入 | 原样转发 | 幂等、回查、失败补偿 |
+- [docs/REVERSE-ENGINEERING.md](docs/REVERSE-ENGINEERING.md)：登录协议、方案页结构、字段映射、升级回归清单；
+- [docs/OPERATIONS.md](docs/OPERATIONS.md)：构建安装、Docker、配置、日志、排障、安全。
