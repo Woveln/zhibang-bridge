@@ -27,6 +27,21 @@ cargo build --release
 
 首次运行会自动创建 `var/`。**不要**把 `.env` 或 `var/` 提交到仓库。
 
+### Orca worktree（开发）
+
+用 Orca 派 worker 开发时，仓库根的 [`orca.yaml`](../orca.yaml) 会在每个新 worktree 创建后调用
+[`scripts/worktree-setup.sh`](../scripts/worktree-setup.sh)：校验 `cargo`/`rustc` 与 rustfmt/clippy、
+执行 `cargo fetch --locked`，并尝试 `cargo build --all-targets`（失败只告警）。构建较慢时可设
+`SKIP_BUILD=1` 跳过，或随时手动重跑：
+
+```bash
+bash scripts/worktree-setup.sh                 # 工具链检查 + 依赖预取 + 构建
+SKIP_BUILD=1 bash scripts/worktree-setup.sh    # 跳过构建
+bash scripts/worktree-setup.sh --initialize    # 一次性装 rustfmt/clippy 组件
+```
+
+Orca 首次打开本仓库需要一次性**信任（trust）授权**，授权前不会执行仓库内的钩子。
+
 ### Docker（可选）
 
 镜像在**打标签**时由 GitHub Actions 构建，底座是 `scratch`——镜像里只有一个 musl 静态二进制和一个空的状态目录，

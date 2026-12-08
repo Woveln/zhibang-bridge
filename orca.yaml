@@ -1,0 +1,9 @@
+# Orca 工作区钩子：worktree 创建时自动初始化 Rust 工具链与依赖。
+# 受支持的字段只有 scripts.{initialize,setup} 与 setupAgentStartupPolicy；
+# 拼错的字段会被 Orca 忽略。详见 AGENTS.md「Worktree 初始化」一节。
+scripts:
+  # 每台机器首次为该仓库准备时跑一次：安装 rustfmt / clippy 组件。
+  initialize: bash scripts/worktree-setup.sh --initialize
+  # 每次 Orca 新建 worktree 时跑：校验工具链、cargo fetch --locked、可选构建。
+  setup: bash scripts/worktree-setup.sh
+setupAgentStartupPolicy: start-immediately
