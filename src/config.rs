@@ -34,6 +34,8 @@ pub struct Config {
     pub scheme_ids: Option<Vec<u32>>,
     /// 转发缓存 TTL，0 表示不缓存
     pub forward_cache_ttl: Duration,
+    /// 自定义字段下拉选项（合同添加页）缓存 TTL，0 表示每次重新抓取
+    pub field_options_ttl: Duration,
     /// 参与缓存的路径前缀（逗号分隔）
     pub forward_cache_paths: Vec<String>,
     /// 调用方鉴权令牌；为空表示不校验（仅建议在回环监听时使用）
@@ -114,6 +116,7 @@ impl Config {
                 .unwrap_or(50),
             scheme_ids,
             forward_cache_ttl: seconds("ZB_FORWARD_CACHE_SECONDS", 0),
+            field_options_ttl: seconds("ZB_FIELD_OPTIONS_TTL_SECONDS", 300),
             forward_cache_paths: var("ZB_FORWARD_CACHE_PATHS")
                 .unwrap_or_else(|| "/webapi/v3/".into())
                 .split(',')
@@ -188,6 +191,7 @@ impl Config {
             scheme_scan_max_id: 50,
             scheme_ids: None,
             forward_cache_ttl: Duration::from_secs(0),
+            field_options_ttl: Duration::from_secs(300),
             forward_cache_paths: vec!["/webapi/v3/".into()],
             access_token: None,
             api_token_ttl: Duration::from_secs(1800),

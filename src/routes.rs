@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 
 use crate::contracts::{self, RowUpdate};
 use crate::error::{ApiError, ApiResult};
+use crate::fields::FieldOptions;
 use crate::schemes::{Lookup, Syncer};
 use crate::session::SessionManager;
 use crate::upstream::Upstream;
@@ -25,6 +26,8 @@ pub struct AppState {
     pub syncer: Arc<Syncer>,
     /// 合同明细写入会话（ZB_SAVE_USER）；未配置时 /v1/contracts 路由返回配置错误。
     pub save_session: Option<Arc<SessionManager>>,
+    /// 自定义字段下拉选项（只读合同添加页，整页缓存 + 单飞）。
+    pub fields: Arc<FieldOptions>,
     pub started: Instant,
 }
 
@@ -42,6 +45,8 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/v1/contracts/{ord}/detail-fields",
             post(contract_detail_fields),
         )
+        // 自定义字段下拉选项：读只读的合同添加页，绝不用合同修改页。
+        .route("/v1/fields/{dbname}/options", get(field_options))
         .route("/v1/openapi/{*path}", any(forward_openapi))
         .route("/v1/mobile/{*path}", any(forward_mobile))
         // 兼容别名：主系统把智邦地址直接指向网关时，原有路径无需改动。
@@ -471,6 +476,50 @@ async fn contract_detail_fields(
     Ok(Json(json!({ "ok": true, "report": report })))
 }
 
+#[derive(serde::Deserialize)]
+struct FieldOptionsQuery {
+    /// `refresh=1` 绕过 TTL 强制抓取一次；其它值按 false 处理。
+    refresh: Option<String>,
+}
+
+fn refresh_requested(raw: &Option<String>) -> bool {
+    raw.as_deref()
+        .map(str::trim)
+        .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+}
+
+/// 自定义字段下拉选项：一次抓取整份合同添加页，按 dbname 返回。
+async fn field_options(
+    State(state): State<Arc<AppState>>,
+    Path(dbname): Path<String>,
+    Query(query): Query<FieldOptionsQuery>,
+) -> ApiResult<Json<Value>> {
+    let started = Instant::now();
+    let dbname = dbname.trim();
+    if dbname.is_empty() {
+        return Err(ApiError::bad("dbname 不能为空"));
+    }
+    let refresh = refresh_requested(&query.refresh);
+    let reply = state.fields.options(dbname, refresh).await?;
+    tracing::info!(
+        target: "http",
+        dbname = %dbname,
+        options = reply.options.len(),
+        stale = reply.stale,
+        fetched_at = %reply.fetched_at,
+        total_ms = started.elapsed().as_millis() as u64,
+        "读取字段下拉选项"
+    );
+    Ok(Json(json!({
+        "ok": true,
+        "dbname": reply.dbname,
+        "label": reply.label,
+        "options": reply.options,
+        "fetched_at": reply.fetched_at,
+        "stale": reply.stale,
+    })))
+}
+
 async fn raw_page(
     State(state): State<Arc<AppState>>,
     Query(params): Query<RawQueryParams>,
@@ -517,6 +566,7 @@ pub fn route_list() -> Vec<(&'static str, &'static str)> {
         ("GET", "/v1/price-schemes/{id}"),
         ("POST", "/v1/price-schemes/refresh"),
         ("POST", "/v1/contracts/{ord}/detail-fields"),
+        ("GET", "/v1/fields/{dbname}/options?refresh=1"),
         ("ANY", "/v1/openapi/{path}"),
         ("ANY", "/v1/mobile/{path}"),
         ("ANY", "/webapi/v3/{path}  (兼容别名)"),
@@ -555,6 +605,16 @@ mod tests {
         assert_eq!(err.status, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(err.code, "config_error");
         assert!(err.hint.is_some(), "config_error 必须带可操作 hint");
+    }
+
+    #[test]
+    fn refresh_flag_only_accepts_one_or_true() {
+        assert!(refresh_requested(&Some("1".into())));
+        assert!(refresh_requested(&Some("true".into())));
+        assert!(refresh_requested(&Some(" TRUE ".into())));
+        assert!(!refresh_requested(&Some("0".into())));
+        assert!(!refresh_requested(&Some("yes".into())));
+        assert!(!refresh_requested(&None));
     }
 
     #[test]

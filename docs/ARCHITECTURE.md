@@ -33,12 +33,13 @@
 | `session.rs` | Web 会话：登录、缓存 Cookie、失效标记 | 单飞（同一时刻只有一个登录请求），失败保留 `last_error` |
 | `upstream.rs` | 所有对智邦的出站请求 | Web 页面读取、OpenAPI 转发、移动端转发、TTL 缓存 |
 | `schemes.rs` | 方案页解析、镜像、取价、定时同步 | 解析按列名不按下标；同步失败不覆盖旧镜像 |
+| `fields.rs` | 合同添加页字段下拉选项 | 只读 `view=Add`、绝不读 `view=Modify`；整页缓存 + 单飞 + `stale` 回退；递归按 `dbname` 查找 |
 | `cache.rs` | 极简 TTL 缓存 | 容量上限 256，惰性淘汰 |
 | `routes.rs` | HTTP 路由、鉴权中间件、错误映射 | 响应信封在这里统一；鉴权有路径白名单（仅 `/healthz` 豁免）；转发前做网关身份预检 |
 | `error.rs` | 统一错误类型 | `ApiError{status,code,message,hint}` |
 | `main.rs` | 装配、日志、定时任务、优雅退出 | 启动即刷新一次镜像 |
 
-依赖方向是单向的：`routes → {upstream, schemes} → {session, crypto, cache} → config`，没有反向引用。
+依赖方向是单向的：`routes → {upstream, schemes, fields} → {session, crypto, cache} → config`，没有反向引用。
 
 ## 3. 启动序列
 
@@ -121,6 +122,21 @@ Syncer::refresh(reason)
 
 网关**不缓存**移动端请求：它们几乎都是 POST，且同样的参数在不同时间可能返回不同结果（分页、库存）。
 
+### 4.5 字段下拉选项
+
+```
+GET /v1/fields/{dbname}/options
+  ├─ TTL 内命中整页缓存 → 直接按 dbname 取
+  ├─ 需要抓取：GET 合同添加页 /SYSN/view/sales/contract/contract.ashx?view=Add
+  │    └─ 只读页，不加锁、不产生单据；绝不改成 view=Modify
+  ├─ 提取 window.PageInitParams[0] → 递归索引所有带 source.options 的字段
+  ├─ 成功：替换整页缓存，fetched_at=本次时间
+  └─ 失败：有上次成功值 → 200 + stale:true；没有 → 502 upstream_error
+```
+
+缓存的是整页而不是单个字段；并发请求共享同一次抓取（单飞），`refresh=1` 只让当前这一批请求
+重新抓一次。启动时不预热，避免部署时额外访问智邦。
+
 ## 5. 并发与状态
 
 | 状态 | 存放 | 并发控制 |
@@ -129,6 +145,7 @@ Syncer::refresh(reason)
 | OpenAPI token | `Upstream` 内存 | `tokio::Mutex` |
 | 价格方案镜像 | 内存 + `var/price-schemes.json` | `tokio::RwLock`，写时先落盘再替换内存 |
 | 转发缓存 | 内存 | `tokio::Mutex`（临界区极小） |
+| 字段下拉选项 | 内存（整页解析结果） | `tokio::Mutex` + `watch` 通知，抓取单飞 |
 
 进程是**无状态可丢**的：删掉 `var/` 只会让网关重启后第一次刷慢慢一点，不影响正确性。
 
@@ -148,6 +165,8 @@ Syncer::refresh(reason)
 | 需要网关身份但未配 OpenAPI 账号 | 不发上游，返回 `config_error` | 500 + 可操作 `hint` |
 | 转发 token 失效 | 重登重试一次 | 正常响应或 502 |
 | 智邦超时 | 不自动重试（写操作可能已生效） | 502 `upstream_error` |
+| 字段选项刷新失败、有旧值 | 保留上次成功整页结果 | 200 + `stale:true`，`fetched_at` 不前进 |
+| 字段选项刷新失败、无旧值 | 不伪造空数组 | 502 `upstream_error` |
 
 **写操作永不自动重试**——这是刻意设计的：智邦合同写入没有幂等键，重复提交会生成重复合同。
 

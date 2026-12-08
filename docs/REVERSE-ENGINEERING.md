@@ -214,6 +214,33 @@ PageInitParams[0]
 
 实测：`1..15` 中有效为 3/4/5/6/7，其余 8.2KB 空壳。
 
+### 3.5 合同添加页（自定义字段下拉选项）
+
+```
+GET /SYSN/view/sales/contract/contract.ashx?view=Add
+```
+
+- **只读页**：一个 GET 返回完整页面，不加锁、不产生单据。网关只用它读字段下拉选项。
+- **严禁用 `view=Modify` 取选项**：合同修改页是写操作会话，会给合同加锁；只有
+  `contracts.rs` 的明细字段补写才用它，且必须走独立的 `ZB_SAVE_USER` 账号。
+- 页面同样是 `window.PageInitParams[0]=<JSON>;`。**HTML 里没有 `<select>` 标签**（下拉由前端
+  用 JSON 渲染），不要用正则解析 HTML，也不要用正则截到分号；用流式 JSON 解析器读一个完整值。
+- 字段结构不固定：可能出现在 `groups[].fields[]`、`fields[].listview.headers[]`、`children`
+  等任意嵌套位置。网关按 `dbname` 递归索引，不拼 `@contractlist_` 前缀。
+- 字段形状：`{dbname, title, source: {options: [{n, v}, ...]}}`；`n` 是显示文本，`v` 是提交值，
+  数组顺序就是页面顺序。缺失 `source.options`（或空数组）= 不是下拉。
+- 2026-12-08 实测：
+
+| dbname | title | 选项数 | 备注 |
+| --- | --- | --- | --- |
+| `sysIcusIInheritIdIidI4102` | 业务类型 | 8 | 明细自定义字段；正常、赠送、样品、促销、客情关系、补损、市场活动、展会样品；`v == n` |
+| `!B__SysCusmf_0_11001_3974_0` | 运费承担方式 | 4 | 表头自定义字段 |
+| `sysIcusIInheritIdIidI4089` | 优惠政策 | 5 | 明细自定义字段 |
+| `sysIcusIInheritIdIidI4088` | 运费支付方式 | 4 | 明细自定义字段 |
+| `invoiceType` | 票据类型 | 18 | 页面内置字段 |
+
+实现见 `fields.rs::parse_catalog`；接口契约见 [API.md](API.md#get-v1fieldsdbnameoptions)。
+
 ## 4. 移动端接口
 
 ```

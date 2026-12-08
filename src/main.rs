@@ -7,6 +7,7 @@ mod config;
 mod contracts;
 mod crypto;
 mod error;
+mod fields;
 mod routes;
 mod schemes;
 mod session;
@@ -20,6 +21,7 @@ use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
 pub use crate::config::Config;
+use crate::fields::FieldOptions;
 use crate::schemes::{Mirror, Syncer};
 use crate::session::SessionManager;
 use crate::upstream::Upstream;
@@ -52,6 +54,8 @@ async fn main() -> Result<()> {
         ))
     });
     let upstream = Arc::new(Upstream::new(cfg.clone(), http, session));
+    // 字段下拉选项：只读合同添加页，整页缓存；启动时不预热。
+    let fields = Arc::new(FieldOptions::new(cfg.clone(), upstream.clone()));
     let mirror = Mirror::new(&cfg.state_dir);
     if let Err(err) = mirror.load_from_disk().await {
         tracing::warn!(error = %format!("{err:#}"), "载入本地镜像失败，将从空镜像启动");
@@ -63,6 +67,7 @@ async fn main() -> Result<()> {
         upstream,
         syncer: syncer.clone(),
         save_session,
+        fields,
         started: std::time::Instant::now(),
     });
 
@@ -82,6 +87,7 @@ async fn main() -> Result<()> {
         openapi_identity = cfg.has_api_credentials(),
         contract_save = cfg.save_credentials().is_some(),
         cache_ttl_s = cfg.forward_cache_ttl.as_secs(),
+        field_options_ttl_s = cfg.field_options_ttl.as_secs(),
         "智邦接入网关已启动"
     );
     for (method, path) in routes::route_list() {

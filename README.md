@@ -72,6 +72,7 @@ docker compose -f deploy/docker-compose.yml up -d
 | GET | `/v1/price-schemes/lookup` | 按 `customer_id`+`product_id`+`unit_id` 取价 |
 | POST | `/v1/price-schemes/refresh` | 立即刷新镜像 |
 | POST | `/v1/contracts/{ord}/detail-fields` | 经老版「合同修改」页补写合同明细业务类型（4102） |
+| GET | `/v1/fields/{dbname}/options` | 读合同添加页，返回自定义字段下拉选项（TTL + `refresh=1`） |
 | ANY | `/v1/openapi/{path}` | 原样转发到智邦 `/webapi/v3/{path}`（注入 `ZBAPI-Token`） |
 | ANY | `/v1/mobile/{path}` | 原样转发到智邦 `/sysa/mobilephone/{path}`（注入 body `session`） |
 | GET | `/v1/raw?path=/SYSN/...` | 原样返回 Web 页面（只用于逆向排障） |
@@ -98,6 +99,7 @@ docker compose -f deploy/docker-compose.yml up -d
 | `ZB_SCHEME_IDS` | 否 | — | 显式指定方案 Id（逗号分隔），配置后不枚举 |
 | `ZB_FORWARD_CACHE_SECONDS` | 否 | `0` | 转发缓存 TTL；`0` 关闭 |
 | `ZB_FORWARD_CACHE_PATHS` | 否 | `/webapi/v3/` | 参与缓存的路径前缀（逗号分隔） |
+| `ZB_FIELD_OPTIONS_TTL_SECONDS` | 否 | `300` | 字段下拉选项缓存 TTL；`0` = 每次重新抓 |
 | `ZB_ACCESS_TOKEN` | 否 | — | 设置后除 `GET /healthz` 外的接口要求 `Authorization: Bearer <token>` |
 | `ZB_API_TOKEN_SECONDS` | 否 | `1800` | OpenAPI token 复用时长 |
 | `ZB_HTTP_TIMEOUT_SECONDS` | 否 | `30` | 上游请求超时 |
@@ -120,6 +122,7 @@ src/
 ├── session.rs   Web 会话与自动重登
 ├── upstream.rs  Web 页面读取 + OpenAPI 转发 + 转发缓存
 ├── schemes.rs   价格方案解析、镜像、取价
+├── fields.rs    合同添加页字段下拉选项（整页缓存 + 单飞）
 ├── cache.rs     TTL 缓存
 ├── routes.rs    HTTP 接口
 └── error.rs     统一错误契约
@@ -142,7 +145,8 @@ cargo clippy --all-targets -- -D warnings
 单元测试覆盖：登录编码往返、ord 掩码、`PageInitParams` 提取（含字符串内花括号）、方案页解析（合成页面）、
 价格精度换算、有效期时区（含 `EffectTime` 严格解析）、移动端 session 注入、登录页识别、TTL 缓存、
 refresh 原子性（collect/commit、失败保留旧镜像）、鉴权路径白名单（`/healthz` 豁免）、`config_error` 转发预检、
-取价匹配（客户表包含、维度不参与）。
+取价匹配（客户表包含、维度不参与）、字段选项递归解析（明细/表头/内置）、TTL 命中与 `refresh=1`、
+刷新失败 `stale` 回退与无旧值 502、并发抓取单飞。
 
 ## 已知限制
 
