@@ -14,10 +14,14 @@
 - `scripts.initialize`（每台机器首次准备仓库时跑一次）→ `bash scripts/worktree-setup.sh --initialize`，
   通过 `rustup component add rustfmt clippy` 准备格式化与 lint 组件；没有 `rustup` 时只告警；
 - `scripts.setup`（每次 Orca 新建 worktree 时跑）→ `bash scripts/worktree-setup.sh`，
-  检查 `cargo`/`rustc` 并打印版本、检查 rustfmt/clippy、执行 `cargo fetch --locked` 预取依赖，
-  最后尝试一次 `cargo build --all-targets`（失败只告警，不阻塞 worktree）。
+  检查 `cargo`/`rustc` 并打印版本、检查 rustfmt/clippy、执行 `cargo fetch --locked` 预取依赖；
+  **默认不构建**，不生成 `target/`。原因：每个 worktree 的 `target/` 约 800M，而冷构建只要约 15 秒，
+  预构建反而把 99.9% 的 worktree 写入花在了一次性产物上。
 
-`SKIP_BUILD=1 bash scripts/worktree-setup.sh` 可跳过构建。脚本幂等，不碰 Docker、不部署、不访问智邦。
+需要预热 `target/` 时（例如要立刻跑测试）用 `BUILD=1 bash scripts/worktree-setup.sh` 或
+`bash scripts/worktree-setup.sh --build`；构建失败只告警，不阻塞 worktree。脚本幂等，不碰 Docker、
+不部署、不访问智邦。
+
 **注意**：Orca 首次打开本仓库时会请求一次性的 workspace **信任（trust）授权**；授权之前不会执行
 仓库内的钩子，需要手动跑上面的命令。
 

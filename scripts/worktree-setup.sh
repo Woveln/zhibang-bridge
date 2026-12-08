@@ -5,7 +5,8 @@
 #   bash scripts/worktree-setup.sh --initialize   # initialize：每台机器首次准备仓库时跑
 #
 # 只做本地工具链检查与依赖预取，不访问智邦、不跑 docker、不部署。
-# 幂等：重复执行安全。设 SKIP_BUILD=1 可跳过可选的整包构建。
+# 默认不构建：每个 worktree 的 target/ 约 800M，而冷构建只要十几秒。
+# 需要预热时设 BUILD=1（或加 --build）。幂等，重复执行安全。
 
 set -uo pipefail
 
@@ -24,19 +25,21 @@ error() { printf '[worktree-setup] 错误: %s\n' "$*" >&2; }
 
 usage() {
   cat <<'EOF'
-用法: bash scripts/worktree-setup.sh [--initialize]
+用法: bash scripts/worktree-setup.sh [--initialize] [--build]
 
-  (无参数)       检查工具链、cargo fetch --locked，并尝试 cargo build --all-targets
-                 （SKIP_BUILD=1 可跳过构建）
+  (无参数)       检查工具链、cargo fetch --locked；默认不构建（不产生 target/）
+  --build        额外执行 cargo build --all-targets（也可用 BUILD=1 环境变量）
   --initialize   一次性准备 rustfmt / clippy 组件
   -h, --help     显示本帮助
 EOF
 }
 
 MODE="setup"
+DO_BUILD="${BUILD:-0}"
 while [ $# -gt 0 ]; do
   case "$1" in
     --initialize) MODE="initialize" ;;
+    --build) DO_BUILD=1 ;;
     -h|--help) usage; exit 0 ;;
     *) error "未知参数: $1"; usage >&2; exit 2 ;;
   esac
@@ -110,16 +113,16 @@ setup() {
   fi
   info "依赖已按 Cargo.lock 预取。"
 
-  if [ "${SKIP_BUILD:-0}" = "1" ]; then
-    info "SKIP_BUILD=1，跳过 cargo build --all-targets。"
-  else
-    info "构建全部 target（首次可能较慢；设 SKIP_BUILD=1 可跳过）..."
+  if [ "${DO_BUILD:-0}" = "1" ]; then
+    info "BUILD=1/--build，执行 cargo build --all-targets..."
     if cargo build --all-targets; then
       info "cargo build --all-targets 通过。"
     else
       # 构建不是硬性门槛：记录警告但不让 worktree 初始化整体失败。
-      warn "cargo build --all-targets 失败（不阻塞 worktree 初始化）。修复后重跑：bash scripts/worktree-setup.sh"
+      warn "cargo build --all-targets 失败（不阻塞 worktree 初始化）。修复后重跑：bash scripts/worktree-setup.sh --build"
     fi
+  else
+    info "已跳过预构建（每个 worktree 的 target/ 约 800M，冷构建约十几秒）；需要时用 BUILD=1 bash scripts/worktree-setup.sh"
   fi
 
   info "完成。提交前验证：cargo fmt --check && cargo test --locked && cargo clippy --all-targets --locked -- -D warnings"

@@ -4,6 +4,7 @@
 scripts:
   # 每台机器首次为该仓库准备时跑一次：安装 rustfmt / clippy 组件。
   initialize: bash scripts/worktree-setup.sh --initialize
-  # 每次 Orca 新建 worktree 时跑：校验工具链、cargo fetch --locked、可选构建。
+  # 每次 Orca 新建 worktree 时跑：校验工具链并 cargo fetch --locked。
+  # 默认不预构建（几乎不写磁盘）；需要预热 target/ 时用 BUILD=1 手动跑一次。
   setup: bash scripts/worktree-setup.sh
 setupAgentStartupPolicy: start-immediately
