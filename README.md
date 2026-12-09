@@ -73,6 +73,7 @@ docker compose -f deploy/docker-compose.yml up -d
 | POST | `/v1/price-schemes/refresh` | 立即刷新镜像 |
 | POST | `/v1/contracts/{ord}/detail-fields` | 经老版「合同修改」页补写合同明细业务类型（4102） |
 | GET | `/v1/fields/{dbname}/options` | 读合同添加页，返回自定义字段下拉选项（TTL + `refresh=1`） |
+| GET | `/v1/logistics-companies` | 实时物流公司列表（TTL + `refresh=1`、`enabled_only=1`） |
 | ANY | `/v1/openapi/{path}` | 原样转发到智邦 `/webapi/v3/{path}`（注入 `ZBAPI-Token`） |
 | ANY | `/v1/mobile/{path}` | 原样转发到智邦 `/sysa/mobilephone/{path}`（注入 body `session`） |
 | GET | `/v1/raw?path=/SYSN/...` | 原样返回 Web 页面（只用于逆向排障） |
@@ -100,6 +101,7 @@ docker compose -f deploy/docker-compose.yml up -d
 | `ZB_FORWARD_CACHE_SECONDS` | 否 | `0` | 转发缓存 TTL；`0` 关闭 |
 | `ZB_FORWARD_CACHE_PATHS` | 否 | `/webapi/v3/` | 参与缓存的路径前缀（逗号分隔） |
 | `ZB_FIELD_OPTIONS_TTL_SECONDS` | 否 | `300` | 字段下拉选项缓存 TTL；`0` = 每次重新抓 |
+| `ZB_LOGISTICS_TTL_SECONDS` | 否 | `300` | 物流公司列表缓存 TTL；`0` = 每次重新抓 |
 | `ZB_ACCESS_TOKEN` | 否 | — | 设置后除 `GET /healthz` 外的接口要求 `Authorization: Bearer <token>` |
 | `ZB_API_TOKEN_SECONDS` | 否 | `1800` | OpenAPI token 复用时长 |
 | `ZB_HTTP_TIMEOUT_SECONDS` | 否 | `30` | 上游请求超时 |

@@ -241,6 +241,68 @@ GET /SYSN/view/sales/contract/contract.ashx?view=Add
 
 实现见 `fields.rs::parse_catalog`；接口契约见 [API.md](API.md#get-v1fieldsdbnameoptions)。
 
+### 3.6 物流公司列表（`?jax=zb` 列表回调）
+
+智邦的通用列表控件是 **WebForms + ajax 回调**：页面只给模型，行数据靠 POST 回同一个 url
+（加 `?jax=zb`）由服务端渲染成 JSON。`设置物流公司` 页就是这套：
+
+```
+① GET  /SYSN/view/store/sent/ExpressCompany.ashx
+② POST /SYSN/view/store/sent/ExpressCompany.ashx?jax=zb
+   Content-Type: application/x-www-form-urlencoded
+```
+
+**隐藏域**：DOM 里是 `#__viewstate_lvw_MainList`。注意它不是页面里那个 `__ViewState`，
+而且这个页面**HTML 源码里没有这个 `<input>`**：它由页面脚本从
+`window.PageInitParams[0].listview.viewstate` 生成（实测 2026-12-09）。所以全程只需要一次
+GET + 一次 POST，不需要跑 JS；网关优先读隐藏域（若将来改成服务端渲染），回退到
+`listview.viewstate`。
+
+参数表（2026-12-09 实测，除 `__ViewState` 外都是固定值）：
+
+| 参数 | 值 | 说明 |
+| --- | --- | --- |
+| `__Command` | 空 | |
+| `__ViewState` | `listview.viewstate`（以 `GZ$` 开头） | **不是**页面的 `__ViewState` |
+| `__ListViewID` | `MainList` | 取 `listview.id` |
+| `__HeadersConfig` | `[]` | |
+| `__ListViewPageInfo` | `{"selpos":0,"isdbsize":true,"recordcount":0,"pagesize":500,"pageindex":1,"pagecount":1,"IsApplyFormuled":1,"NullDataNeedFormuled":0,"endpos":499}` | 见下 |
+| `__ListViewSubtotal` | 空 | |
+| `__ListViewUiInfo` | `{}` | |
+| `__ajaxsign` | `1` | |
+| `__sys_msgid` | `sdk_sys_ListViewCallBack` | |
+| `__SearchRecordID` | **可省略** | 实测省略照样返回全量 |
+
+`__ListViewPageInfo` 的关键字段：`pagesize` 是每页行数（实测 500 可用），`pageindex` 从 1 开始，
+`endpos = pageindex * pagesize - 1`，`recordcount` 第一页传 `0` 服务端也会自己算。翻页时
+viewstate 可以继续用第一页那个（实测第二页仍返回正确行），只需改 `pageindex`/`endpos` 并
+把第一页返回的 `recordcount` 回填。
+
+响应是 JSON 对象（不是页面）：
+
+```json
+{
+  "headers": [{"dbname": "id", "title": "id"}, {"dbname": "sort1", "title": "sort1"}, ...],
+  "rows": [[974, "示例物流<font color=red>（手动）</font>", "", 389, 0, "启用", ...]],
+  "page": {"recordcount": 387, "pagesize": 500, "pageindex": 1, "pagecount": 1}
+}
+```
+
+坑（都是实测踩到的）：
+
+- **`rows` 是数组不是对象**，按 `headers[].dbname` 建索引取值。列顺序随 `pagesize` 变化
+  （实测 20 与 500 的列集合相同但顺序不保证），单位格可能是**数字**（`id`、`gate1`、`isStop`），
+  不能只按字符串解析。
+- `sort1` 带 HTML：`<font color=red>（手动）</font>`、`（未对接）`；先剥标签再剥后缀。
+- `headers` 里还有 `Stoptxt`（启用/停用文本）、`Stopbtn`/`Stopbtntips`（操作按钮与确认文案）、
+  `delShow`/`detailShow`，都是页面控件，不要当业务字段。
+- 2026-12-09 实测（pagesize=500、pageindex=1）：`recordcount=387`、`pagecount=1`、387 行；
+  `isStop=0`（启用）41 条，名称含「手动」4 条，含「未对接」372 条，其余 11 条无后缀（算已对接）；
+  统一社会信用代码几乎全空。pagesize=200 时第二页 187 行，两页合计 387，证明翻页可用。
+
+实现见 `logistics.rs`（`parse_list_state` / `build_form` / `parse_rows`）；
+接口契约见 [API.md](API.md#get-v1logistics-companies)。
+
 ## 4. 移动端接口
 
 ```
@@ -346,6 +408,10 @@ def login(user, password):
 - [ ] 枚举一个 `CustomerDimension != 2` 的方案（如全客户/按分类），记录其 `CustomerDimension` 与客户表行数；
       当前实现**只按客户表包含关系取价、不校验维度**，这类方案只要客户表真含该客户就会命中；
       记录实测结果（`CustomerDimension`、客户表行数、是否命中）以决定后续是否要加维度过滤
+- [ ] `GET /v1/logistics-companies` 返回行数等于页面 recordcount，`enabled_count` 与页面「启用」一致；
+      `sort1` 仍带 `<font color=red>（手动）</font>` / `（未对接）` 后缀（后缀变了对应 `manual`/`connected` 要改）
+- [ ] 物流公司页仍有 `PageInitParams[0].listview.viewstate`（或隐藏域 `__viewstate_lvw_MainList`），
+      `POST ...?jax=zb` 仍返回 `headers` + `rows` + `page`；`__HeadersConfig=[]`、`__ListViewUiInfo={}` 仍被接受
 - [ ] `POST /v1/mobile/salesmanage/product/billlist.asp` 返回 `body.source.table.rows`
 - [ ] `POST /v1/openapi/sales/contract/detail` 返回合同详情（用一张真实合同的 ord）
 
@@ -368,6 +434,7 @@ def login(user, password):
 | `POST /v1/price-schemes/refresh` | 显式 Id 与 `ZB_SCHEME_SCAN_MAX_ID=50` 各一次 | 全量成功才替换镜像；实际 `scanned=50 parsed=9 skipped=41 failures=0` | 通过 |
 | `POST /v1/contracts/{ord}/detail-fields` | 新建 `ord=65` 后按行 `Id=97` 写 4102 与其它列 | 保存成功并可回读；实际 4102 `促销→赠送`，`num1/4088/4089/4090/4091/4092/4093` 均回读一致；未知列只进 `notes`；空行/不存在行 Id 均 400；非法 4102 或带 `source.options` 的 `fields` 值由网关按修改页选项拒绝；缺 options 时写 notes | 通过（含修复） |
 | `GET /v1/fields/{dbname}/options` | 4102、3974、4088、invoiceType、未知字段 | 从合同添加页整页解析；实际 4102 9 项、3974 5 项、4088 5 项、invoiceType 18 项；未知字段与非下拉（`remark`）404 | 通过 |
+| `GET /v1/logistics-companies` | `refresh=1`、`enabled_only=1`、缓存命中各一次 | 387 行、`enabled_count=41`、手动 4、未对接 372、无后缀 11；`refresh=1` 约 0.27s，缓存命中约 5ms；断开上游后 `refresh=1` 返回 `stale=true` 且 `fetched_at` 不变 | 通过 |
 | `GET /v1/raw` | `/SYSN/view/sales/contract/contract.ashx?view=Add|Modify` | 原样返回页面；实际 Add 160295 字节、Modify 158364 字节 | 通过 |
 | `ANY /v1/openapi/{path}` | 合同 `add`、`detail`、合同列表 | 注入网关 token；实际 `contract/add` 成功、`detail` 可回读 | 通过 |
 | `ANY /v1/mobile/{path}` | 合同 `billlist` / `contractlist` | 网关 token 注入后 `header.status=0`；调用方自带 session 时按调用方身份转发 | 通过 |
@@ -404,6 +471,10 @@ def login(user, password):
   `ZB_SCHEME_IDS` 的部署需要把新 Id 加进白名单，否则镜像不会包含它们。
 - 新方案的商品价格单元格是 JSON 小数（如 `53.0`），`price` 字符串会原样是 `"53.0"`，
   `price_e4` 仍为 `530000`；取价方应使用 `price_e4`，不要用字符串相等比较。
+- **物流公司列表走 `?jax=zb` 回调**：`ExpressCompany.ashx` 的 HTML 里没有列表数据，隐藏域
+  `__viewstate_lvw_MainList` 也不在源码里（由脚本从 `listview.viewstate` 生成）。协议与参数表见
+  §3.6；列顺序随 `pagesize` 变化，必须按 `headers[].dbname` 取值。`__SearchRecordID` 可省略，
+  `recordcount` 第一页传 0 即可。该端点本次首次接入网关（`GET /v1/logistics-companies`）。
 - `EffectTime`、`uistate=modify`、`savetimestamp`、`b_f_sv_contractlist` 控制字符表格均未变化。
 
 ### 9.3 下次升级的最小回归命令
@@ -414,5 +485,6 @@ curl -s -X POST localhost:8099/v1/session/login
 curl -s -X POST localhost:8099/v1/price-schemes/refresh
 curl -s 'localhost:8099/v1/price-schemes/lookup?customer_id=4787&product_id=2139&unit_id=368'
 curl -s 'localhost:8099/v1/fields/sysIcusIInheritIdIidI4102/options?refresh=1'
+curl -s 'localhost:8099/v1/logistics-companies?refresh=1'
 # 合同写：先用 OpenAPI 新建自己的测试合同，再用 detail-fields 写一行并回读
 ```

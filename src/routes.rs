@@ -16,6 +16,7 @@ use serde_json::{json, Value};
 use crate::contracts::{self, RowUpdate};
 use crate::error::{ApiError, ApiResult};
 use crate::fields::FieldOptions;
+use crate::logistics::Logistics;
 use crate::schemes::{Lookup, Syncer};
 use crate::session::SessionManager;
 use crate::upstream::Upstream;
@@ -29,6 +30,8 @@ pub struct AppState {
     pub save_session: Option<Arc<SessionManager>>,
     /// 自定义字段下拉选项（只读合同添加页，整页缓存 + 单飞）。
     pub fields: Arc<FieldOptions>,
+    /// 物流公司实时列表（只读设置物流公司页 + ?jax=zb 回调，整列表缓存 + 单飞）。
+    pub logistics: Arc<Logistics>,
     pub started: Instant,
 }
 
@@ -48,6 +51,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         // 自定义字段下拉选项：读只读的合同添加页，绝不用合同修改页。
         .route("/v1/fields/{dbname}/options", get(field_options))
+        // 物流公司实时列表：只读「设置物流公司」页。
+        .route("/v1/logistics-companies", get(logistics_companies))
         .route("/v1/openapi/{*path}", any(forward_openapi))
         .route("/v1/mobile/{*path}", any(forward_mobile))
         // 兼容别名：主系统把智邦地址直接指向网关时，原有路径无需改动。
@@ -525,6 +530,52 @@ async fn field_options(
     })))
 }
 
+#[derive(Debug, serde::Deserialize)]
+struct LogisticsQuery {
+    /// `refresh=1` 绕过 TTL 强制抓取一次；其它值按 false 处理。
+    refresh: Option<String>,
+    /// `enabled_only=1` 只返回启用（isStop=0）的物流公司。
+    enabled_only: Option<String>,
+}
+
+/// 物流公司实时列表：一次抓取整份列表（分页取完）并缓存，供开单页「送货」下拉。
+async fn logistics_companies(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<LogisticsQuery>,
+) -> ApiResult<Json<Value>> {
+    let started = Instant::now();
+    let refresh = refresh_requested(&query.refresh);
+    let enabled_only = refresh_requested(&query.enabled_only);
+    let reply = state.logistics.companies(refresh).await?;
+    let companies: Vec<_> = if enabled_only {
+        reply
+            .companies
+            .into_iter()
+            .filter(|company| company.enabled)
+            .collect()
+    } else {
+        reply.companies
+    };
+    tracing::info!(
+        target: "http",
+        count = companies.len(),
+        enabled_count = reply.enabled_count,
+        enabled_only,
+        stale = reply.stale,
+        fetched_at = %reply.fetched_at,
+        total_ms = started.elapsed().as_millis() as u64,
+        "读取物流公司列表"
+    );
+    Ok(Json(json!({
+        "ok": true,
+        "count": companies.len(),
+        "enabled_count": reply.enabled_count,
+        "fetched_at": reply.fetched_at,
+        "stale": reply.stale,
+        "companies": companies,
+    })))
+}
+
 async fn raw_page(
     State(state): State<Arc<AppState>>,
     Query(params): Query<RawQueryParams>,
@@ -572,6 +623,7 @@ pub fn route_list() -> Vec<(&'static str, &'static str)> {
         ("POST", "/v1/price-schemes/refresh"),
         ("POST", "/v1/contracts/{ord}/detail-fields"),
         ("GET", "/v1/fields/{dbname}/options?refresh=1"),
+        ("GET", "/v1/logistics-companies?refresh=1&enabled_only=1"),
         ("ANY", "/v1/openapi/{path}"),
         ("ANY", "/v1/mobile/{path}"),
         ("ANY", "/webapi/v3/{path}  (兼容别名)"),
@@ -708,7 +760,7 @@ mod tests {
         format!("http://{address}")
     }
 
-    async fn gateway(base_url: &str) -> String {
+    async fn gateway_url(base_url: &str) -> String {
         let cfg = Arc::new(Config::for_test(base_url));
         let http = reqwest::Client::new();
         let save_session = Arc::new(crate::session::SessionManager::with_credentials(
@@ -732,12 +784,17 @@ mod tests {
             cfg.clone(),
             upstream.clone(),
         ));
+        let logistics = Arc::new(crate::logistics::Logistics::new(
+            cfg.clone(),
+            upstream.clone(),
+        ));
         let state = Arc::new(AppState {
             cfg,
             upstream,
             syncer,
             save_session: Some(save_session),
             fields,
+            logistics,
             started: std::time::Instant::now(),
         });
         serve(router(state)).await
@@ -762,7 +819,7 @@ mod tests {
     #[tokio::test]
     async fn route_omitted_business_type_preserves_page_value() {
         let upstream = fake_upstream().await;
-        let gateway = gateway(&upstream).await;
+        let gateway = gateway_url(&upstream).await;
         let client = reqwest::Client::new();
         let (status, body) = post_detail_fields(
             &client,
@@ -779,7 +836,7 @@ mod tests {
     #[tokio::test]
     async fn route_row_business_type_wins() {
         let upstream = fake_upstream().await;
-        let gateway = gateway(&upstream).await;
+        let gateway = gateway_url(&upstream).await;
         let client = reqwest::Client::new();
         let (status, body) = post_detail_fields(
             &client,
@@ -795,7 +852,7 @@ mod tests {
     #[tokio::test]
     async fn route_top_level_business_type_applies_to_omitted_rows() {
         let upstream = fake_upstream().await;
-        let gateway = gateway(&upstream).await;
+        let gateway = gateway_url(&upstream).await;
         let client = reqwest::Client::new();
         let (status, body) = post_detail_fields(
             &client,
@@ -811,7 +868,7 @@ mod tests {
     #[tokio::test]
     async fn route_explicit_blank_preserves_instead_of_falling_back() {
         let upstream = fake_upstream().await;
-        let gateway = gateway(&upstream).await;
+        let gateway = gateway_url(&upstream).await;
         let client = reqwest::Client::new();
         for blank in ["", "   "] {
             let (status, body) = post_detail_fields(
@@ -832,7 +889,7 @@ mod tests {
     #[tokio::test]
     async fn route_rejects_unknown_keys() {
         let upstream = fake_upstream().await;
-        let gateway = gateway(&upstream).await;
+        let gateway = gateway_url(&upstream).await;
         let client = reqwest::Client::new();
         let (status, body) = post_detail_fields(
             &client,
@@ -851,7 +908,7 @@ mod tests {
     #[tokio::test]
     async fn route_rejects_unknown_top_level_keys() {
         let upstream = fake_upstream().await;
-        let gateway = gateway(&upstream).await;
+        let gateway = gateway_url(&upstream).await;
         let client = reqwest::Client::new();
         let (status, body) = post_detail_fields(
             &client,
@@ -870,7 +927,7 @@ mod tests {
     #[tokio::test]
     async fn route_rejects_business_type_inside_fields() {
         let upstream = fake_upstream().await;
-        let gateway = gateway(&upstream).await;
+        let gateway = gateway_url(&upstream).await;
         let client = reqwest::Client::new();
         let (status, body) = post_detail_fields(
             &client,
@@ -887,6 +944,178 @@ mod tests {
                 .unwrap()
                 .contains("business_type"),
             "{body}"
+        );
+    }
+
+    // ---- 物流公司列表的路由层测试：真实 HTTP + 假 ERP 列表页与 ?jax=zb 回调 ----
+
+    struct FakeLogistics {
+        base_url: String,
+        posts: Arc<std::sync::atomic::AtomicUsize>,
+        fail: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    async fn fake_logistics_upstream() -> FakeLogistics {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        use axum::extract::State as AxumState;
+        use axum::response::{IntoResponse, Response};
+        use axum::routing::{get, post};
+
+        type Shared = (Arc<AtomicUsize>, Arc<AtomicBool>);
+
+        async fn login() -> impl IntoResponse {
+            r#"{"result":0,"message":"0123456789abcdef"}"#
+        }
+        async fn checkin() -> impl IntoResponse {
+            (
+                [(axum::http::header::SET_COOKIE, "ZBCCSN=test-cookie; Path=/")],
+                "登录成功",
+            )
+        }
+        async fn page() -> impl IntoResponse {
+            let page = serde_json::json!({
+                "title": "设置物流公司",
+                "listview": {
+                    "id": "MainList",
+                    "viewstate": "GZ$test",
+                    "loadstate": "noload",
+                    "headers": [],
+                    "rows": []
+                }
+            });
+            format!("<html><script>window.PageInitParams[0]={page};</script></html>")
+        }
+        async fn list(AxumState((posts, fail)): AxumState<Shared>) -> Response {
+            use std::sync::atomic::Ordering;
+            posts.fetch_add(1, Ordering::SeqCst);
+            if fail.load(Ordering::SeqCst) {
+                return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "boom").into_response();
+            }
+            // 刻意打乱列顺序：网关必须按 dbname 取列，不能依赖下标。
+            axum::Json(serde_json::json!({
+                "headers": [
+                    {"dbname": "isStop"}, {"dbname": "creditCode"}, {"dbname": "gate1"},
+                    {"dbname": "sort1"}, {"dbname": "id"}, {"dbname": "Stoptxt"}
+                ],
+                "rows": [
+                    [0, "", 389, "示例物流<font color=red>（手动）</font>", 974, "启用"],
+                    [1, "", 3, "示例快递（未对接）", 12, "停用"],
+                    [0, "91320500MA1EXAMPLE", 7, "示例快运", 15, "启用"]
+                ],
+                "page": {"recordcount": 3, "pagesize": 500, "pageindex": 1, "pagecount": 1}
+            }))
+            .into_response()
+        }
+
+        let posts = Arc::new(AtomicUsize::new(0));
+        let fail = Arc::new(AtomicBool::new(false));
+        let app = Router::new()
+            .route("/sysn/view/init/login.ashx", post(login))
+            .route("/SYSA/checkin2.asp", post(checkin))
+            .route(
+                "/SYSN/view/store/sent/ExpressCompany.ashx",
+                get(page).post(list),
+            )
+            .with_state((posts.clone(), fail.clone()));
+        FakeLogistics {
+            base_url: serve(app).await,
+            posts,
+            fail,
+        }
+    }
+
+    async fn get_logistics(
+        client: &reqwest::Client,
+        gateway: &str,
+        query: &str,
+    ) -> (reqwest::StatusCode, serde_json::Value) {
+        let response = client
+            .get(format!("{gateway}/v1/logistics-companies{query}"))
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let value = response.json().await.unwrap();
+        (status, value)
+    }
+
+    #[tokio::test]
+    async fn route_logistics_companies_lists_filters_and_caches() {
+        use std::sync::atomic::Ordering;
+
+        let upstream = fake_logistics_upstream().await;
+        let gateway = gateway_url(&upstream.base_url).await;
+        let client = reqwest::Client::new();
+
+        let (status, body) = get_logistics(&client, &gateway, "").await;
+        assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["count"], 3);
+        assert_eq!(body["enabled_count"], 2);
+        assert_eq!(body["stale"], false);
+        assert_eq!(body["companies"][0]["id"], 974);
+        assert_eq!(body["companies"][0]["name"], "示例物流");
+        assert_eq!(body["companies"][0]["manual"], true);
+        // 手工维护的同样没有运单接口：只有无后缀的记录才算已对接。
+        assert_eq!(body["companies"][0]["connected"], false);
+        assert_eq!(body["companies"][0]["importance"], 389);
+        assert_eq!(body["companies"][0]["code"], "");
+        assert_eq!(body["companies"][1]["connected"], false);
+        assert_eq!(body["companies"][1]["enabled"], false);
+        assert_eq!(body["companies"][2]["code"], "91320500MA1EXAMPLE");
+        assert_eq!(upstream.posts.load(Ordering::SeqCst), 1);
+
+        // TTL 内第二次请求命中缓存：不再回调上游，fetched_at 不变。
+        let (status, cached) = get_logistics(&client, &gateway, "").await;
+        assert_eq!(status, reqwest::StatusCode::OK, "{cached}");
+        assert_eq!(cached["fetched_at"], body["fetched_at"]);
+        assert_eq!(upstream.posts.load(Ordering::SeqCst), 1);
+
+        // enabled_only=1 只返回启用项，enabled_count 仍是全量启用数。
+        let (status, enabled) = get_logistics(&client, &gateway, "?enabled_only=1").await;
+        assert_eq!(status, reqwest::StatusCode::OK, "{enabled}");
+        assert_eq!(enabled["count"], 2);
+        assert_eq!(enabled["enabled_count"], 2);
+        assert_eq!(enabled["companies"].as_array().unwrap().len(), 2);
+        assert_eq!(upstream.posts.load(Ordering::SeqCst), 1);
+
+        // refresh=1 绕过 TTL 重新抓取。
+        let (status, refreshed) = get_logistics(&client, &gateway, "?refresh=1").await;
+        assert_eq!(status, reqwest::StatusCode::OK, "{refreshed}");
+        assert_eq!(refreshed["count"], 3);
+        assert_eq!(upstream.posts.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn route_logistics_companies_returns_stale_then_502() {
+        use std::sync::atomic::Ordering;
+
+        let upstream = fake_logistics_upstream().await;
+        let gateway = gateway_url(&upstream.base_url).await;
+        let client = reqwest::Client::new();
+
+        let (status, first) = get_logistics(&client, &gateway, "").await;
+        assert_eq!(status, reqwest::StatusCode::OK, "{first}");
+
+        upstream.fail.store(true, Ordering::SeqCst);
+        let (status, stale) = get_logistics(&client, &gateway, "?refresh=1").await;
+        assert_eq!(status, reqwest::StatusCode::OK, "{stale}");
+        assert_eq!(stale["stale"], true);
+        assert_eq!(stale["fetched_at"], first["fetched_at"]);
+        assert_eq!(stale["count"], 3);
+
+        // 全新的网关没有历史成功值：必须显式 502，不能拿空列表冒充成功。
+        let cold = gateway_url(&upstream.base_url).await;
+        let (status, err) = get_logistics(&client, &cold, "").await;
+        assert_eq!(status, reqwest::StatusCode::BAD_GATEWAY, "{err}");
+        assert_eq!(err["ok"], false);
+        assert_eq!(err["error"]["code"], "upstream_error");
+        assert!(
+            err["error"]["hint"]
+                .as_str()
+                .is_some_and(|hint| !hint.is_empty()),
+            "{err}"
         );
     }
 }

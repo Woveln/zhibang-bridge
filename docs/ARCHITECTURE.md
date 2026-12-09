@@ -138,6 +138,22 @@ GET /v1/fields/{dbname}/options
 缓存的是整页而不是单个字段；并发请求共享同一次抓取（单飞），`refresh=1` 只让当前这一批请求
 重新抓一次。启动时不预热，避免部署时额外访问智邦。
 
+### 4.6 物流公司列表
+
+```
+GET /v1/logistics-companies
+  ├─ TTL 内命中整份列表缓存 → 直接返回（enabled_only 在内存里过滤）
+  ├─ 需要抓取：GET /SYSN/view/store/sent/ExpressCompany.ashx
+  │    └─ 取 PageInitParams[0].listview.viewstate（DOM 隐藏域 __viewstate_lvw_MainList 的来源）
+  ├─ POST 同路径 ?jax=zb（WebForms 列表回调），pagesize=500 翻页取完
+  │    └─ 列按 headers[].dbname 取值，不写死下标；记录数校验不过就报错
+  ├─ 成功：替换整份列表缓存，fetched_at=本次时间
+  └─ 失败：有上次成功值 → 200 + stale:true；没有 → 502 upstream_error（带 hint）
+```
+
+与字段下拉选项同一套缓存语义（单飞、TTL、stale 回退、启动不预热），只是缓存对象是整份列表；
+解析不到 `headers`/`rows`、缺必需列或分页取不全时显式 502，不返回空列表。
+
 ## 5. 并发与状态
 
 | 状态 | 存放 | 并发控制 |

@@ -411,6 +411,9 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
   不带则跳过校验，并在 `report.notes` 写明「没有业务类型列」。表头存在但
   `source.options` 全空（页面配置缺失）时，带非空 `business_type` 会按原文本透传，并
   `tracing::warn!` + 在 `report.notes` 写「未找到 4102 options，已跳过校验」；不带则不提示。
+- 物流公司列 `4023`（`sysIcusIInheritIdIidI4023`）是 **textbox 列**（没有下拉选项），
+  传名称字符串即可，值来自 [`GET /v1/logistics-companies`](#get-v1logistics-companies)；
+  整单同值不是服务端自动展开的，**每一行都要传**。
 
 响应：
 
@@ -505,6 +508,70 @@ GET /SYSN/view/sales/contract/contract.ashx?view=Add
 - 启动时不预热，首次请求才抓；`refresh=1` 强制抓一次。
 - TTL 过期后刷新失败：有上次成功值 → `200` + `stale: true`；从未成功过 → `502 upstream_error`。
 - 刷新失败不会清掉旧值；下一次请求会继续尝试刷新。
+
+### GET /v1/logistics-companies
+
+实时物流公司列表，供开单页「交付方式=送货」的物流公司下拉。数据来自智邦「设置物流公司」页
+（`/SYSN/view/store/sent/ExpressCompany.ashx`）+ WebForms 列表回调 `?jax=zb`（协议见
+[REVERSE-ENGINEERING.md](REVERSE-ENGINEERING.md)），走网关的只读 Web 会话（`ZB_WEB_USER`），
+不新增凭据。
+
+查询参数：
+
+| 参数 | 说明 |
+| --- | --- |
+| `refresh` | `1` 或 `true`：跳过缓存，强制抓取一次；其它值按 false 处理 |
+| `enabled_only` | `1` 或 `true`：只返回启用（`isStop=0`）的公司 |
+
+响应：
+
+```json
+{
+  "ok": true,
+  "count": 387,
+  "enabled_count": 41,
+  "fetched_at": "2026-12-09T22:07:32+08:00",
+  "stale": false,
+  "companies": [
+    {
+      "id": 974,
+      "name": "苏州尹维奇",
+      "code": "",
+      "importance": 389,
+      "enabled": true,
+      "manual": true,
+      "connected": false
+    }
+  ]
+}
+```
+
+- `count` 是**本次返回**的条数（`enabled_only=1` 时等于 `enabled_count`）；`enabled_count`
+  始终是全量启用条数。
+- `name`：去掉页面里的 HTML 标签，并剥离结尾的「（手动）」「（未对接）」后缀。
+- `manual`：页面标了「（手动）」，表示这条是人工维护的、不来自对接同步。
+- `connected`：是否已对接第三方运单接口。**只有没有任何后缀的记录才是 `true`**；结尾有
+  「（未对接）」时 `connected=false, manual=false`，结尾有「（手动）」时
+  `manual=true, connected=false`（人工维护的同样没有运单接口）。
+- `code`：统一社会信用代码，页面为空时返回 `""`（不是 null）。
+- `importance`：重要指数（页面 `gate1`），整数。
+- `enabled`：`isStop == 0`。
+- 列按响应里的 `headers[].dbname` 取，**不依赖列顺序**（智邦会随 `pagesize` 调整列顺序）。
+
+**缓存与刷新语义**（与 `/v1/fields/{dbname}/options` 一致）：
+
+- 缓存整份列表，默认 TTL 300 秒，可用 `ZB_LOGISTICS_TTL_SECONDS` 调整，`0` 表示每次请求都
+  重新抓；启动不预热，首次请求才抓。
+- 单飞：并发请求只触发一次上游抓取，并发 `refresh=1` 也只抓一次。
+- TTL 过期后刷新失败：有上次成功值 → `200` + `stale: true`（`fetched_at` 与数据保持上次成功
+  的值）；从未成功过 → `502 upstream_error`。刷新失败不会清掉旧值。
+- 解析不到 `headers`/`rows`、缺少必需列、分页只取到部分行时一律 `502`，**不返回空列表冒充
+  成功**。
+
+| 错误码 | 场景 |
+| --- | --- |
+| `unauthorized` | 缺少或错误的 Bearer Token |
+| `upstream_error` | 页面或 `?jax=zb` 回调失败、返回非 JSON、缺少必需列或 `rows` 为空、分页取不全；带 hint |
 
 ---
 
