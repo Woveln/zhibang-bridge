@@ -547,18 +547,21 @@ async fn logistics_companies(
     let refresh = refresh_requested(&query.refresh);
     let enabled_only = refresh_requested(&query.enabled_only);
     let reply = state.logistics.companies(refresh).await?;
-    let companies: Vec<_> = if enabled_only {
+    // 只有 enabled_only=1 才复制一份过滤结果；默认直接序列化缓存里的 Arc。
+    let filtered = enabled_only.then(|| {
         reply
             .companies
-            .into_iter()
+            .iter()
             .filter(|company| company.enabled)
-            .collect()
-    } else {
-        reply.companies
-    };
+            .cloned()
+            .collect::<Vec<_>>()
+    });
+    let companies: &[crate::logistics::LogisticsCompany] =
+        filtered.as_deref().unwrap_or(reply.companies.as_slice());
+    let count = filtered.as_ref().map_or(reply.count, Vec::len);
     tracing::info!(
         target: "http",
-        count = companies.len(),
+        count,
         enabled_count = reply.enabled_count,
         enabled_only,
         stale = reply.stale,
@@ -568,7 +571,7 @@ async fn logistics_companies(
     );
     Ok(Json(json!({
         "ok": true,
-        "count": companies.len(),
+        "count": count,
         "enabled_count": reply.enabled_count,
         "fetched_at": reply.fetched_at,
         "stale": reply.stale,

@@ -554,8 +554,10 @@ GET /SYSN/view/sales/contract/contract.ashx?view=Add
   「（未对接）」时 `connected=false, manual=false`，结尾有「（手动）」时
   `manual=true, connected=false`（人工维护的同样没有运单接口）。
 - `code`：统一社会信用代码，页面为空时返回 `""`（不是 null）。
-- `importance`：重要指数（页面 `gate1`），整数。
-- `enabled`：`isStop == 0`。
+- `importance`：重要指数（页面 `gate1`），整数。空值或非数字（含 `389.0` 这种浮点写法）按
+  `0` 返回并打 `warn`，不会因为一条脏数据让整份列表失败。
+- `enabled`：`isStop == 0`。`isStop` 不是 `0`/`1`（或为 null）时回退看 `Stoptxt` 的
+  「启用」/「停用」文本；两者都无法判定才算解析失败。
 - 列按响应里的 `headers[].dbname` 取，**不依赖列顺序**（智邦会随 `pagesize` 调整列顺序）。
 
 **缓存与刷新语义**（与 `/v1/fields/{dbname}/options` 一致）：
@@ -563,6 +565,9 @@ GET /SYSN/view/sales/contract/contract.ashx?view=Add
 - 缓存整份列表，默认 TTL 300 秒，可用 `ZB_LOGISTICS_TTL_SECONDS` 调整，`0` 表示每次请求都
   重新抓；启动不预热，首次请求才抓。
 - 单飞：并发请求只触发一次上游抓取，并发 `refresh=1` 也只抓一次。
+- 分页：一次抓取按 500 行/页翻页取完，最多 50 页；整次抓取有总预算（约
+  `ZB_HTTP_TIMEOUT_SECONDS × 6`，最低 60 秒），等待方上限再加 30 秒。列表很大或链路很慢时
+  会在预算处判失败（有旧值 `stale`，没有则 `502`），可以调大 `ZB_HTTP_TIMEOUT_SECONDS`。
 - TTL 过期后刷新失败：有上次成功值 → `200` + `stale: true`（`fetched_at` 与数据保持上次成功
   的值）；从未成功过 → `502 upstream_error`。刷新失败不会清掉旧值。
 - 列按 `headers[].dbname` 取；列表按 `id` 去重后必须与第一页 `recordcount` 相等。解析不到
@@ -572,7 +577,7 @@ GET /SYSN/view/sales/contract/contract.ashx?view=Add
 | 错误码 | 场景 |
 | --- | --- |
 | `unauthorized` | 缺少或错误的 Bearer Token |
-| `upstream_error` | 页面或 `?jax=zb` 回调失败、返回非 JSON、缺少必需列或 `rows` 为空、分页取不全；带 hint |
+| `upstream_error` | 页面或 `?jax=zb` 回调失败、返回非 JSON、缺少必需列或 `rows` 为空、分页取不全；带 hint。有上次成功值时改为 `200` + `stale: true` |
 
 ---
 

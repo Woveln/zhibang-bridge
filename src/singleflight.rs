@@ -21,7 +21,11 @@ use crate::config::Config;
 pub type FetchFuture<T> = Pin<Box<dyn Future<Output = anyhow::Result<T>> + Send + 'static>>;
 pub type Fetcher<T> = Arc<dyn Fn() -> FetchFuture<T> + Send + Sync>;
 
-/// 一次抓取的总预算：单页最多重试 2 次 × 单请求超时，再留分页余量。
+/// 一次抓取的总预算：`http_timeout × 6`（最低 60s）。
+///
+/// 智邦页面 GET 最多重试 2 次、带调用方会话的列表 POST 只重试 1 次，所以默认 30s 超时下
+/// 180s 大致够 3–4 页；列表更大或链路更慢会在这里判失败（有旧值返回 stale，没有则 502），
+/// 需要更长预算时调大 `ZB_HTTP_TIMEOUT_SECONDS`。等待方的上限再比它多 30s。
 pub fn fetch_budget(cfg: &Config) -> Duration {
     cfg.http_timeout
         .saturating_mul(6)
@@ -164,13 +168,24 @@ impl<T: Send + Sync + 'static> TtlSingleFlight<T> {
         let scope = self.scope;
         tokio::spawn(async move {
             let started = Instant::now();
-            let outcome = tokio::time::timeout(budget, (fetcher)()).await;
+            // 抓取再套一层任务：fetcher 里 panic 会被收成 JoinError，外层任务仍会
+            // 走到复位 inflight + send，不会让单飞永久卡在 inflight=true。
+            let mut handle = tokio::spawn(async move { (fetcher)().await });
+            let fetched: anyhow::Result<T> = match tokio::time::timeout(budget, &mut handle).await {
+                Ok(Ok(result)) => result,
+                Ok(Err(join)) => Err(anyhow::anyhow!("抓取任务异常结束：{join}")),
+                Err(_) => {
+                    handle.abort();
+                    let _ = handle.await;
+                    Err(anyhow::anyhow!("抓取超时（{}s）", budget.as_secs()))
+                }
+            };
             let mut state = state.lock().await;
             state.generation += 1;
             let generation = state.generation;
 
-            let error = match outcome {
-                Ok(Ok(value)) => {
+            let error = match fetched {
+                Ok(value) => {
                     let cached = Arc::new(Cached {
                         value: Arc::new(value),
                         fetched_at: now_rfc3339(),
@@ -190,8 +205,7 @@ impl<T: Send + Sync + 'static> TtlSingleFlight<T> {
                     );
                     None
                 }
-                Ok(Err(err)) => Some(format!("{err:#}")),
-                Err(_) => Some(format!("抓取超时（{}s）", budget.as_secs())),
+                Err(err) => Some(format!("{err:#}")),
             };
 
             if let Some(message) = error {
@@ -257,7 +271,7 @@ fn now_rfc3339() -> String {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex as StdMutex;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use super::*;
 
@@ -389,6 +403,43 @@ mod tests {
             .expect("领队被取消后不应挂死")
             .expect("第二次请求应拿到结果");
         assert!(["a", "b"].contains(&snapshot.value.as_str()));
+    }
+
+    /// fetcher panic 不能把单飞卡死：join 错误要转成普通失败，inflight 必须复位。
+    #[tokio::test]
+    async fn panicking_fetcher_does_not_wedge_the_cache() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let this_calls = calls.clone();
+        let fetcher: Fetcher<String> = Arc::new(move || {
+            let attempt = this_calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                if attempt == 0 {
+                    panic!("测试用的抓取 panic");
+                }
+                Ok("恢复".to_string())
+            })
+        });
+        let flight =
+            TtlSingleFlight::new("测试列表", Duration::ZERO, Duration::from_secs(5), fetcher);
+
+        let started = Instant::now();
+        let first = flight.get(false).await;
+        assert!(first.is_err(), "panic 应按抓取失败返回：{first:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "panic 后应立即失败，而不是等满等待上限：{:?}",
+            started.elapsed()
+        );
+
+        let reply = tokio::time::timeout(Duration::from_secs(3), flight.get(false))
+            .await
+            .expect("panic 后不应挂死");
+        assert_eq!(reply.expect("第二次抓取应成功").value.as_str(), "恢复");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "panic 之后必须重新发起抓取"
+        );
     }
 
     /// 抓取预算到点就返回，不会无限等待。

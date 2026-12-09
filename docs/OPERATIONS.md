@@ -194,6 +194,9 @@ curl -fsS localhost:8099/healthz
 | `mirror` | 镜像刷新：scanned/parsed/schemes/skipped/failures/duration_ms；失败时有一行 `价格方案刷新失败，保留旧镜像` |
 | `http` | 每次转发的 method/path/status/upstream_ms/total_ms/cached/bytes |
 | `openapi` | token 刷新 |
+| `fields` | 合同添加页字段选项解析成功（bytes/dropdowns） |
+| `logistics` | 物流公司列表解析成功（count/enabled）、重要指数脏值告警、回显页号不一致 |
+| `singleflight` | 通用单飞缓存（`scope` 区分「字段选项」「物流公司列表」）：TTL 命中、抓取成功/失败、返回 stale |
 
 典型正常输出：
 

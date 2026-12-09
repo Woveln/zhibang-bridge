@@ -353,7 +353,12 @@ fn cell_text(cells: &[Value], at: usize, position: usize, dbname: &str) -> Resul
     let value = cells
         .get(at)
         .ok_or_else(|| anyhow!("物流公司列表第 {position} 行缺少 {dbname} 列"))?;
-    scalar_text(value).ok_or_else(|| anyhow!("物流公司列表第 {position} 行 {dbname} 不是标量"))
+    // null 按空串处理：important/isStop 的空值有专门的容错分支，id 空值仍会在解析时报错。
+    match value {
+        Value::Null => Ok(String::new()),
+        other => scalar_text(other)
+            .ok_or_else(|| anyhow!("物流公司列表第 {position} 行 {dbname} 不是标量")),
+    }
 }
 
 /// 名称清洗：去 HTML 标签，剥离结尾的「（手动）」「（未对接）」后缀。
@@ -419,6 +424,16 @@ fn scalar_text(value: &Value) -> Option<String> {
     }
 }
 
+/// 末页或服务端钳制时 pagesize 可以更小；为 0 或大于请求值才说明分页异常。
+fn check_page_size(pagesize: u64) -> Result<()> {
+    if pagesize == 0 || pagesize > u64::from(PAGE_SIZE) {
+        bail!(
+            "智邦物流公司列表 pagesize={pagesize}，超出请求的 {PAGE_SIZE}（末页可以更小），分页可能异常"
+        );
+    }
+    Ok(())
+}
+
 fn parse_page_meta(value: &Value) -> Result<PageMeta> {
     let page = value
         .get("page")
@@ -473,10 +488,13 @@ async fn fetch_companies(upstream: &Upstream) -> Result<Vec<LogisticsCompany>> {
             )
         })?;
         let meta = parse_page_meta(&value)?;
-        if meta.pagesize != u64::from(PAGE_SIZE) {
-            bail!(
-                "智邦物流公司列表 pagesize={}，与请求的 {PAGE_SIZE} 不一致，分页可能异常",
-                meta.pagesize
+        check_page_size(meta.pagesize)?;
+        if meta.pageindex != u64::from(pageindex) {
+            tracing::warn!(
+                target: "logistics",
+                requested = pageindex,
+                echoed = meta.pageindex,
+                "物流公司列表回显页号与请求不一致，按请求页号继续"
             );
         }
         baseline.get_or_insert(meta.recordcount);
@@ -558,7 +576,7 @@ impl Logistics {
             .get(refresh)
             .await
             .map_err(LogisticsError::Upstream)?;
-        let companies = snapshot.value.as_ref().clone();
+        let companies = snapshot.value;
         Ok(CompaniesReply {
             enabled_count: companies.iter().filter(|company| company.enabled).count(),
             count: companies.len(),
@@ -569,13 +587,14 @@ impl Logistics {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct CompaniesReply {
     pub count: usize,
     pub enabled_count: usize,
     pub fetched_at: String,
     pub stale: bool,
-    pub companies: Vec<LogisticsCompany>,
+    /// 整份列表用 `Arc` 共享，普通请求不再克隆；只有 `enabled_only=1` 需要过滤时才复制。
+    pub companies: Arc<Vec<LogisticsCompany>>,
 }
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -814,6 +833,42 @@ mod tests {
                 "raw={raw}"
             );
         }
+    }
+
+    #[test]
+    fn page_size_check_allows_smaller_last_pages_only() {
+        assert!(check_page_size(500).is_ok());
+        assert!(check_page_size(187).is_ok(), "末页可以更小");
+        assert!(check_page_size(0).is_err());
+        assert!(check_page_size(1000).is_err());
+    }
+
+    #[test]
+    fn null_cells_use_fallbacks_while_null_id_still_fails() {
+        let columns = ["id", "sort1", "creditCode", "gate1", "isStop", "Stoptxt"];
+        let rows = vec![vec![
+            json!(7),
+            json!("示例物流"),
+            json!(null),
+            json!(null),
+            json!(null),
+            json!("停用"),
+        ]];
+        let companies = parse_rows(&list_json(&columns, &rows, 1, 1, 1)).unwrap();
+        assert_eq!(companies[0].importance, 0, "gate1=null 按 0");
+        assert!(!companies[0].enabled, "isStop=null 回退 Stoptxt=停用");
+        assert_eq!(companies[0].code, "");
+
+        let rows = vec![vec![
+            json!(null),
+            json!("示例物流"),
+            json!(""),
+            json!(1),
+            json!(0),
+            json!("启用"),
+        ]];
+        let err = parse_rows(&list_json(&columns, &rows, 1, 1, 1)).unwrap_err();
+        assert!(format!("{err:#}").contains("id"), "{err:#}");
     }
 
     #[test]
