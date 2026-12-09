@@ -145,14 +145,14 @@ GET /v1/logistics-companies
   ├─ TTL 内命中整份列表缓存 → 直接返回（enabled_only 在内存里过滤）
   ├─ 需要抓取：GET /SYSN/view/store/sent/ExpressCompany.ashx
   │    └─ 取 PageInitParams[0].listview.viewstate（DOM 隐藏域 __viewstate_lvw_MainList 的来源）
-  ├─ POST 同路径 ?jax=zb（WebForms 列表回调），pagesize=500 翻页取完
-  │    └─ 列按 headers[].dbname 取值，不写死下标；记录数校验不过就报错
+  ├─ POST 同路径 ?jax=zb（WebForms 列表回调），500 行/页，按请求的 pageindex 翻页
+  │    └─ 列按 headers[].dbname 取值；按 id 去重后必须等于第一页 recordcount，否则报错
   ├─ 成功：替换整份列表缓存，fetched_at=本次时间
   └─ 失败：有上次成功值 → 200 + stale:true；没有 → 502 upstream_error（带 hint）
 ```
 
 与字段下拉选项同一套缓存语义（单飞、TTL、stale 回退、启动不预热），只是缓存对象是整份列表；
-解析不到 `headers`/`rows`、缺必需列或分页取不全时显式 502，不返回空列表。
+解析不到 `headers`/`rows`、缺必需列、重复行或分页取不全时：无旧值 → 502，有旧值 → 200 + `stale:true`。
 
 ## 5. 并发与状态
 
@@ -162,7 +162,8 @@ GET /v1/logistics-companies
 | OpenAPI token | `Upstream` 内存 | `tokio::Mutex` |
 | 价格方案镜像 | 内存 + `var/price-schemes.json` | `tokio::RwLock`，写时先落盘再替换内存 |
 | 转发缓存 | 内存 | `tokio::Mutex`（临界区极小） |
-| 字段下拉选项 | 内存（整页解析结果） | `tokio::Mutex` + `watch` 通知，抓取单飞 |
+| 字段下拉选项 | 内存（整页解析结果） | `TtlSingleFlight`：`tokio::Mutex` + `watch`，抓取在独立任务里单飞 |
+| 物流公司列表 | 内存（整份列表） | 同上（`TtlSingleFlight`），抓取有总预算，领队被取消不会挂死 |
 
 进程是**无状态可丢**的：删掉 `var/` 只会让网关重启后第一次刷慢慢一点，不影响正确性。
 
@@ -184,6 +185,8 @@ GET /v1/logistics-companies
 | 智邦超时 | 不自动重试（写操作可能已生效） | 502 `upstream_error` |
 | 字段选项刷新失败、有旧值 | 保留上次成功整页结果 | 200 + `stale:true`，`fetched_at` 不前进 |
 | 字段选项刷新失败、无旧值 | 不伪造空数组 | 502 `upstream_error` |
+| 物流公司列表刷新失败、有旧值 | 保留上次成功整份列表 | 200 + `stale:true`，`fetched_at` 不前进 |
+| 物流公司列表去重后行数≠recordcount | 视为失败，不伪造列表 | 无旧值 → 502；有旧值 → 200 + `stale:true` |
 
 **写操作永不自动重试**——这是刻意设计的：智邦合同写入没有幂等键，重复提交会生成重复合同。
 

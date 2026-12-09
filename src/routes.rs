@@ -953,6 +953,27 @@ mod tests {
         base_url: String,
         posts: Arc<std::sync::atomic::AtomicUsize>,
         fail: Arc<std::sync::atomic::AtomicBool>,
+        /// 记录 `?jax=zb` 回调的 (uri, form body)，用于断言协议参数没漏。
+        requests: Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    }
+
+    /// 从 `application/x-www-form-urlencoded` 请求体里取字段（百分号解码）。
+    fn form_field(body: &str, name: &str) -> Option<String> {
+        body.split('&').find_map(|pair| {
+            let (key, value) = pair.split_once('=')?;
+            let key = percent_encoding::percent_decode_str(key)
+                .decode_utf8()
+                .ok()?;
+            if key != name {
+                return None;
+            }
+            Some(
+                percent_encoding::percent_decode_str(value)
+                    .decode_utf8()
+                    .ok()?
+                    .into_owned(),
+            )
+        })
     }
 
     async fn fake_logistics_upstream() -> FakeLogistics {
@@ -962,7 +983,11 @@ mod tests {
         use axum::response::{IntoResponse, Response};
         use axum::routing::{get, post};
 
-        type Shared = (Arc<AtomicUsize>, Arc<AtomicBool>);
+        type Shared = (
+            Arc<AtomicUsize>,
+            Arc<AtomicBool>,
+            Arc<std::sync::Mutex<Vec<(String, String)>>>,
+        );
 
         async fn login() -> impl IntoResponse {
             r#"{"result":0,"message":"0123456789abcdef"}"#
@@ -986,9 +1011,17 @@ mod tests {
             });
             format!("<html><script>window.PageInitParams[0]={page};</script></html>")
         }
-        async fn list(AxumState((posts, fail)): AxumState<Shared>) -> Response {
+        async fn list(
+            AxumState((posts, fail, requests)): AxumState<Shared>,
+            uri: axum::http::Uri,
+            body: String,
+        ) -> Response {
             use std::sync::atomic::Ordering;
             posts.fetch_add(1, Ordering::SeqCst);
+            requests
+                .lock()
+                .expect("测试锁未中毒")
+                .push((uri.to_string(), body));
             if fail.load(Ordering::SeqCst) {
                 return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "boom").into_response();
             }
@@ -1010,6 +1043,7 @@ mod tests {
 
         let posts = Arc::new(AtomicUsize::new(0));
         let fail = Arc::new(AtomicBool::new(false));
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
         let app = Router::new()
             .route("/sysn/view/init/login.ashx", post(login))
             .route("/SYSA/checkin2.asp", post(checkin))
@@ -1017,11 +1051,12 @@ mod tests {
                 "/SYSN/view/store/sent/ExpressCompany.ashx",
                 get(page).post(list),
             )
-            .with_state((posts.clone(), fail.clone()));
+            .with_state((posts.clone(), fail.clone(), requests.clone()));
         FakeLogistics {
             base_url: serve(app).await,
             posts,
             fail,
+            requests,
         }
     }
 
@@ -1065,6 +1100,23 @@ mod tests {
         assert_eq!(body["companies"][1]["enabled"], false);
         assert_eq!(body["companies"][2]["code"], "91320500MA1EXAMPLE");
         assert_eq!(upstream.posts.load(Ordering::SeqCst), 1);
+
+        // 协议参数不能漏：uri 带 jax=zb，表单带 viewstate 与列表 id。
+        {
+            let requests = upstream.requests.lock().expect("测试锁未中毒");
+            assert_eq!(requests.len(), 1);
+            let (uri, form) = &requests[0];
+            assert!(uri.contains("jax=zb"), "{uri}");
+            assert_eq!(form_field(form, "__ViewState").as_deref(), Some("GZ$test"));
+            assert_eq!(
+                form_field(form, "__ListViewID").as_deref(),
+                Some("MainList")
+            );
+            let info: serde_json::Value =
+                serde_json::from_str(&form_field(form, "__ListViewPageInfo").unwrap()).unwrap();
+            assert_eq!(info["pageindex"], 1);
+            assert_eq!(info["endpos"], 499);
+        }
 
         // TTL 内第二次请求命中缓存：不再回调上游，fetched_at 不变。
         let (status, cached) = get_logistics(&client, &gateway, "").await;
@@ -1116,6 +1168,167 @@ mod tests {
                 .as_str()
                 .is_some_and(|hint| !hint.is_empty()),
             "{err}"
+        );
+    }
+
+    // ---- 分页与完整性：假上游按请求的 pageindex 返回 500 行/页 ----
+
+    #[derive(Clone)]
+    struct PagedFixture {
+        rows: Arc<Vec<Vec<serde_json::Value>>>,
+        recordcount: u64,
+        pagecount: u64,
+        /// true = 每页都返回第一页内容，模拟重复行。
+        duplicate: bool,
+        requests: Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    }
+
+    async fn fake_paged_logistics(
+        rows: Vec<Vec<serde_json::Value>>,
+        recordcount: u64,
+        pagecount: u64,
+        duplicate: bool,
+    ) -> (String, Arc<std::sync::Mutex<Vec<(String, String)>>>) {
+        use axum::extract::State as AxumState;
+        use axum::response::{IntoResponse, Response};
+        use axum::routing::{get, post};
+
+        async fn login() -> impl IntoResponse {
+            r#"{"result":0,"message":"0123456789abcdef"}"#
+        }
+        async fn checkin() -> impl IntoResponse {
+            (
+                [(axum::http::header::SET_COOKIE, "ZBCCSN=test-cookie; Path=/")],
+                "登录成功",
+            )
+        }
+        async fn page() -> impl IntoResponse {
+            let page = serde_json::json!({
+                "title": "设置物流公司",
+                "listview": {"id": "MainList", "viewstate": "GZ$test", "headers": [], "rows": []}
+            });
+            format!("<html><script>window.PageInitParams[0]={page};</script></html>")
+        }
+        async fn list(
+            AxumState(fixture): AxumState<PagedFixture>,
+            uri: axum::http::Uri,
+            body: String,
+        ) -> Response {
+            fixture
+                .requests
+                .lock()
+                .expect("测试锁未中毒")
+                .push((uri.to_string(), body.clone()));
+            let info: serde_json::Value = form_field(&body, "__ListViewPageInfo")
+                .and_then(|raw| serde_json::from_str(&raw).ok())
+                .unwrap_or(serde_json::Value::Null);
+            let pageindex = info["pageindex"].as_u64().unwrap_or(1);
+            let start = if fixture.duplicate {
+                0
+            } else {
+                ((pageindex.saturating_sub(1)) * 500) as usize
+            };
+            let end = start.saturating_add(500).min(fixture.rows.len());
+            let rows = fixture.rows.get(start..end).unwrap_or(&[]).to_vec();
+            axum::Json(serde_json::json!({
+                "headers": [
+                    {"dbname": "id"}, {"dbname": "sort1"}, {"dbname": "creditCode"},
+                    {"dbname": "gate1"}, {"dbname": "isStop"}, {"dbname": "Stoptxt"}
+                ],
+                "rows": rows,
+                "page": {
+                    "recordcount": fixture.recordcount,
+                    "pagesize": 500,
+                    "pageindex": pageindex,
+                    "pagecount": fixture.pagecount
+                }
+            }))
+            .into_response()
+        }
+
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let fixture = PagedFixture {
+            rows: Arc::new(rows),
+            recordcount,
+            pagecount,
+            duplicate,
+            requests: requests.clone(),
+        };
+        let app = Router::new()
+            .route("/sysn/view/init/login.ashx", post(login))
+            .route("/SYSA/checkin2.asp", post(checkin))
+            .route(
+                "/SYSN/view/store/sent/ExpressCompany.ashx",
+                get(page).post(list),
+            )
+            .with_state(fixture);
+        (serve(app).await, requests)
+    }
+
+    fn sample_rows(count: u64) -> Vec<Vec<serde_json::Value>> {
+        (1..=count)
+            .map(|id| {
+                vec![
+                    serde_json::json!(id),
+                    serde_json::json!(format!("示例物流{id}")),
+                    serde_json::json!(""),
+                    serde_json::json!(0),
+                    serde_json::json!(0),
+                    serde_json::json!("启用"),
+                ]
+            })
+            .collect()
+    }
+
+    fn page_info(form: &str) -> serde_json::Value {
+        serde_json::from_str(&form_field(form, "__ListViewPageInfo").expect("表单必须带分页信息"))
+            .expect("分页信息必须是 JSON")
+    }
+
+    #[tokio::test]
+    async fn route_logistics_companies_paginates_all_rows() {
+        let (base, requests) = fake_paged_logistics(sample_rows(501), 501, 2, false).await;
+        let gateway = gateway_url(&base).await;
+        let client = reqwest::Client::new();
+        let (status, body) = get_logistics(&client, &gateway, "?refresh=1").await;
+        assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+        assert_eq!(body["count"], 501);
+        let companies = body["companies"].as_array().unwrap();
+        assert_eq!(companies.len(), 501);
+        assert_eq!(companies[0]["id"], 1);
+        assert_eq!(companies[500]["id"], 501, "两页必须按序拼接");
+
+        let requests = requests.lock().expect("测试锁未中毒");
+        assert_eq!(requests.len(), 2, "501 行应按 500/页分两次回调");
+        for (uri, _) in requests.iter() {
+            assert!(uri.contains("jax=zb"), "{uri}");
+        }
+        let first = page_info(&requests[0].1);
+        assert_eq!(first["pageindex"], 1);
+        assert_eq!(first["endpos"], 499);
+        assert_eq!(first["recordcount"], 0);
+        let second = page_info(&requests[1].1);
+        assert_eq!(second["pageindex"], 2, "第二页必须请求 pageindex=2");
+        assert_eq!(second["endpos"], 999);
+        assert_eq!(second["recordcount"], 501);
+        assert_eq!(second["pagecount"], 2);
+    }
+
+    #[tokio::test]
+    async fn route_logistics_companies_rejects_duplicate_pages() {
+        // 两页返回同样的 500 行、recordcount=501：去重后凑不齐，必须 502。
+        let (base, _) = fake_paged_logistics(sample_rows(500), 501, 2, true).await;
+        let gateway = gateway_url(&base).await;
+        let client = reqwest::Client::new();
+        let (status, body) = get_logistics(&client, &gateway, "?refresh=1").await;
+        assert_eq!(status, reqwest::StatusCode::BAD_GATEWAY, "{body}");
+        assert_eq!(body["error"]["code"], "upstream_error");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("recordcount"),
+            "{body}"
         );
     }
 }

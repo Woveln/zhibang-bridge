@@ -565,8 +565,9 @@ GET /SYSN/view/sales/contract/contract.ashx?view=Add
 - 单飞：并发请求只触发一次上游抓取，并发 `refresh=1` 也只抓一次。
 - TTL 过期后刷新失败：有上次成功值 → `200` + `stale: true`（`fetched_at` 与数据保持上次成功
   的值）；从未成功过 → `502 upstream_error`。刷新失败不会清掉旧值。
-- 解析不到 `headers`/`rows`、缺少必需列、分页只取到部分行时一律 `502`，**不返回空列表冒充
-  成功**。
+- 列按 `headers[].dbname` 取；列表按 `id` 去重后必须与第一页 `recordcount` 相等。解析不到
+  `headers`/`rows`、缺少必需列、有重复行或分页只取到部分行时：**有上次成功值 → `200` +
+  `stale: true`（保留旧数据）；没有旧值 → `502`**，不会返回空列表或残缺列表冒充成功。
 
 | 错误码 | 场景 |
 | --- | --- |

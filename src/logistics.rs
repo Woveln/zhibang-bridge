@@ -10,19 +10,17 @@
 //! （`ZB_LOGISTICS_TTL_SECONDS` 可配，0 = 每次重抓），并发单飞；
 //! 刷新失败时回退到上次成功值并标记 `stale`。
 
-use std::collections::HashMap;
-use std::future::Future;
-use std::pin::Pin;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Serialize;
 use serde_json::{json, Value};
-use tokio::sync::{watch, Mutex};
 
 use crate::config::Config;
 use crate::error::ApiError;
+use crate::singleflight::{fetch_budget, Fetcher, TtlSingleFlight};
 use crate::upstream::Upstream;
 
 /// 物流公司列表页：只读，POST 时带 `?jax=zb` 走列表回调。
@@ -73,9 +71,12 @@ pub struct PageMeta {
 /// 优先读 DOM 里的隐藏域（`__viewstate_lvw_MainList`），页面没渲染隐藏域时回退到
 /// 内联的 `PageInitParams[0].listview`——实测该页面只有页面模型，没有隐藏域。
 pub fn parse_list_state(html: &str) -> Result<ListState> {
-    if let Some(view_state) = input_value(html, VIEW_STATE_NAME) {
+    // 隐藏域可能是空串或模板占位值（例如未渲染的 `{{...}}`），不可用就回退到页面模型。
+    if let Some(view_state) =
+        input_value(html, VIEW_STATE_NAME).filter(|value| usable_view_state(value))
+    {
         return Ok(ListState {
-            view_state,
+            view_state: view_state.trim().to_string(),
             list_view_id: LIST_VIEW_ID.to_string(),
         });
     }
@@ -120,6 +121,12 @@ fn extract_page_params(html: &str) -> Result<Value> {
     Ok(root)
 }
 
+/// 智邦列表 viewstate 一定以 `GZ$` 开头；其余（空串、模板占位值）都不可用。
+fn usable_view_state(value: &str) -> bool {
+    let trimmed = value.trim();
+    trimmed.starts_with("GZ$") && trimmed.len() > 4
+}
+
 /// 在 `<input ...>` 标签里找 name/id 等于 `name` 的隐藏域，返回它的 value。
 fn input_value(html: &str, name: &str) -> Option<String> {
     let quoted = format!("\"{name}\"");
@@ -144,15 +151,23 @@ fn input_value(html: &str, name: &str) -> Option<String> {
     None
 }
 
-/// 构造列表回调的 POST 表单；`recordcount` 第一页传 0，后续页传上一页的 recordcount。
-pub fn build_form(state: &ListState, pageindex: u32, recordcount: u64) -> Vec<(String, String)> {
+/// 构造列表回调的 POST 表单。
+///
+/// 第一页 `recordcount=0`、`pagecount=1`；后续页回填第一页的 `recordcount` 与响应给的
+/// `pagecount`，`endpos` 始终按实际请求的 `pagesize` 计算。
+pub fn build_form(
+    state: &ListState,
+    pageindex: u32,
+    recordcount: u64,
+    pagecount: u64,
+) -> Vec<(String, String)> {
     let page_info = json!({
         "selpos": 0,
         "isdbsize": true,
         "recordcount": recordcount,
         "pagesize": PAGE_SIZE,
         "pageindex": pageindex,
-        "pagecount": 1,
+        "pagecount": pagecount,
         "IsApplyFormuled": 1,
         "NullDataNeedFormuled": 0,
         "endpos": pageindex * PAGE_SIZE - 1,
@@ -180,6 +195,8 @@ struct Columns {
     code: usize,
     importance: usize,
     stop: usize,
+    /// `Stoptxt`（启用/停用文本）；`isStop` 异常时用它兜底判断。
+    stop_text: Option<usize>,
 }
 
 /// 解析一页回调 JSON：按 `headers[].dbname` 建索引后逐行取值。
@@ -205,6 +222,7 @@ pub fn parse_rows(value: &Value) -> Result<Vec<LogisticsCompany>> {
         code: column(&index, "creditCode")?,
         importance: column(&index, "gate1")?,
         stop: column(&index, "isStop")?,
+        stop_text: index.get("Stoptxt").copied(),
     };
     let rows = value
         .get("rows")
@@ -241,23 +259,38 @@ fn parse_row(cells: &[Value], columns: &Columns, position: usize) -> Result<Logi
     if name.is_empty() {
         bail!("物流公司列表第 {position} 行名称为空");
     }
-    let code = match cells.get(columns.code) {
-        Some(Value::Null) | None => String::new(),
-        Some(other) => scalar_text(other)
-            .ok_or_else(|| anyhow!("物流公司列表第 {position} 行 creditCode 不是标量"))?
-            .trim()
-            .to_string(),
+    // 统一社会信用代码：列必须存在（缺列与其它列一样报错），值允许是 null（页面上就是空）。
+    let code = {
+        let value = cells
+            .get(columns.code)
+            .ok_or_else(|| anyhow!("物流公司列表第 {position} 行缺少 creditCode 列"))?;
+        match value {
+            Value::Null => String::new(),
+            other => scalar_text(other)
+                .ok_or_else(|| anyhow!("物流公司列表第 {position} 行 creditCode 不是标量"))?
+                .trim()
+                .to_string(),
+        }
     };
     let importance_text = cell_text(cells, columns.importance, position, "gate1")?;
-    let importance: i64 = importance_text.trim().parse().with_context(|| {
-        format!("物流公司列表第 {position} 行重要指数不是整数：{importance_text}")
-    })?;
-    let stop_text = cell_text(cells, columns.stop, position, "isStop")?;
-    let enabled = match stop_text.trim() {
-        "0" => true,
-        "1" => false,
-        other => bail!("物流公司列表第 {position} 行 isStop 只能是 0 或 1：{other}"),
+    let importance = match parse_importance(&importance_text) {
+        Some(value) => value,
+        None => {
+            tracing::warn!(
+                target: "logistics",
+                position,
+                raw = %importance_text,
+                "重要指数不是数字，按 0 处理"
+            );
+            0
+        }
     };
+    let stop_text = cell_text(cells, columns.stop, position, "isStop")?;
+    let display_stop = columns
+        .stop_text
+        .and_then(|at| cells.get(at))
+        .and_then(scalar_text);
+    let enabled = parse_enabled(&stop_text, display_stop.as_deref(), position)?;
     Ok(LogisticsCompany {
         id,
         name,
@@ -267,6 +300,53 @@ fn parse_row(cells: &[Value], columns: &Columns, position: usize) -> Result<Logi
         manual,
         connected,
     })
+}
+
+/// 重要指数偶发空串/`null`/小数写法（如 `389.0`），都不该让整份列表 502：非数字按 0。
+fn parse_importance(text: &str) -> Option<i64> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Some(0);
+    }
+    if let Ok(value) = trimmed.parse::<i64>() {
+        return Some(value);
+    }
+    trimmed
+        .parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite())
+        .map(|value| value as i64)
+}
+
+/// `isStop` 是主判据；异常值（例如升级后变成别的文本）回退到 `Stoptxt`，仍无法判定才报错。
+fn parse_enabled(stop: &str, display: Option<&str>, position: usize) -> Result<bool> {
+    match stop.trim() {
+        "0" => Ok(true),
+        "1" => Ok(false),
+        other => match display.map(str::trim) {
+            Some("启用") => {
+                tracing::warn!(
+                    target: "logistics",
+                    position,
+                    raw = %other,
+                    "isStop 不是 0/1，按 Stoptxt=启用 处理"
+                );
+                Ok(true)
+            }
+            Some("停用") => {
+                tracing::warn!(
+                    target: "logistics",
+                    position,
+                    raw = %other,
+                    "isStop 不是 0/1，按 Stoptxt=停用 处理"
+                );
+                Ok(false)
+            }
+            _ => bail!(
+                "物流公司列表第 {position} 行 isStop 不是 0/1，Stoptxt 也不是启用/停用：{other}"
+            ),
+        },
+    }
 }
 
 fn cell_text(cells: &[Value], at: usize, position: usize, dbname: &str) -> Result<String> {
@@ -357,24 +437,7 @@ fn parse_page_meta(value: &Value) -> Result<PageMeta> {
     })
 }
 
-fn brief(body: &str, limit: usize) -> String {
-    let mut out: String = body.chars().take(limit).collect();
-    if body.chars().count() > limit {
-        out.push('…');
-    }
-    out
-}
-
-/// RFC3339，带 ERP 本地偏移（+08:00，与价格方案的时间口径一致）。
-fn now_rfc3339() -> String {
-    let offset = chrono::FixedOffset::east_opt(crate::schemes::ERP_UTC_OFFSET_HOURS * 3600)
-        .expect("固定偏移必然合法");
-    chrono::Utc::now()
-        .with_timezone(&offset)
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, false)
-}
-
-/// 抓取一次完整列表：先 GET 页面取 viewstate，再按页 POST `?jax=zb`。
+/// 抓取一次完整列表：先 GET 页面取 viewstate，再按请求的 pageindex 翻页 POST `?jax=zb`。
 async fn fetch_companies(upstream: &Upstream) -> Result<Vec<LogisticsCompany>> {
     let page = upstream
         .web_get(EXPRESS_COMPANY_PATH)
@@ -385,11 +448,14 @@ async fn fetch_companies(upstream: &Upstream) -> Result<Vec<LogisticsCompany>> {
     }
     let state = parse_list_state(&page.body)?;
 
-    let mut companies = Vec::new();
-    let mut recordcount = 0u64;
+    let mut companies: Vec<LogisticsCompany> = Vec::new();
+    let mut seen: HashSet<u64> = HashSet::new();
+    // 第一页的 recordcount 是基准；后续页变小或为 0 都不覆盖它。
+    let mut baseline: Option<u64> = None;
+    let mut pagecount = 1u64;
     let mut pageindex = 1u32;
     loop {
-        let form = build_form(&state, pageindex, recordcount);
+        let form = build_form(&state, pageindex, baseline.unwrap_or(0), pagecount);
         let response = upstream
             .web_post_form_with(upstream.session(), EXPRESS_COMPANY_AJAX_PATH, &form)
             .await
@@ -397,18 +463,31 @@ async fn fetch_companies(upstream: &Upstream) -> Result<Vec<LogisticsCompany>> {
         if response.status != 200 {
             bail!("智邦物流公司列表返回 HTTP {}", response.status);
         }
+        // 错误信息只带状态码/类型/长度：上游 body 可能是登录页或含会话信息，落日志不安全。
         let value: Value = serde_json::from_str(&response.body).with_context(|| {
             format!(
-                "智邦物流公司列表不是 JSON（HTTP {}）：{}",
+                "智邦物流公司列表不是 JSON（HTTP {}，content-type={}，{} 字节）",
                 response.status,
-                brief(&response.body, 200)
+                response.content_type.as_deref().unwrap_or("未知"),
+                response.body.len()
             )
         })?;
-        let batch = parse_rows(&value)?;
         let meta = parse_page_meta(&value)?;
-        recordcount = meta.recordcount;
-        companies.extend(batch);
-        if meta.pagesize == 0 || meta.pageindex >= meta.pagecount {
+        if meta.pagesize != u64::from(PAGE_SIZE) {
+            bail!(
+                "智邦物流公司列表 pagesize={}，与请求的 {PAGE_SIZE} 不一致，分页可能异常",
+                meta.pagesize
+            );
+        }
+        baseline.get_or_insert(meta.recordcount);
+        pagecount = meta.pagecount.max(1);
+        for company in parse_rows(&value)? {
+            if seen.insert(company.id) {
+                companies.push(company);
+            }
+        }
+        // 用「本次请求的 pageindex」推进，不信响应回显的页号。
+        if u64::from(pageindex) >= pagecount {
             break;
         }
         if pageindex >= MAX_PAGES {
@@ -417,78 +496,55 @@ async fn fetch_companies(upstream: &Upstream) -> Result<Vec<LogisticsCompany>> {
         pageindex += 1;
     }
 
-    if (companies.len() as u64) < recordcount {
+    if companies.len() as u64 != baseline.unwrap_or(0) {
         bail!(
-            "物流公司列表只取到 {} 行，recordcount={recordcount}，分页可能异常",
-            companies.len()
+            "物流公司列表去重后 {} 行，recordcount={}（有重复行或分页取不全）",
+            companies.len(),
+            baseline.unwrap_or(0)
         );
     }
     Ok(companies)
 }
 
-#[derive(Debug)]
-struct CachedCompanies {
-    companies: Vec<LogisticsCompany>,
-    /// 上次成功抓取时间；stale 回退时保持不变。
-    fetched_at: String,
-}
-
-/// 抓取一次完整物流公司列表。
-pub type FetchFuture =
-    Pin<Box<dyn Future<Output = Result<Vec<LogisticsCompany>>> + Send + 'static>>;
-pub type Fetcher = Arc<dyn Fn() -> FetchFuture + Send + Sync>;
-
 pub struct Logistics {
-    ttl: Duration,
-    fetcher: Fetcher,
-    state: Mutex<State>,
+    flight: TtlSingleFlight<Vec<LogisticsCompany>>,
 }
 
-struct State {
-    last_success: Option<Arc<CachedCompanies>>,
-    /// None 表示 TTL 内也不复用（TTL=0），但 last_success 仍保留给 stale 回退。
-    expires_at: Option<Instant>,
-    inflight: bool,
-    /// 已完成的抓取次数，用于让等待者共享同一次抓取结果。
-    attempts: u64,
-    /// 最近一次成功抓取对应的 attempts。
-    success_attempt: u64,
-    last_error: Option<String>,
-    revision: u64,
-    changed: watch::Sender<u64>,
-}
-
-impl State {
-    fn new() -> Self {
-        let (changed, _) = watch::channel(0);
-        Self {
-            last_success: None,
-            expires_at: None,
-            inflight: false,
-            attempts: 0,
-            success_attempt: 0,
-            last_error: None,
-            revision: 0,
-            changed,
-        }
-    }
-}
+/// 测试/默认抓取预算；生产路径按 `ZB_HTTP_TIMEOUT_SECONDS` 推算（含分页与重试余量）。
+#[cfg(test)]
+const DEFAULT_FETCH_TIMEOUT: Duration = Duration::from_secs(120);
 
 impl Logistics {
     pub fn new(cfg: Arc<Config>, upstream: Arc<Upstream>) -> Self {
         let ttl = cfg.logistics_ttl;
-        let fetcher: Fetcher = Arc::new(move || {
+        let fetcher: Fetcher<Vec<LogisticsCompany>> = Arc::new(move || {
             let upstream = upstream.clone();
-            Box::pin(async move { fetch_companies(&upstream).await })
+            Box::pin(async move {
+                let companies = fetch_companies(&upstream).await?;
+                tracing::info!(
+                    target: "logistics",
+                    count = companies.len(),
+                    enabled = companies.iter().filter(|company| company.enabled).count(),
+                    "物流公司列表解析成功"
+                );
+                Ok(companies)
+            })
         });
-        Self::with_fetcher(ttl, fetcher)
+        Self::with_timeouts(ttl, fetch_budget(&cfg), fetcher)
     }
 
-    fn with_fetcher(ttl: Duration, fetcher: Fetcher) -> Self {
+    #[cfg(test)]
+    fn with_fetcher(ttl: Duration, fetcher: Fetcher<Vec<LogisticsCompany>>) -> Self {
+        Self::with_timeouts(ttl, DEFAULT_FETCH_TIMEOUT, fetcher)
+    }
+
+    fn with_timeouts(
+        ttl: Duration,
+        fetch_timeout: Duration,
+        fetcher: Fetcher<Vec<LogisticsCompany>>,
+    ) -> Self {
         Self {
-            ttl,
-            fetcher,
-            state: Mutex::new(State::new()),
+            flight: TtlSingleFlight::new("物流公司列表", ttl, fetch_timeout, fetcher),
         }
     }
 
@@ -497,165 +553,19 @@ impl Logistics {
         &self,
         refresh: bool,
     ) -> std::result::Result<CompaniesReply, LogisticsError> {
-        let (cached, stale) = self.snapshot(refresh).await?;
+        let snapshot = self
+            .flight
+            .get(refresh)
+            .await
+            .map_err(LogisticsError::Upstream)?;
+        let companies = snapshot.value.as_ref().clone();
         Ok(CompaniesReply {
-            count: cached.companies.len(),
-            enabled_count: cached
-                .companies
-                .iter()
-                .filter(|company| company.enabled)
-                .count(),
-            fetched_at: cached.fetched_at.clone(),
-            stale,
-            companies: cached.companies.clone(),
+            enabled_count: companies.iter().filter(|company| company.enabled).count(),
+            count: companies.len(),
+            fetched_at: snapshot.fetched_at,
+            stale: snapshot.stale,
+            companies,
         })
-    }
-
-    async fn snapshot(
-        &self,
-        force: bool,
-    ) -> std::result::Result<(Arc<CachedCompanies>, bool), LogisticsError> {
-        let mut waited_attempt: Option<u64> = None;
-        loop {
-            let decision = {
-                let mut state = self.state.lock().await;
-
-                if !force {
-                    if let Some(cache) = state.last_success.clone() {
-                        if state
-                            .expires_at
-                            .is_some_and(|expires| expires > Instant::now())
-                        {
-                            tracing::info!(
-                                target: "logistics",
-                                fetched_at = %cache.fetched_at,
-                                count = cache.companies.len(),
-                                "物流公司列表缓存命中（TTL 内）"
-                            );
-                            return Ok((cache, false));
-                        }
-                    }
-                }
-
-                // 醒来后先看等待期间是否已有一次抓取完成：是则共享它的结果，避免 refresh=1
-                // 并发时每个请求各抓一次。
-                if let Some(seen) = waited_attempt {
-                    if state.attempts > seen {
-                        if state.success_attempt > seen {
-                            if let Some(cache) = state.last_success.clone() {
-                                return Ok((cache, false));
-                            }
-                        }
-                        if let Some(cache) = state.last_success.clone() {
-                            tracing::info!(
-                                target: "logistics",
-                                fetched_at = %cache.fetched_at,
-                                "物流公司列表刷新失败，返回上次成功值（stale）"
-                            );
-                            return Ok((cache, true));
-                        }
-                        return Err(LogisticsError::Upstream(
-                            state
-                                .last_error
-                                .clone()
-                                .unwrap_or_else(|| "抓取智邦物流公司列表失败".into()),
-                        ));
-                    }
-                }
-
-                if state.inflight {
-                    let seen = state.attempts;
-                    (Some(state.changed.subscribe()), seen)
-                } else {
-                    state.inflight = true;
-                    (None, state.attempts)
-                }
-            };
-
-            match decision {
-                (Some(mut changed), seen) => {
-                    // 发送端在锁内更新 revision，这里订阅也发生在锁内，不会漏掉通知。
-                    let _ = changed.changed().await;
-                    waited_attempt = Some(seen);
-                }
-                (None, _) => return self.fetch_and_store().await,
-            }
-        }
-    }
-
-    async fn fetch_and_store(
-        &self,
-    ) -> std::result::Result<(Arc<CachedCompanies>, bool), LogisticsError> {
-        let started = Instant::now();
-        let fetched = (self.fetcher)().await;
-        let mut state = self.state.lock().await;
-        state.attempts += 1;
-        let attempt = state.attempts;
-        let mut fresh: Option<Arc<CachedCompanies>> = None;
-
-        match fetched {
-            Ok(companies) => {
-                let cached = Arc::new(CachedCompanies {
-                    companies,
-                    fetched_at: now_rfc3339(),
-                });
-                let enabled = cached
-                    .companies
-                    .iter()
-                    .filter(|company| company.enabled)
-                    .count();
-                state.last_success = Some(cached.clone());
-                state.expires_at = if self.ttl.is_zero() {
-                    None
-                } else {
-                    Some(Instant::now() + self.ttl)
-                };
-                state.success_attempt = attempt;
-                state.last_error = None;
-                tracing::info!(
-                    target: "logistics",
-                    count = cached.companies.len(),
-                    enabled,
-                    elapsed_ms = started.elapsed().as_millis() as u64,
-                    "物流公司列表抓取成功"
-                );
-                fresh = Some(cached);
-            }
-            Err(err) => {
-                let message = format!("{err:#}");
-                state.last_error = Some(message.clone());
-                tracing::warn!(
-                    target: "logistics",
-                    error = %message,
-                    elapsed_ms = started.elapsed().as_millis() as u64,
-                    "物流公司列表抓取失败"
-                );
-            }
-        }
-
-        state.inflight = false;
-        state.revision = attempt;
-        let _ = state.changed.send(attempt);
-
-        if let Some(cache) = fresh {
-            return Ok((cache, false));
-        }
-        match state.last_success.clone() {
-            Some(cache) => {
-                tracing::info!(
-                    target: "logistics",
-                    fetched_at = %cache.fetched_at,
-                    "物流公司列表刷新失败，返回上次成功值（stale）"
-                );
-                Ok((cache, true))
-            }
-            None => Err(LogisticsError::Upstream(
-                state
-                    .last_error
-                    .clone()
-                    .unwrap_or_else(|| "抓取智邦物流公司列表失败".into()),
-            )),
-        }
     }
 }
 
@@ -797,7 +707,7 @@ mod tests {
             view_state: "GZ$abc".to_string(),
             list_view_id: "MainList".to_string(),
         };
-        let form = build_form(&state, 1, 0);
+        let form = build_form(&state, 1, 0, 1);
         let map: HashMap<&str, &str> = form
             .iter()
             .map(|(key, value)| (key.as_str(), value.as_str()))
@@ -834,7 +744,7 @@ mod tests {
             view_state: "GZ$abc".to_string(),
             list_view_id: "MainList".to_string(),
         };
-        let form = build_form(&state, 2, 387);
+        let form = build_form(&state, 2, 387, 2);
         let info = form
             .iter()
             .find(|(key, _)| key == "__ListViewPageInfo")
@@ -921,6 +831,26 @@ mod tests {
     }
 
     #[test]
+    fn blank_hidden_view_state_falls_back_to_page_params() {
+        // 隐藏域存在但没渲染出值（空串/占位），必须回退到页面模型。
+        let model = json!({"listview": {"id": "MainList", "viewstate": "GZ$fromparams"}});
+        for value in ["", "{{viewstate}}"] {
+            let html = format!(
+                r#"<html><body><input type="hidden" name="__viewstate_lvw_MainList" value="{value}"></body><script>window.PageInitParams[0]={model};</script></html>"#
+            );
+            assert_eq!(parse_list_state(&html).unwrap().view_state, "GZ$fromparams");
+        }
+    }
+
+    #[test]
+    fn missing_credit_code_cell_is_an_error() {
+        let columns = ["id", "sort1", "creditCode", "gate1", "isStop"];
+        let rows = vec![vec![json!(1), json!("示例物流")]];
+        let err = parse_rows(&list_json(&columns, &rows, 1, 1, 1)).unwrap_err();
+        assert!(format!("{err:#}").contains("creditCode"), "{err:#}");
+    }
+
+    #[test]
     fn missing_rows_is_an_error() {
         let headers: Vec<Value> = ["id", "sort1", "creditCode", "gate1", "isStop"]
             .iter()
@@ -935,23 +865,40 @@ mod tests {
     }
 
     #[test]
-    fn non_numeric_importance_is_an_error() {
-        let rows = vec![row(
-            json!(1),
-            "示例物流",
-            json!(""),
-            json!("很高"),
-            json!(0),
-        )];
-        let err = parse_rows(&list_json(&COLUMNS, &rows, 1, 1, 1)).unwrap_err();
-        assert!(format!("{err:#}").contains("重要指数"), "{err:#}");
+    fn odd_importance_values_do_not_fail_the_list() {
+        let rows = vec![
+            row(json!(1), "示例物流", json!(""), json!(""), json!(0)),
+            row(json!(2), "示例快递", json!(""), json!("389.0"), json!(0)),
+            row(json!(3), "示例快运", json!(""), json!("很高"), json!(0)),
+        ];
+        let companies = parse_rows(&list_json(&COLUMNS, &rows, 3, 1, 1)).unwrap();
+        assert_eq!(
+            companies
+                .iter()
+                .map(|company| company.importance)
+                .collect::<Vec<_>>(),
+            vec![0, 389, 0]
+        );
     }
 
     #[test]
-    fn unexpected_stop_flag_is_an_error() {
-        let rows = vec![row(json!(1), "示例物流", json!(""), json!(1), json!(2))];
+    fn unexpected_stop_flag_falls_back_to_stop_text() {
+        // isStop 异常时按 Stoptxt 判定，不整份失败。
+        let rows = vec![row(json!(1), "示例物流", json!(""), json!(1), json!("2"))];
+        let companies = parse_rows(&list_json(&COLUMNS, &rows, 1, 1, 1)).unwrap();
+        assert!(companies[0].enabled, "Stoptxt=启用 应当判为启用");
+
+        // Stoptxt 也判不出来才报错。
+        let rows = vec![vec![
+            json!(2),
+            json!("示例快递"),
+            json!(""),
+            json!(1),
+            json!("??"),
+            json!("??"),
+        ]];
         let err = parse_rows(&list_json(&COLUMNS, &rows, 1, 1, 1)).unwrap_err();
-        assert!(format!("{err:#}").contains("isStop"), "{err:#}");
+        assert!(format!("{err:#}").contains("Stoptxt"), "{err:#}");
     }
 
     #[test]
@@ -961,9 +908,11 @@ mod tests {
         assert!(format!("{err:#}").contains("id"), "{err:#}");
     }
 
-    #[test]
-    fn fetched_at_uses_erp_offset() {
-        let stamp = now_rfc3339();
+    #[tokio::test]
+    async fn fetched_at_uses_erp_offset() {
+        let fake = FakeFetcher::new(vec![Ok(vec![company(1, "示例物流", 1, true)])]);
+        let logistics = fresh_logistics(&fake, Duration::from_secs(300));
+        let stamp = logistics.companies(false).await.unwrap().fetched_at;
         assert!(stamp.ends_with("+08:00"), "{stamp}");
         assert_eq!(stamp.len(), 25, "{stamp}");
     }
@@ -989,7 +938,7 @@ mod tests {
             self
         }
 
-        fn fetcher(self: &Arc<Self>) -> Fetcher {
+        fn fetcher(self: &Arc<Self>) -> Fetcher<Vec<LogisticsCompany>> {
             let this = self.clone();
             Arc::new(move || {
                 this.calls.fetch_add(1, Ordering::SeqCst);
@@ -1097,6 +1046,32 @@ mod tests {
             assert_eq!(handle.await.unwrap(), 1);
         }
         assert_eq!(fake.calls(), 1);
+    }
+
+    /// 领队请求被取消（客户端断连、handler future 被 drop）后，inflight 必须复位：
+    /// 后续请求能正常拿到列表，不能永久挂起。
+    #[tokio::test]
+    async fn cancelled_leader_does_not_wedge_the_list() {
+        let fake = FakeFetcher::new(vec![
+            Ok(vec![company(1, "示例物流", 1, true)]),
+            Ok(vec![company(1, "示例物流", 1, true)]),
+        ])
+        .with_delay(Duration::from_millis(120));
+        let logistics = Arc::new(fresh_logistics(&fake, Duration::ZERO));
+        let leader = {
+            let logistics = logistics.clone();
+            tokio::spawn(async move { logistics.companies(false).await })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        leader.abort();
+        let _ = leader.await;
+
+        let reply = tokio::time::timeout(Duration::from_secs(5), logistics.companies(false))
+            .await
+            .expect("领队被取消后不应挂死")
+            .expect("第二次请求应拿到列表");
+        assert_eq!(reply.count, 1);
+        assert!(fake.calls() <= 2, "最多重抓一次：{}", fake.calls());
     }
 
     #[tokio::test]

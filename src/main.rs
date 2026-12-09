@@ -12,6 +12,7 @@ mod logistics;
 mod routes;
 mod schemes;
 mod session;
+mod singleflight;
 mod upstream;
 
 use std::sync::Arc;

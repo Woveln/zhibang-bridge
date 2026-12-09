@@ -254,9 +254,9 @@ GET /SYSN/view/sales/contract/contract.ashx?view=Add
 
 **隐藏域**：DOM 里是 `#__viewstate_lvw_MainList`。注意它不是页面里那个 `__ViewState`，
 而且这个页面**HTML 源码里没有这个 `<input>`**：它由页面脚本从
-`window.PageInitParams[0].listview.viewstate` 生成（实测 2026-12-09）。所以全程只需要一次
-GET + 一次 POST，不需要跑 JS；网关优先读隐藏域（若将来改成服务端渲染），回退到
-`listview.viewstate`。
+`window.PageInitParams[0].listview.viewstate` 生成（实测 2026-12-09）。所以一次抓取只要
+「1 次 GET + N 次 POST（N=页数）」，不需要跑 JS；网关优先读隐藏域（若将来改成服务端渲染，
+值必须是 `GZ$` 开头，空串/模板占位会回退），否则用 `listview.viewstate`。
 
 参数表（2026-12-09 实测，除 `__ViewState` 外都是固定值）：
 
@@ -273,10 +273,15 @@ GET + 一次 POST，不需要跑 JS；网关优先读隐藏域（若将来改成
 | `__sys_msgid` | `sdk_sys_ListViewCallBack` | |
 | `__SearchRecordID` | **可省略** | 实测省略照样返回全量 |
 
-`__ListViewPageInfo` 的关键字段：`pagesize` 是每页行数（实测 500 可用），`pageindex` 从 1 开始，
-`endpos = pageindex * pagesize - 1`，`recordcount` 第一页传 `0` 服务端也会自己算。翻页时
-viewstate 可以继续用第一页那个（实测第二页仍返回正确行），只需改 `pageindex`/`endpos` 并
-把第一页返回的 `recordcount` 回填。
+`__ListViewPageInfo` 的关键字段：`pagesize` 是每页行数（网关固定请求 500），`pageindex` 从 1
+开始，`endpos = pageindex * pagesize - 1`，`pagecount` 是总页数（第一页可以传 1，网关后续页回填
+响应值），`recordcount` 第一页传 `0` 服务端也会自己算。翻页时 viewstate 可以继续用第一页那个
+（实测第二页仍返回正确行），只需改 `pageindex`/`endpos` 并把第一页的 `recordcount` 回填。
+
+网关的翻页规则（`logistics.rs::fetch_companies`）：用**本次请求的** `pageindex` 递增，不用响应
+回显的页号；`recordcount` 只认第一页（后续页变小或为 0 不覆盖）；每行按 `id` 去重，最后拿
+**去重后的行数**与第一页 `recordcount` 比较，不等就报错（有重复行或分页取不全），不会把缺行
+当成成功。
 
 响应是 JSON 对象（不是页面）：
 
@@ -296,9 +301,11 @@ viewstate 可以继续用第一页那个（实测第二页仍返回正确行）�
 - `sort1` 带 HTML：`<font color=red>（手动）</font>`、`（未对接）`；先剥标签再剥后缀。
 - `headers` 里还有 `Stoptxt`（启用/停用文本）、`Stopbtn`/`Stopbtntips`（操作按钮与确认文案）、
   `delShow`/`detailShow`，都是页面控件，不要当业务字段。
-- 2026-12-09 实测（pagesize=500、pageindex=1）：`recordcount=387`、`pagecount=1`、387 行；
-  `isStop=0`（启用）41 条，名称含「手动」4 条，含「未对接」372 条，其余 11 条无后缀（算已对接）；
-  统一社会信用代码几乎全空。pagesize=200 时第二页 187 行，两页合计 387，证明翻页可用。
+- 2026-12-09 实测（pagesize=500、pageindex=1，与网关实际请求一致）：`recordcount=387`、
+  `pagecount=1`、387 行；`isStop=0`（启用）41 条，名称含「手动」4 条，含「未对接」372 条，
+  其余 11 条无后缀（算已对接）；统一社会信用代码几乎全空。翻页能力另用 pagesize=200 验证
+  （第一页 200 行、第二页 187 行，合计 387），网关固定用 500/页，只有超过 500 行时才会发第二次
+  POST。
 
 实现见 `logistics.rs`（`parse_list_state` / `build_form` / `parse_rows`）；
 接口契约见 [API.md](API.md#get-v1logistics-companies)。
@@ -408,7 +415,7 @@ def login(user, password):
 - [ ] 枚举一个 `CustomerDimension != 2` 的方案（如全客户/按分类），记录其 `CustomerDimension` 与客户表行数；
       当前实现**只按客户表包含关系取价、不校验维度**，这类方案只要客户表真含该客户就会命中；
       记录实测结果（`CustomerDimension`、客户表行数、是否命中）以决定后续是否要加维度过滤
-- [ ] `GET /v1/logistics-companies` 返回行数等于页面 recordcount，`enabled_count` 与页面「启用」一致；
+- [ ] `GET /v1/logistics-companies` **按 id 去重后的行数**等于页面 recordcount，`enabled_count` 与页面「启用」一致；
       `sort1` 仍带 `<font color=red>（手动）</font>` / `（未对接）` 后缀（后缀变了对应 `manual`/`connected` 要改）
 - [ ] 物流公司页仍有 `PageInitParams[0].listview.viewstate`（或隐藏域 `__viewstate_lvw_MainList`），
       `POST ...?jax=zb` 仍返回 `headers` + `rows` + `page`；`__HeadersConfig=[]`、`__ListViewUiInfo={}` 仍被接受
