@@ -132,9 +132,13 @@ fn input_value(html: &str, name: &str) -> Option<String> {
         if !tag.contains(&quoted) {
             continue;
         }
-        let value_at = tag.find("value=\"")?;
+        let Some(value_at) = tag.find("value=\"") else {
+            continue;
+        };
         let after = &tag[value_at + "value=\"".len()..];
-        let value_end = after.find('"')?;
+        let Some(value_end) = after.find('"') else {
+            continue;
+        };
         return Some(after[..value_end].to_string());
     }
     None
