@@ -849,6 +849,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn route_rejects_unknown_top_level_keys() {
+        let upstream = fake_upstream().await;
+        let gateway = gateway(&upstream).await;
+        let client = reqwest::Client::new();
+        let (status, body) = post_detail_fields(
+            &client,
+            &gateway,
+            serde_json::json!({"foo": 1, "rows": [{"row_id": 64}]}),
+        )
+        .await;
+        assert_eq!(status, reqwest::StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "bad_request");
+        assert!(
+            body["error"]["message"].as_str().unwrap().contains("foo"),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
     async fn route_rejects_business_type_inside_fields() {
         let upstream = fake_upstream().await;
         let gateway = gateway(&upstream).await;

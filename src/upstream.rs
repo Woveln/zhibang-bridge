@@ -1,7 +1,7 @@
 //! 与智邦实例通信：Web 页面（逆向接口）与 OpenAPI（转发）。
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use axum::body::Bytes;
@@ -37,13 +37,23 @@ struct Token {
     fetched_at: Instant,
 }
 
+/// 登录失败冷却：锁内记录失败时间与错误，短窗口内的等待者直接复用同一个错误，
+/// 避免一次故障把 N 个请求串成 N 次登录（每次可能卡满 30s 超时）。
+struct LoginFailure {
+    at: Instant,
+    message: String,
+}
+
+const LOGIN_FAILURE_COOLDOWN: Duration = Duration::from_secs(3);
+
 pub struct Upstream {
     cfg: Arc<Config>,
     http: reqwest::Client,
     session: Arc<SessionManager>,
     token: Mutex<Option<Token>>,
-    /// 串行化 OpenAPI token 登录，避免并发失效时同时打智邦登录接口（可能触发登录风暴）。
-    token_login: Mutex<()>,
+    /// 串行化 OpenAPI token 登录，避免并发失效时同时打智邦登录接口（可能触发登录风暴）；
+    /// 锁内还保存最近一次失败，冷却期内让等待者共享同一个错误。
+    token_login: Mutex<Option<LoginFailure>>,
     cache: Mutex<TtlCache<ForwardResponse>>,
 }
 
@@ -54,7 +64,7 @@ impl Upstream {
             http,
             session,
             token: Mutex::new(None),
-            token_login: Mutex::new(()),
+            token_login: Mutex::new(None),
             cache: Mutex::new(TtlCache::new(256)),
         }
     }
@@ -379,18 +389,52 @@ impl Upstream {
         // 局部前置检查：路由层已拦截，走到这里说明账号缺失属于配置错误，明确报出来而不是发空账号。
         let (api_user, api_password) =
             self.cfg.api_credentials().map_err(|err| anyhow!("{err}"))?;
-        // 先拿登录锁再查缓存：并发请求同时发现 token 失效时，只有第一个真正登录，
-        // 其余请求等它写入后直接复用，避免升级/重启瞬间打出一串登录请求。
-        let _login = self.token_login.lock().await;
-        {
-            let guard = self.token.lock().await;
-            if let Some(token) = guard.as_ref() {
-                if token.fetched_at.elapsed() < self.cfg.api_token_ttl {
-                    return Ok(token.value.clone());
-                }
+        // 快路径不拿登录锁：正常命中缓存时不受正在进行的登录阻塞。
+        if let Some(token) = self.cached_token().await {
+            return Ok(token);
+        }
+        // 并发请求同时发现 token 失效时，只有第一个真正登录；其余请求等它写入后复用。
+        // 失败时锁内保留失败记录，冷却期内直接返回同一个错误，避免 N 个请求各登录一次。
+        let mut login = self.token_login.lock().await;
+        if let Some(token) = self.cached_token().await {
+            return Ok(token);
+        }
+        if let Some(failure) = login.as_ref() {
+            if failure.at.elapsed() < LOGIN_FAILURE_COOLDOWN {
+                return Err(anyhow!(failure.message.clone()));
             }
         }
 
+        let token = match self.login_token(api_user, api_password).await {
+            Ok(token) => token,
+            Err(err) => {
+                let message = format!("{err:#}");
+                *login = Some(LoginFailure {
+                    at: Instant::now(),
+                    message: message.clone(),
+                });
+                return Err(anyhow!(message));
+            }
+        };
+        *login = None;
+        let mut guard = self.token.lock().await;
+        *guard = Some(Token {
+            value: token.clone(),
+            fetched_at: Instant::now(),
+        });
+        tracing::info!(target: "openapi", "OpenAPI token 已刷新");
+        Ok(token)
+    }
+
+    async fn cached_token(&self) -> Option<String> {
+        let guard = self.token.lock().await;
+        guard
+            .as_ref()
+            .filter(|token| token.fetched_at.elapsed() < self.cfg.api_token_ttl)
+            .map(|token| token.value.clone())
+    }
+
+    async fn login_token(&self, api_user: &str, api_password: &str) -> Result<String> {
         let url = format!("{}/webapi/v3/ov1/login", self.cfg.base_url);
         let serial = {
             use rand::Rng;
@@ -421,22 +465,14 @@ impl Upstream {
                 truncate(&text, 200)
             )
         })?;
-        let token = value
+        value
             .pointer("/header/session")
             .and_then(|v| v.as_str())
             .or_else(|| value.get("session").and_then(|v| v.as_str()))
             .or_else(|| value.pointer("/header/token").and_then(|v| v.as_str()))
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| anyhow!("OpenAPI 登录未返回 session：{}", truncate(&text, 200)))?
-            .to_string();
-
-        let mut guard = self.token.lock().await;
-        *guard = Some(Token {
-            value: token.clone(),
-            fetched_at: Instant::now(),
-        });
-        tracing::info!(target: "openapi", "OpenAPI token 已刷新");
-        Ok(token)
+            .map(str::to_string)
+            .ok_or_else(|| anyhow!("OpenAPI 登录未返回 session：{}", truncate(&text, 200)))
     }
 }
 
@@ -621,6 +657,61 @@ mod tests {
             count.load(Ordering::SeqCst),
             1,
             "并发请求只应触发一次 OpenAPI 登录"
+        );
+    }
+
+    #[tokio::test]
+    async fn api_token_failure_is_shared_during_cooldown() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use axum::extract::State as AxumState;
+        use axum::http::StatusCode;
+        use axum::routing::post;
+        use axum::Router;
+
+        async fn login(
+            AxumState(count): AxumState<Arc<AtomicUsize>>,
+        ) -> (StatusCode, &'static str) {
+            count.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            (StatusCode::INTERNAL_SERVER_ERROR, "boom")
+        }
+
+        let count = Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route("/webapi/v3/ov1/login", post(login))
+            .with_state(count.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let mut cfg = Config::for_test(&base);
+        cfg.api_user = Some("api-user".into());
+        cfg.api_password = Some("api-password".into());
+        let cfg = Arc::new(cfg);
+        let http = reqwest::Client::new();
+        let session = Arc::new(SessionManager::new(cfg.clone(), http.clone()));
+        let upstream = Arc::new(Upstream::new(cfg, http, session));
+
+        let tasks: Vec<_> = (0..8)
+            .map(|_| {
+                let upstream = upstream.clone();
+                tokio::spawn(async move { upstream.api_token().await.unwrap_err().to_string() })
+            })
+            .collect();
+        for task in tasks {
+            let error = task.await.unwrap();
+            assert!(
+                error.contains("OpenAPI 登录响应不是 JSON"),
+                "错误应来自登录失败：{error}"
+            );
+        }
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            1,
+            "冷却期内并发请求不应重复登录"
         );
     }
 

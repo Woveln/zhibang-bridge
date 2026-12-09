@@ -390,9 +390,13 @@ def login(user, password):
   `正常 `、`正常,赠送`、`x` 写入 4102 都返回保存成功，详情回读也是这些值。网关已在
   `src/contracts.rs` 按修改页 `source.options` 做白名单校验：`business_type` 与本次请求里
   带 `source.options` 的 `fields` 列都在校验范围内，非法值返回 `bad_request` 并列出该列可选值；
-  没有 `source.options` 的列仍按原文本透传。修改页缺 4102 表头或 options 全空时跳过校验，
-  同时 `tracing::warn!` 并写入 `report.notes`（两种原因分开）。同时修正了文档承诺但代码未实现
-  的「省略 `business_type` 时保留页面原值」：现在未提供或显式空串时直接沿用修改页当前值。
+  没有 `source.options` 的列仍按原文本透传。修改页没有**可保存**的业务类型列（表头缺失或
+  `cansave=false`）时，带非空 `business_type` 返回 `bad_request`，文案统一写「没有业务类型列」
+  （`cansave=false` 也会这样报，排障时不要据此断言页面完全没这个字段）；不带则跳过校验，
+  并在 `report.notes` 写明「没有业务类型列」。表头存在但 `source.options` 全空时，带非空
+  `business_type` 按原文透传，并
+  `tracing::warn!` + 写入 `report.notes`；不带则不提示。行级省略 `business_type` 才取顶层
+  默认值，显式空串/纯空白保持页面原值。
 - **4089 优惠政策不再是下拉**：添加页里该字段现在是 `uitype=textbox`、没有 `source.options`，
   因此 `GET /v1/fields/sysIcusIInheritIdIidI4089/options` 返回 404 `field_not_found` 是预期行为；
   这是实例字段配置变化，不是网关解析失效。写入仍可按文本值补写。

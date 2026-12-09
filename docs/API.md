@@ -36,7 +36,7 @@
 
 | code | HTTP | 含义 | 调用方建议 |
 | --- | --- | --- | --- |
-| `bad_request` | 400 | 参数缺失或格式错误 | 修正参数，不要重试 |
+| `bad_request` | 400 | 参数缺失或格式错误（含请求体不是合法 JSON、未知键、`Content-Type` 不支持等提取失败） | 修正参数，不要重试 |
 | `unauthorized` | 401 | 缺少/错误的 Bearer Token | 检查 `ZB_ACCESS_TOKEN` 配置 |
 | `not_found` | 404 | 镜像里没有该方案 | 换成"按客户+商品+单位取价"，不要按 Id 猜 |
 | `field_not_found` | 404 | 字段在合同添加页不存在，或存在但没有 `source.options`（不是下拉） | 检查 `dbname`；不要按字段名猜下拉值 |
@@ -395,18 +395,22 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
 - `rows[].row_id` 必填，是合同详情 `contractlist[].Id`，不是商品 Id；未知键名（例如把
   `row_id` 拼成 `rowId`）会返回 `bad_request`，不会被静默忽略。
 - `rows[].fields` 可选，键是页面里的明细列 `dbname`（如 `sysIcusIInheritIdIidI4092`），
-  值是文本。**只有修改页表头里带非空 `source.options` 的列**才按下拉白名单校验：值会先去掉
-  首尾空白，必须命中选项，否则返回 `bad_request` 并列出该列的可选值。没有 `source.options`
-  的列（数量、金额等）按原文本**原样透传**，不做 trim 或格式转换。不在可保存列里的键会跳过
-  并写进响应的 `report.notes`。
+  值是文本。**只有修改页表头里带 `source.options` 的列**才按下拉白名单校验：值会先去掉
+  首尾空白，必须命中选项，否则返回 `bad_request` 并列出该列的可选值。选项里的空字符串
+  `""` 也是合法值（升级后 4088 等明细下拉的首项就是空选项），用于清空该列，例如
+  `{"fields":{"sysIcusIInheritIdIidI4088":""}}`。没有 `source.options` 的列（数量、金额等）
+  按原文本**原样透传**，不做 trim 或格式转换。不在可保存列里的键会跳过并写进响应的
+  `report.notes`。
 - 业务类型 `sysIcusIInheritIdIidI4102` 不要放进 `fields`，请用 `business_type`；放进去会返回
   `bad_request`，避免业务类型列被静默覆盖。
-- `business_type` 可选：`rows[]` 内的值优先，缺省取顶层默认值；行级显式 `""` 或纯空白，
-  与省略等价，都保留页面原值不变（不会回落到顶层默认值）。首尾空白会先去掉再保存。
-- 修改页没有业务类型表头时，带非空 `business_type` 会返回 `bad_request`；表头存在但
-  `source.options` 为空（页面配置缺失）时跳过校验、按原文本透传。这两种情况都会在
-  `report.notes` 写一条「未找到 4102 options，已跳过校验」，并区分「表头缺失」与
-  「options 全空」。
+- `business_type` 可选：`rows[]` 内的值优先；**省略**行级 `business_type` 时才取顶层默认值。
+  行级显式 `""` 或纯空白表示保持页面原值，且优先于顶层默认值（不会回落到顶层）。首尾空白
+  会先去掉再保存。
+- 修改页没有可保存的业务类型列（表头缺失或 `cansave=false`）时，带非空 `business_type`
+  返回 `bad_request`（文案统一是「没有业务类型列」，排障时不要据此断言页面完全没有该字段）；
+  不带则跳过校验，并在 `report.notes` 写明「没有业务类型列」。表头存在但
+  `source.options` 全空（页面配置缺失）时，带非空 `business_type` 会按原文本透传，并
+  `tracing::warn!` + 在 `report.notes` 写「未找到 4102 options，已跳过校验」；不带则不提示。
 
 响应：
 

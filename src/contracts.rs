@@ -342,33 +342,34 @@ fn grid_rows(grid: GridView<'_>, updates: &[RowUpdate]) -> Result<GridBuild, Sav
         .any(|update| !update.business_type.trim().is_empty());
     // 升级后智邦保存接口不再校验下拉值（实测任意文本都会写入），这里按修改页的
     // source.options 做白名单，保持 /v1/contracts/{ord}/detail-fields 的文档约定。
-    // 旧页面没有 options 时跳过校验，避免把缺配置误判成非法值；但要留下 warn 与 note，
-    // 让调用方知道这次写入没有经过枚举校验。
-    let allowed_types = if business_pos.is_some() {
-        match business_type_options(grid.headers) {
-            BusinessTypeOptions::Values(values) => Some(values),
-            BusinessTypeOptions::MissingHeader => unreachable!("business_pos 已经确认表头存在"),
-            BusinessTypeOptions::EmptyOptions => {
-                tracing::warn!(
-                    dbname = BUSINESS_TYPE_DBNAME,
-                    reason = "empty_options",
-                    "未找到 4102 options，已跳过业务类型校验"
-                );
-                None
+    // 修改页没有可保存的 4102 列时，带非空 business_type 直接报错，不带也写 note 提示列缺失；
+    // options 为空时按原文本透传，只在请求确实涉及 business_type 时留下 warn 与 note。
+    let allowed_types = match business_pos {
+        Some(position) => {
+            // 用 columns 里的下标取同一个表头，避免同名列（可保存/不可保存）时校验错列。
+            let header = &grid.headers[columns[position].1];
+            match business_type_options(header) {
+                Some(values) => Some(values),
+                None => {
+                    if requested_business_type {
+                        tracing::warn!(
+                            dbname = BUSINESS_TYPE_DBNAME,
+                            reason = "empty_options",
+                            "未找到 4102 options，已跳过业务类型校验"
+                        );
+                    }
+                    None
+                }
             }
         }
-    } else {
-        tracing::warn!(
-            dbname = BUSINESS_TYPE_DBNAME,
-            reason = "missing_header",
-            "未找到 4102 options，已跳过业务类型校验"
-        );
-        if requested_business_type {
-            return Err(SaveError::BadRequest(format!(
-                "修改页没有业务类型列（{BUSINESS_TYPE_DBNAME}），无法写入 business_type"
-            )));
+        None => {
+            if requested_business_type {
+                return Err(SaveError::BadRequest(format!(
+                    "修改页没有业务类型列（{BUSINESS_TYPE_DBNAME}），无法写入 business_type"
+                )));
+            }
+            None
         }
-        None
     };
     // 只有下拉列才做白名单校验；没有 source.options 的列（数值、文本）按原文本透传。
     let field_options = field_options(grid.headers, &columns);
@@ -376,12 +377,12 @@ fn grid_rows(grid: GridView<'_>, updates: &[RowUpdate]) -> Result<GridBuild, Sav
     let mut previous: Vec<Option<String>> = vec![None; updates.len()];
     let mut business_types: Vec<String> = vec![String::new(); updates.len()];
     let mut skipped: Vec<String> = Vec::new();
-    if allowed_types.is_none() {
-        skipped.push(if business_pos.is_some() {
-            "未找到 4102 options，已跳过校验（业务类型列没有可用的 source.options）".to_string()
-        } else {
-            "未找到 4102 options，已跳过校验（修改页没有业务类型列）".to_string()
-        });
+    if business_pos.is_none() {
+        skipped.push("未找到 4102 options，已跳过校验（修改页没有业务类型列）".to_string());
+    } else if allowed_types.is_none() && requested_business_type {
+        skipped.push(
+            "未找到 4102 options，已跳过校验（业务类型列没有可用的 source.options）".to_string(),
+        );
     }
     for row in grid.rows {
         let cells = row
@@ -423,9 +424,14 @@ fn grid_rows(grid: GridView<'_>, updates: &[RowUpdate]) -> Result<GridBuild, Sav
                             Some(allowed) => {
                                 let trimmed = text.trim();
                                 if !allowed.iter().any(|option| option == trimmed) {
+                                    let choices: Vec<&str> = allowed
+                                        .iter()
+                                        .map(String::as_str)
+                                        .filter(|choice| !choice.is_empty())
+                                        .collect();
                                     return Err(SaveError::BadRequest(format!(
                                         "合同明细行 {row_id} 的列 {dbname} 的值「{text}」不在智邦下拉选项里（可选：{}）",
-                                        allowed.join("、")
+                                        choices.join("、")
                                     )));
                                 }
                                 trimmed.to_string()
@@ -486,28 +492,16 @@ fn save_columns(grid: GridView<'_>) -> Vec<(String, usize)> {
     columns
 }
 
-enum BusinessTypeOptions {
-    MissingHeader,
-    EmptyOptions,
-    Values(Vec<String>),
+/// 修改页业务类型下拉的可选文本；空选项不参与枚举校验（空 business_type 走「保留原值」）。
+fn business_type_options(header: &Value) -> Option<Vec<String>> {
+    let values: Vec<String> = header_options(header)?
+        .into_iter()
+        .filter(|value| !value.is_empty())
+        .collect();
+    (!values.is_empty()).then_some(values)
 }
 
-/// 修改页业务类型下拉的可选文本；区分「表头缺失」与「表头存在但 options 全空」，
-/// 两者都必须跳过校验但不能混为一谈。
-fn business_type_options(headers: &[Value]) -> BusinessTypeOptions {
-    let Some(header) = headers
-        .iter()
-        .find(|header| header.get("dbname").and_then(Value::as_str) == Some(BUSINESS_TYPE_DBNAME))
-    else {
-        return BusinessTypeOptions::MissingHeader;
-    };
-    match header_options(header) {
-        Some(values) => BusinessTypeOptions::Values(values),
-        None => BusinessTypeOptions::EmptyOptions,
-    }
-}
-
-/// 可保存列里带非空 source.options 的列 → 可选文本。
+/// 可保存列里带 source.options 的列 → 可选文本（保留空选项，空串是合法的清空值）。
 fn field_options(headers: &[Value], columns: &[(String, usize)]) -> BTreeMap<String, Vec<String>> {
     columns
         .iter()
@@ -525,7 +519,6 @@ fn header_options(header: &Value) -> Option<Vec<String>> {
         .iter()
         .filter_map(|option| option.get("v").and_then(option_text))
         .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
         .collect();
     (!values.is_empty()).then_some(values)
 }
@@ -795,6 +788,7 @@ mod tests {
                 "dbname": "sysIcusIInheritIdIidI4088",
                 "cansave": true,
                 "source": {"options": [
+                    {"n": "", "v": ""},
                     {"n": "公司承担公司自付", "v": "公司承担公司自付"},
                     {"n": "公司承担客户代付", "v": "公司承担客户代付"},
                     {"n": "客户承担公司代付", "v": "客户承担公司代付"},
@@ -1124,7 +1118,7 @@ mod tests {
     }
 
     #[test]
-    fn notes_missing_business_type_header_and_skips_validation() {
+    fn skips_business_type_validation_when_header_missing() {
         let mut page = parse_contract_page(&sample_page("modify")).unwrap();
         remove_business_type_header(&mut page.root);
         let save = build_save_form(
@@ -1138,11 +1132,46 @@ mod tests {
         .unwrap();
         assert_eq!(save.rows[0].business_type, "");
         assert!(
-            save.notes.iter().any(|note| note.contains("未找到 4102 options")
-                && note.contains("没有业务类型列")),
+            save.notes
+                .iter()
+                .any(|note| note.contains("未找到 4102 options")
+                    && note.contains("没有业务类型列")),
             "notes: {:?}",
             save.notes
         );
+    }
+
+    #[test]
+    fn rejects_business_type_when_header_missing() {
+        let mut page = parse_contract_page(&sample_page("modify")).unwrap();
+        remove_business_type_header(&mut page.root);
+        let err = build_save_form(
+            &page,
+            &[RowUpdate {
+                row_id: 64,
+                business_type: "赠送".into(),
+                fields: BTreeMap::new(),
+            }],
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, SaveError::BadRequest(message) if message.contains("没有业务类型列"))
+        );
+    }
+
+    // 3974 是合同头字段（!B__SysCusmf_0_11001_3974_0），不在 contractlist，不能经 fields 清空；
+    // 这里用真实明细下拉 4088 覆盖「空串命中空选项」的路径。
+    #[test]
+    fn empty_field_value_clears_blank_option_column() {
+        let mut fields = BTreeMap::new();
+        fields.insert("sysIcusIInheritIdIidI4088".to_string(), String::new());
+        let save = prepared_with(&[RowUpdate {
+            row_id: 64,
+            business_type: String::new(),
+            fields,
+        }]);
+        assert_eq!(contract_list_rows(&save)[0][5], "");
+        assert!(save.notes.is_empty(), "notes: {:?}", save.notes);
     }
 
     #[test]
