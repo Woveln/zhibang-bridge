@@ -1,7 +1,7 @@
 //! 与智邦实例通信：Web 页面（逆向接口）与 OpenAPI（转发）。
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use axum::body::Bytes;
@@ -37,11 +37,23 @@ struct Token {
     fetched_at: Instant,
 }
 
+/// 登录失败冷却：锁内记录失败时间与错误，短窗口内的等待者直接复用同一个错误，
+/// 避免一次故障把 N 个请求串成 N 次登录（每次可能卡满 30s 超时）。
+struct LoginFailure {
+    at: Instant,
+    message: String,
+}
+
+const LOGIN_FAILURE_COOLDOWN: Duration = Duration::from_secs(3);
+
 pub struct Upstream {
     cfg: Arc<Config>,
     http: reqwest::Client,
     session: Arc<SessionManager>,
     token: Mutex<Option<Token>>,
+    /// 串行化 OpenAPI token 登录，避免并发失效时同时打智邦登录接口（可能触发登录风暴）；
+    /// 锁内还保存最近一次失败，冷却期内让等待者共享同一个错误。
+    token_login: Mutex<Option<LoginFailure>>,
     cache: Mutex<TtlCache<ForwardResponse>>,
 }
 
@@ -52,6 +64,7 @@ impl Upstream {
             http,
             session,
             token: Mutex::new(None),
+            token_login: Mutex::new(None),
             cache: Mutex::new(TtlCache::new(256)),
         }
     }
@@ -214,10 +227,10 @@ impl Upstream {
 
         let mut last_error = None;
         let attempts = if caller_token.is_some() { 1 } else { 2 };
-        for attempt in 0..attempts {
+        for _ in 0..attempts {
             let token = match &caller_token {
                 Some(token) => token.clone(),
-                None => self.api_token(attempt > 0).await?,
+                None => self.api_token().await?,
             };
             let url = format!("{}{}", self.cfg.base_url, path_and_query);
             let started = Instant::now();
@@ -248,7 +261,7 @@ impl Upstream {
             let upstream_ms = started.elapsed().as_millis() as u64;
 
             if token_rejected(&bytes) && caller_token.is_none() {
-                *self.token.lock().await = None;
+                self.invalidate_token(&token).await;
                 last_error = Some(anyhow!("智邦拒绝 OpenAPI token，已尝试重新登录"));
                 continue;
             }
@@ -292,12 +305,15 @@ impl Upstream {
         let caller_session = body_session(body.as_ref());
         let mut last_error = None;
         let attempts = if caller_session.is_some() { 1 } else { 2 };
-        for attempt in 0..attempts {
+        for _ in 0..attempts {
+            let mut used_token = None;
             let payload = match &caller_session {
                 Some(_) => body.clone(),
                 None => {
-                    let token = self.api_token(attempt > 0).await?;
-                    inject_session(body.as_ref(), &token)
+                    let token = self.api_token().await?;
+                    let payload = inject_session(body.as_ref(), &token);
+                    used_token = Some(token);
+                    payload
                 }
             };
             let url = format!("{}{}", self.cfg.base_url, path_and_query);
@@ -326,7 +342,7 @@ impl Upstream {
             let bytes = response.bytes().await.context("读取智邦响应失败")?;
             let upstream_ms = started.elapsed().as_millis() as u64;
 
-            if token_rejected(&bytes) || session_rejected(&bytes) {
+            if auth_rejected(&bytes) {
                 if caller_session.is_some() {
                     // 调用方会话失效由调用方负责重登，网关不替他换身份。
                     return Ok(ForwardResponse {
@@ -338,7 +354,9 @@ impl Upstream {
                         identity: "caller",
                     });
                 }
-                *self.token.lock().await = None;
+                if let Some(token) = used_token.as_deref() {
+                    self.invalidate_token(token).await;
+                }
                 last_error = Some(anyhow!("智邦拒绝移动端会话，已尝试重新登录"));
                 continue;
             }
@@ -358,21 +376,65 @@ impl Upstream {
         Err(last_error.unwrap_or_else(|| anyhow!("移动端请求失败")))
     }
 
-    async fn api_token(&self, force: bool) -> Result<String> {
+    /// 只清掉「本次请求实际用过」的 token：并发下如果别的请求已经换上新 token，
+    /// 这里不能把它误清掉，否则会退化成串行登录风暴。
+    async fn invalidate_token(&self, used: &str) {
+        let mut guard = self.token.lock().await;
+        if guard.as_ref().is_some_and(|token| token.value == used) {
+            *guard = None;
+        }
+    }
+
+    async fn api_token(&self) -> Result<String> {
         // 局部前置检查：路由层已拦截，走到这里说明账号缺失属于配置错误，明确报出来而不是发空账号。
         let (api_user, api_password) =
             self.cfg.api_credentials().map_err(|err| anyhow!("{err}"))?;
-        {
-            let guard = self.token.lock().await;
-            if !force {
-                if let Some(token) = guard.as_ref() {
-                    if token.fetched_at.elapsed() < self.cfg.api_token_ttl {
-                        return Ok(token.value.clone());
-                    }
-                }
+        // 快路径不拿登录锁：正常命中缓存时不受正在进行的登录阻塞。
+        if let Some(token) = self.cached_token().await {
+            return Ok(token);
+        }
+        // 并发请求同时发现 token 失效时，只有第一个真正登录；其余请求等它写入后复用。
+        // 失败时锁内保留失败记录，冷却期内直接返回同一个错误，避免 N 个请求各登录一次。
+        let mut login = self.token_login.lock().await;
+        if let Some(token) = self.cached_token().await {
+            return Ok(token);
+        }
+        if let Some(failure) = login.as_ref() {
+            if failure.at.elapsed() < LOGIN_FAILURE_COOLDOWN {
+                return Err(anyhow!(failure.message.clone()));
             }
         }
 
+        let token = match self.login_token(api_user, api_password).await {
+            Ok(token) => token,
+            Err(err) => {
+                let message = format!("{err:#}");
+                *login = Some(LoginFailure {
+                    at: Instant::now(),
+                    message: message.clone(),
+                });
+                return Err(anyhow!(message));
+            }
+        };
+        *login = None;
+        let mut guard = self.token.lock().await;
+        *guard = Some(Token {
+            value: token.clone(),
+            fetched_at: Instant::now(),
+        });
+        tracing::info!(target: "openapi", "OpenAPI token 已刷新");
+        Ok(token)
+    }
+
+    async fn cached_token(&self) -> Option<String> {
+        let guard = self.token.lock().await;
+        guard
+            .as_ref()
+            .filter(|token| token.fetched_at.elapsed() < self.cfg.api_token_ttl)
+            .map(|token| token.value.clone())
+    }
+
+    async fn login_token(&self, api_user: &str, api_password: &str) -> Result<String> {
         let url = format!("{}/webapi/v3/ov1/login", self.cfg.base_url);
         let serial = {
             use rand::Rng;
@@ -403,22 +465,14 @@ impl Upstream {
                 truncate(&text, 200)
             )
         })?;
-        let token = value
+        value
             .pointer("/header/session")
             .and_then(|v| v.as_str())
             .or_else(|| value.get("session").and_then(|v| v.as_str()))
             .or_else(|| value.pointer("/header/token").and_then(|v| v.as_str()))
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| anyhow!("OpenAPI 登录未返回 session：{}", truncate(&text, 200)))?
-            .to_string();
-
-        let mut guard = self.token.lock().await;
-        *guard = Some(Token {
-            value: token.clone(),
-            fetched_at: Instant::now(),
-        });
-        tracing::info!(target: "openapi", "OpenAPI token 已刷新");
-        Ok(token)
+            .map(str::to_string)
+            .ok_or_else(|| anyhow!("OpenAPI 登录未返回 session：{}", truncate(&text, 200)))
     }
 }
 
@@ -444,6 +498,10 @@ fn inject_session(body: Option<&Bytes>, token: &str) -> Option<Bytes> {
     Some(Bytes::from(serde_json::to_vec(&value).ok()?))
 }
 
+/// 2026-12 智邦升级后，旧版本签发的会话会被明确拒绝为「凭证版本过低」。
+/// 这条消息只用于 OpenAPI token 与移动端 session；Web 页面被踢回登录页仍走 `looks_like_login`。
+const SESSION_VERSION_REJECTED: &str = "会话凭证版本过低";
+
 fn session_rejected(body: &[u8]) -> bool {
     let text = String::from_utf8_lossy(body);
     text.contains("需要登录")
@@ -455,7 +513,16 @@ fn session_rejected(body: &[u8]) -> bool {
 
 fn token_rejected(body: &[u8]) -> bool {
     let text = String::from_utf8_lossy(body);
-    text.contains("token无效") || text.contains("token expired") || text.contains("token失效")
+    text.contains("token无效")
+        || text.contains("token expired")
+        || text.contains("token失效")
+        // 对网关自己的 token/移动端 session 而言，凭证版本过低等价于 token 失效。
+        || text.contains(SESSION_VERSION_REJECTED)
+}
+
+/// 移动端一次判断两种失效：token 侧（含升级后的凭证版本错误）与会话侧。
+fn auth_rejected(body: &[u8]) -> bool {
+    token_rejected(body) || session_rejected(body)
 }
 
 /// application/x-www-form-urlencoded 编码：空格编码为 %20，服务端同样接受。
@@ -537,11 +604,144 @@ mod tests {
         let http = reqwest::Client::new();
         let session = Arc::new(SessionManager::new(cfg.clone(), http.clone()));
         let upstream = Upstream::new(cfg, http, session);
-        let err = upstream.api_token(false).await.unwrap_err();
+        let err = upstream.api_token().await.unwrap_err();
         let text = format!("{err:#}");
         assert!(
             text.contains("ZB_API_USER"),
             "错误文案应提示缺失变量：{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn api_token_login_is_single_flight() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use axum::extract::State as AxumState;
+        use axum::routing::post;
+        use axum::Router;
+
+        async fn login(AxumState(count): AxumState<Arc<AtomicUsize>>) -> &'static str {
+            count.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            r#"{"header":{"session":"fresh-token"}}"#
+        }
+
+        let count = Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route("/webapi/v3/ov1/login", post(login))
+            .with_state(count.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let mut cfg = Config::for_test(&base);
+        cfg.api_user = Some("api-user".into());
+        cfg.api_password = Some("api-password".into());
+        let cfg = Arc::new(cfg);
+        let http = reqwest::Client::new();
+        let session = Arc::new(SessionManager::new(cfg.clone(), http.clone()));
+        let upstream = Arc::new(Upstream::new(cfg, http, session));
+
+        let tasks: Vec<_> = (0..8)
+            .map(|_| {
+                let upstream = upstream.clone();
+                tokio::spawn(async move { upstream.api_token().await.unwrap() })
+            })
+            .collect();
+        for task in tasks {
+            assert_eq!(task.await.unwrap(), "fresh-token");
+        }
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            1,
+            "并发请求只应触发一次 OpenAPI 登录"
+        );
+    }
+
+    #[tokio::test]
+    async fn api_token_failure_is_shared_during_cooldown() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use axum::extract::State as AxumState;
+        use axum::http::StatusCode;
+        use axum::routing::post;
+        use axum::Router;
+
+        async fn login(
+            AxumState(count): AxumState<Arc<AtomicUsize>>,
+        ) -> (StatusCode, &'static str) {
+            count.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            (StatusCode::INTERNAL_SERVER_ERROR, "boom")
+        }
+
+        let count = Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route("/webapi/v3/ov1/login", post(login))
+            .with_state(count.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let mut cfg = Config::for_test(&base);
+        cfg.api_user = Some("api-user".into());
+        cfg.api_password = Some("api-password".into());
+        let cfg = Arc::new(cfg);
+        let http = reqwest::Client::new();
+        let session = Arc::new(SessionManager::new(cfg.clone(), http.clone()));
+        let upstream = Arc::new(Upstream::new(cfg, http, session));
+
+        let tasks: Vec<_> = (0..8)
+            .map(|_| {
+                let upstream = upstream.clone();
+                tokio::spawn(async move { upstream.api_token().await.unwrap_err().to_string() })
+            })
+            .collect();
+        for task in tasks {
+            let error = task.await.unwrap();
+            assert!(
+                error.contains("OpenAPI 登录响应不是 JSON"),
+                "错误应来自登录失败：{error}"
+            );
+        }
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            1,
+            "冷却期内并发请求不应重复登录"
+        );
+    }
+
+    #[tokio::test]
+    async fn invalidate_token_does_not_clear_a_newer_token() {
+        let cfg = Arc::new(Config::for_test("http://127.0.0.1:9"));
+        let http = reqwest::Client::new();
+        let session = Arc::new(SessionManager::new(cfg.clone(), http.clone()));
+        let upstream = Upstream::new(cfg, http, session);
+
+        *upstream.token.lock().await = Some(Token {
+            value: "old".into(),
+            fetched_at: Instant::now(),
+        });
+        upstream.invalidate_token("old").await;
+        assert!(upstream.token.lock().await.is_none());
+
+        *upstream.token.lock().await = Some(Token {
+            value: "fresh".into(),
+            fetched_at: Instant::now(),
+        });
+        upstream.invalidate_token("old").await;
+        assert_eq!(
+            upstream
+                .token
+                .lock()
+                .await
+                .as_ref()
+                .map(|token| token.value.as_str()),
+            Some("fresh")
         );
     }
 
@@ -563,7 +763,37 @@ mod tests {
         ));
         assert!(session_rejected("会话已失效".as_bytes()));
         assert!(session_rejected("需要登录".as_bytes()));
+        assert!(session_rejected("session无效".as_bytes()));
+        assert!(session_rejected("session expired".as_bytes()));
+        assert!(session_rejected(
+            "{\"Code\":400,\"Msg\":\"请重新登录\"}".as_bytes()
+        ));
+        // 升级提示属于 token/移动端会话，不应由 Web 页面会话谓词兜底。
+        assert!(!session_rejected(SESSION_VERSION_REJECTED.as_bytes()));
         assert!(!session_rejected(br#"{"header":{"status":0}}"#));
+    }
+
+    #[test]
+    fn detects_rejected_token() {
+        assert!(token_rejected(
+            "{\"Code\":400,\"Msg\":\"token无效\"}".as_bytes()
+        ));
+        assert!(token_rejected("token expired".as_bytes()));
+        assert!(token_rejected("token失效".as_bytes()));
+        assert!(token_rejected(
+            "{\"Code\":400,\"Msg\":\"系统已升级，会话凭证版本过低\"}".as_bytes()
+        ));
+        assert!(!token_rejected(
+            "{\"Code\":200,\"Msg\":\"保存成功\"}".as_bytes()
+        ));
+    }
+
+    #[test]
+    fn auth_rejected_is_single_predicate_for_mobile() {
+        assert!(auth_rejected(SESSION_VERSION_REJECTED.as_bytes()));
+        assert!(auth_rejected("需要登录".as_bytes()));
+        assert!(auth_rejected("token expired".as_bytes()));
+        assert!(!auth_rejected(br#"{"header":{"status":0}}"#));
     }
 
     #[test]

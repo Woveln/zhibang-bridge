@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use axum::body::Bytes;
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Query, RawQuery, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
@@ -420,6 +421,7 @@ struct RawQueryParams {
 
 /// 逆向排障入口：原样返回某个 Web 页面文本。
 #[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct DetailFieldsRequest {
     /// 默认业务类型，可被行级 business_type 覆盖。
     #[serde(default)]
@@ -428,6 +430,7 @@ struct DetailFieldsRequest {
 }
 
 #[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct DetailRowRequest {
     /// 智邦合同明细行 Id（合同详情 contractlist[].Id）。
     row_id: i64,
@@ -445,8 +448,10 @@ struct DetailRowRequest {
 async fn contract_detail_fields(
     State(state): State<Arc<AppState>>,
     Path(ord): Path<u64>,
-    Json(request): Json<DetailFieldsRequest>,
+    payload: Result<Json<DetailFieldsRequest>, JsonRejection>,
 ) -> ApiResult<Json<Value>> {
+    // 统一映射成 400 bad_request：拼错键名、缺 Content-Type、JSON 语法错误都不该落成 422。
+    let Json(request) = payload.map_err(|rejection| ApiError::bad(rejection.body_text()))?;
     let Some(session) = state.save_session.as_ref() else {
         return Err(ApiError::config("网关未配置合同明细写入账号").with_hint(
             "设置 ZB_SAVE_USER / ZB_SAVE_PASSWORD（账号需具备智邦「合同修改」权限）后重启网关",
@@ -637,5 +642,251 @@ mod tests {
         assert!(gateway_identity_precheck(&cfg, true, None, Some(&body)).is_err());
         let blank_session = Bytes::from_static(br#"{"session":"  "}"#);
         assert!(gateway_identity_precheck(&cfg, true, None, Some(&blank_session)).is_err());
+    }
+
+    // ---- 合同明细写入的路由层测试：真实 HTTP + 假 ERP 修改页 ----
+
+    async fn fake_upstream() -> String {
+        use axum::response::IntoResponse;
+        use axum::routing::{get, post};
+
+        async fn login() -> impl IntoResponse {
+            r#"{"result":0,"message":"0123456789abcdef"}"#
+        }
+        async fn checkin() -> impl IntoResponse {
+            (
+                [(axum::http::header::SET_COOKIE, "ZBCCSN=test-cookie; Path=/")],
+                "登录成功",
+            )
+        }
+        async fn page() -> impl IntoResponse {
+            let page = serde_json::json!({
+                "uistate": "modify",
+                "uistatetext": "合同修改",
+                "savetimestamp": "ZB202601010000000000S0001",
+                "groups": [{"fields": [
+                    {"dbname": "company", "value": "123"},
+                    {"dbname": "contractlist", "uitype": "listview"}
+                ]}],
+                "layers": [{"children": [{
+                    "id": "contractlist",
+                    "headers": [
+                        {"dbname": "id", "cansave": true},
+                        {"dbname": "sysIcusIInheritIdIidI4102", "cansave": true,
+                         "source": {"options": [
+                             {"n": "正常", "v": "正常"},
+                             {"n": "赠送", "v": "赠送"},
+                             {"n": "样品", "v": "样品"}
+                         ]}},
+                        {"dbname": "num1", "cansave": true}
+                    ],
+                    "rows": [[64, "赠送", "2"]]
+                }]}]
+            });
+            format!("<html><script>window.PageInitParams[0]={page};</script></html>")
+        }
+        async fn save() -> impl IntoResponse {
+            "保存成功"
+        }
+
+        let app = Router::new()
+            .route("/sysn/view/init/login.ashx", post(login))
+            .route("/SYSA/checkin2.asp", post(checkin))
+            .route(
+                "/SYSN/view/sales/contract/contract.ashx",
+                get(page).post(save),
+            );
+        serve(app).await
+    }
+
+    async fn serve(app: Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://{address}")
+    }
+
+    async fn gateway(base_url: &str) -> String {
+        let cfg = Arc::new(Config::for_test(base_url));
+        let http = reqwest::Client::new();
+        let save_session = Arc::new(crate::session::SessionManager::with_credentials(
+            cfg.clone(),
+            http.clone(),
+            "save-user",
+            "save-password",
+        ));
+        let upstream = Arc::new(Upstream::new(
+            cfg.clone(),
+            http.clone(),
+            save_session.clone(),
+        ));
+        let mirror = crate::schemes::Mirror::new(&cfg.state_dir);
+        let syncer = Arc::new(crate::schemes::Syncer::new(
+            cfg.clone(),
+            upstream.clone(),
+            mirror,
+        ));
+        let fields = Arc::new(crate::fields::FieldOptions::new(
+            cfg.clone(),
+            upstream.clone(),
+        ));
+        let state = Arc::new(AppState {
+            cfg,
+            upstream,
+            syncer,
+            save_session: Some(save_session),
+            fields,
+            started: std::time::Instant::now(),
+        });
+        serve(router(state)).await
+    }
+
+    async fn post_detail_fields(
+        client: &reqwest::Client,
+        gateway: &str,
+        body: serde_json::Value,
+    ) -> (reqwest::StatusCode, serde_json::Value) {
+        let response = client
+            .post(format!("{gateway}/v1/contracts/48/detail-fields"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let value = response.json().await.unwrap();
+        (status, value)
+    }
+
+    #[tokio::test]
+    async fn route_omitted_business_type_preserves_page_value() {
+        let upstream = fake_upstream().await;
+        let gateway = gateway(&upstream).await;
+        let client = reqwest::Client::new();
+        let (status, body) = post_detail_fields(
+            &client,
+            &gateway,
+            serde_json::json!({"rows": [{"row_id": 64}]}),
+        )
+        .await;
+        assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+        let row = &body["report"]["rows"][0];
+        assert_eq!(row["business_type"], "赠送");
+        assert_eq!(row["previous"], "赠送");
+    }
+
+    #[tokio::test]
+    async fn route_row_business_type_wins() {
+        let upstream = fake_upstream().await;
+        let gateway = gateway(&upstream).await;
+        let client = reqwest::Client::new();
+        let (status, body) = post_detail_fields(
+            &client,
+            &gateway,
+            serde_json::json!({"rows": [{"row_id": 64, "business_type": "样品"}]}),
+        )
+        .await;
+        assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+        assert_eq!(body["report"]["rows"][0]["business_type"], "样品");
+        assert_eq!(body["report"]["rows"][0]["previous"], "赠送");
+    }
+
+    #[tokio::test]
+    async fn route_top_level_business_type_applies_to_omitted_rows() {
+        let upstream = fake_upstream().await;
+        let gateway = gateway(&upstream).await;
+        let client = reqwest::Client::new();
+        let (status, body) = post_detail_fields(
+            &client,
+            &gateway,
+            serde_json::json!({"business_type": "正常", "rows": [{"row_id": 64}]}),
+        )
+        .await;
+        assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+        assert_eq!(body["report"]["rows"][0]["business_type"], "正常");
+        assert_eq!(body["report"]["rows"][0]["previous"], "赠送");
+    }
+
+    #[tokio::test]
+    async fn route_explicit_blank_preserves_instead_of_falling_back() {
+        let upstream = fake_upstream().await;
+        let gateway = gateway(&upstream).await;
+        let client = reqwest::Client::new();
+        for blank in ["", "   "] {
+            let (status, body) = post_detail_fields(
+                &client,
+                &gateway,
+                serde_json::json!({
+                    "business_type": "正常",
+                    "rows": [{"row_id": 64, "business_type": blank}]
+                }),
+            )
+            .await;
+            assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+            assert_eq!(body["report"]["rows"][0]["business_type"], "赠送");
+            assert_eq!(body["report"]["rows"][0]["previous"], "赠送");
+        }
+    }
+
+    #[tokio::test]
+    async fn route_rejects_unknown_keys() {
+        let upstream = fake_upstream().await;
+        let gateway = gateway(&upstream).await;
+        let client = reqwest::Client::new();
+        let (status, body) = post_detail_fields(
+            &client,
+            &gateway,
+            serde_json::json!({"rows": [{"rowId": 64}]}),
+        )
+        .await;
+        assert_eq!(status, reqwest::StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "bad_request");
+        assert!(
+            body["error"]["message"].as_str().unwrap().contains("rowId"),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn route_rejects_unknown_top_level_keys() {
+        let upstream = fake_upstream().await;
+        let gateway = gateway(&upstream).await;
+        let client = reqwest::Client::new();
+        let (status, body) = post_detail_fields(
+            &client,
+            &gateway,
+            serde_json::json!({"foo": 1, "rows": [{"row_id": 64}]}),
+        )
+        .await;
+        assert_eq!(status, reqwest::StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "bad_request");
+        assert!(
+            body["error"]["message"].as_str().unwrap().contains("foo"),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn route_rejects_business_type_inside_fields() {
+        let upstream = fake_upstream().await;
+        let gateway = gateway(&upstream).await;
+        let client = reqwest::Client::new();
+        let (status, body) = post_detail_fields(
+            &client,
+            &gateway,
+            serde_json::json!({
+                "rows": [{"row_id": 64, "fields": {"sysIcusIInheritIdIidI4102": "赠送"}}]
+            }),
+        )
+        .await;
+        assert_eq!(status, reqwest::StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("business_type"),
+            "{body}"
+        );
     }
 }

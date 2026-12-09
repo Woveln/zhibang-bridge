@@ -348,3 +348,71 @@ def login(user, password):
       记录实测结果（`CustomerDimension`、客户表行数、是否命中）以决定后续是否要加维度过滤
 - [ ] `POST /v1/mobile/salesmanage/product/billlist.asp` 返回 `body.source.table.rows`
 - [ ] `POST /v1/openapi/sales/contract/detail` 返回合同详情（用一张真实合同的 ord）
+
+## 9. 2026-12-09 升级后复验记录
+
+测试实例已升级；本节记录升级后的真实调用结果，作为下一次升级的对照基线。复验使用网关自身
+`GET /v1/raw`、本地构建的二进制与真实账号，只读接口直接调用；写接口在测试实例新建了自己的
+测试合同（`ord=65`，明细行 `Id=97`），未改动他人数据。
+
+### 9.1 端点 × 结论
+
+| 端点 | 请求要点 | 期望 / 实际 | 结论 |
+| --- | --- | --- | --- |
+| `GET /healthz` | 无参数 | 版本、`session.phase=logged_in`；实际一致 | 通过 |
+| `GET /v1/session` | 无参数 | 返回登录阶段与次数；实际 `logged_in` | 通过 |
+| `POST /v1/session/login` | 空 POST | 两步登录成功、Cookie 复用；实际 `login_count` 递增 | 通过 |
+| `GET /v1/price-schemes` | 需先刷新 | 返回镜像方案数与有效期；实际 9 条 | 通过 |
+| `GET /v1/price-schemes/{id}` | 3–12 | `EffectTime`、客户、商品、单位、价格与页面一致；实际全部可解析 | 通过 |
+| `GET /v1/price-schemes/lookup` | `customer_id=4787&product_id=2139&unit_id=368` | `found=true`、`price_e4=530000`；实际一致；单位不匹配 `found=false`；缺参/非数字 400；不存在方案 404 | 通过 |
+| `POST /v1/price-schemes/refresh` | 显式 Id 与 `ZB_SCHEME_SCAN_MAX_ID=50` 各一次 | 全量成功才替换镜像；实际 `scanned=50 parsed=9 skipped=41 failures=0` | 通过 |
+| `POST /v1/contracts/{ord}/detail-fields` | 新建 `ord=65` 后按行 `Id=97` 写 4102 与其它列 | 保存成功并可回读；实际 4102 `促销→赠送`，`num1/4088/4089/4090/4091/4092/4093` 均回读一致；未知列只进 `notes`；空行/不存在行 Id 均 400；非法 4102 或带 `source.options` 的 `fields` 值由网关按修改页选项拒绝；缺 options 时写 notes | 通过（含修复） |
+| `GET /v1/fields/{dbname}/options` | 4102、3974、4088、invoiceType、未知字段 | 从合同添加页整页解析；实际 4102 9 项、3974 5 项、4088 5 项、invoiceType 18 项；未知字段与非下拉（`remark`）404 | 通过 |
+| `GET /v1/raw` | `/SYSN/view/sales/contract/contract.ashx?view=Add|Modify` | 原样返回页面；实际 Add 160295 字节、Modify 158364 字节 | 通过 |
+| `ANY /v1/openapi/{path}` | 合同 `add`、`detail`、合同列表 | 注入网关 token；实际 `contract/add` 成功、`detail` 可回读 | 通过 |
+| `ANY /v1/mobile/{path}` | 合同 `billlist` / `contractlist` | 网关 token 注入后 `header.status=0`；调用方自带 session 时按调用方身份转发 | 通过 |
+
+### 9.2 升级带来的行为变化
+
+- **旧版本会话被明确拒绝**：移动端携带旧会话时返回
+  `{"header":{"status":2,"message":"系统已升级，会话凭证版本过低，请退出后，重新输入账号密码登录进入。"}}`。
+  网关原先的失效匹配只有 `需要登录 / 会话已失效 / session无效 / session expired /
+  token无效 / token expired / token失效 / Code:400+登录`，这条消息不在其中，会被当成普通业务
+  响应。现在 `src/upstream.rs` 提取共享常量 `SESSION_VERSION_REJECTED`：OpenAPI token 判定与
+  移动端统一谓词 `auth_rejected` 都覆盖它，移动端调用点只保留这一个谓词。
+  **范围限定**：这条短语只用于 OpenAPI token 与移动端 session；Web 页面被踢回登录页仍由
+  `looks_like_login`（HTML + 登录脚本标记）判断，不走这两个谓词。调用方自带的 session 仍由
+  调用方负责重登，网关不替调用方换身份。
+- **合同添加页新增空选项**：4102 业务类型、3974 运费承担方式、4088 运费支付方式的首项都是
+  `{"n":"","v":""}`，所以接口返回的选项数量比旧文档多 1。`/v1/fields` 按页面原样返回，
+  调用方应过滤空值（`erp-sales-ordering` 已过滤）。
+- **智邦保存接口不再校验下拉值**：旧笔记假设非法业务类型会被智邦拒绝；实测把 `ABC`、
+  `正常 `、`正常,赠送`、`x` 写入 4102 都返回保存成功，详情回读也是这些值。网关已在
+  `src/contracts.rs` 按修改页 `source.options` 做白名单校验：`business_type` 与本次请求里
+  带 `source.options` 的 `fields` 列都在校验范围内，非法值返回 `bad_request` 并列出该列可选值；
+  没有 `source.options` 的列仍按原文本透传。修改页没有**可保存**的业务类型列（表头缺失或
+  `cansave=false`）时，带非空 `business_type` 返回 `bad_request`，文案统一写「没有业务类型列」
+  （`cansave=false` 也会这样报，排障时不要据此断言页面完全没这个字段）；不带则跳过校验，
+  并在 `report.notes` 写明「没有业务类型列」。表头存在但 `source.options` 全空时，带非空
+  `business_type` 按原文透传，并
+  `tracing::warn!` + 写入 `report.notes`；不带则不提示。行级省略 `business_type` 才取顶层
+  默认值，显式空串/纯空白保持页面原值。
+- **4089 优惠政策不再是下拉**：添加页里该字段现在是 `uitype=textbox`、没有 `source.options`，
+  因此 `GET /v1/fields/sysIcusIInheritIdIidI4089/options` 返回 404 `field_not_found` 是预期行为；
+  这是实例字段配置变化，不是网关解析失效。写入仍可按文本值补写。
+- **新增价格方案 Id**：扫描 1–50 得到 3、4、5、6、7、9、10、11、12 共 9 条；只配置
+  `ZB_SCHEME_IDS` 的部署需要把新 Id 加进白名单，否则镜像不会包含它们。
+- 新方案的商品价格单元格是 JSON 小数（如 `53.0`），`price` 字符串会原样是 `"53.0"`，
+  `price_e4` 仍为 `530000`；取价方应使用 `price_e4`，不要用字符串相等比较。
+- `EffectTime`、`uistate=modify`、`savetimestamp`、`b_f_sv_contractlist` 控制字符表格均未变化。
+
+### 9.3 下次升级的最小回归命令
+
+```bash
+# 登录 + 方案 + 字段选项
+curl -s -X POST localhost:8099/v1/session/login
+curl -s -X POST localhost:8099/v1/price-schemes/refresh
+curl -s 'localhost:8099/v1/price-schemes/lookup?customer_id=4787&product_id=2139&unit_id=368'
+curl -s 'localhost:8099/v1/fields/sysIcusIInheritIdIidI4102/options?refresh=1'
+# 合同写：先用 OpenAPI 新建自己的测试合同，再用 detail-fields 写一行并回读
+```

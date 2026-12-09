@@ -102,9 +102,10 @@ Syncer::refresh(reason)
   ├─ 拼 /webapi/v3/{path}（含查询串）
   ├─ GET + 前缀命中缓存 → 直接返回（x-bridge-cache: hit）
   ├─ 需要网关身份但没配 OpenAPI 账号、调用方也没带 token → 500 config_error（不发上游）
-  ├─ 取 token（内存缓存，默认 30 分钟；失效则重登）
+  ├─ 取 token（内存缓存，默认 30 分钟；失效则重登；登录锁串行化，并发失效只登录一次；
+  │           登录失败后 3 秒冷却，期间的等待者直接复用同一个错误，避免 N×超时串行）
   ├─ 发请求（ZBAPI-Token 头）
-  ├─ 响应含「token无效」→ 清 token、重登、重试一次
+  ├─ 响应含「token无效 / token expired / token失效 / 会话凭证版本过低」→ 清 token、重登、重试一次
   └─ 原样回传状态码/Content-Type/body
 ```
 
@@ -116,7 +117,7 @@ Syncer::refresh(reason)
   ├─ body.session 为空/缺失且网关没配账号 → 500 config_error（不发上游）
   ├─ 取 token（与 OpenAPI 共用）
   ├─ 请求体是 JSON 对象 → 把 session 字段替换成 token
-  ├─ 响应含「需要登录 / 会话已失效」→ 重登、重试一次
+  ├─ 响应含「需要登录 / 会话已失效 / 会话凭证版本过低」→ 重登、重试一次
   └─ 原样回传
 ```
 
