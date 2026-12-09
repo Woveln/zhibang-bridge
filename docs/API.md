@@ -370,8 +370,9 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
 
 ### POST /v1/contracts/{ord}/detail-fields
 
-经老版 WebForms「合同修改」页补写合同**明细自定义字段**。目前只支持业务类型
-（`sysIcusIInheritIdIidI4102`，下拉值：正常/赠送/样品/促销/客情关系/补损/市场活动/展会样品）。
+经老版 WebForms「合同修改」页补写合同**明细自定义字段**。常用值是业务类型
+（`sysIcusIInheritIdIidI4102`，下拉值：正常/赠送/样品/促销/客情关系/补损/市场活动/展会样品），
+也可以按页面 `dbname` 补写其它可保存列（如返利、运费、运费支付方式）。
 
 为什么需要它：智邦 OpenAPI 的 `/webapi/v3/sale/contract/add` 对明细自定义字段**静默忽略**
 （返回 200 但详情不回写，UI 元数据里这些字段 `canimport=false`）；唯一可行通道是模拟浏览器保存
@@ -392,8 +393,12 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
 ```
 
 - `rows[].row_id` 必填，是合同详情 `contractlist[].Id`，不是商品 Id。
+- `rows[].fields` 可选，键是页面里的明细列 `dbname`（如 `sysIcusIInheritIdIidI4092`），
+  值是原样文本；不在可保存列里的键会跳过并写进响应的 `report.notes`。
 - `business_type` 可选：`rows[]` 内的值优先，缺省取顶层默认值；都缺省则保留页面原值不变。
-- 值必须与智邦下拉文本一致；非法值会被智邦保存校验拒绝并原样返回错误信息。
+- 值必须与智邦下拉文本一致；网关按修改页 `source.options` 校验，非法值返回 `bad_request`
+  （不在选项里）并列出可选值。页面没有 `source.options` 时跳过校验，按原文本透传。
+  首尾空白会先去掉再保存。
 
 响应：
 
@@ -415,7 +420,7 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
 | 错误码 | 场景 |
 | --- | --- |
 | `config_error` | 未配置 `ZB_SAVE_USER` / `ZB_SAVE_PASSWORD`，或该账号没有合同修改权限（页面 `uistate` 不是 `modify`） |
-| `bad_request` | `ord`/行 Id 非法、行 Id 在合同里不存在 |
+| `bad_request` | `ord`/行 Id 非法、行 Id 在合同里不存在、`business_type` 不在页面下拉选项里 |
 | `upstream_error` | 修改页打不开、保存被智邦拒绝、重复尝试后仍失败 |
 
 注意：写入者审计是 `ZB_SAVE_USER` 这个 UI 账号，不是调用方的 OpenAPI 身份；主系统应在
@@ -463,6 +468,7 @@ GET /SYSN/view/sales/contract/contract.ashx?view=Add
 ```
 
 - `label` 取字段的 `title`；`options[].value` 取页面里的 `v`，`options[].label` 取 `n`，顺序与页面一致。
+  如果页面配置了空选项（`v`/`n` 都是空串），接口会原样返回；调用方渲染下拉时应自行过滤空值。
 - `fetched_at` 是**上次成功抓取**的时间，RFC3339 带 `+08:00` 本地偏移。
 - `stale=false` 表示本次返回的是新鲜值或 TTL 内缓存；`stale=true` 表示本次刷新失败，返回的是
   上次成功值（`fetched_at` 不前进）。

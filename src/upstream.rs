@@ -448,6 +448,7 @@ fn session_rejected(body: &[u8]) -> bool {
     let text = String::from_utf8_lossy(body);
     text.contains("需要登录")
         || text.contains("会话已失效")
+        || text.contains("会话凭证版本过低")
         || text.contains("session无效")
         || text.contains("session expired")
         || text.contains("\"Code\":400") && text.contains("登录")
@@ -455,7 +456,12 @@ fn session_rejected(body: &[u8]) -> bool {
 
 fn token_rejected(body: &[u8]) -> bool {
     let text = String::from_utf8_lossy(body);
-    text.contains("token无效") || text.contains("token expired") || text.contains("token失效")
+    text.contains("token无效")
+        || text.contains("token expired")
+        || text.contains("token失效")
+        // 2026-12 智邦升级后，旧版本签发的会话会被明确拒绝为「凭证版本过低」。
+        // 对网关自己的 token/移动端 session 而言这与 token 失效等价，应触发重新登录。
+        || text.contains("会话凭证版本过低")
 }
 
 /// application/x-www-form-urlencoded 编码：空格编码为 %20，服务端同样接受。
@@ -563,7 +569,25 @@ mod tests {
         ));
         assert!(session_rejected("会话已失效".as_bytes()));
         assert!(session_rejected("需要登录".as_bytes()));
+        assert!(session_rejected(
+            "{\"header\":{\"status\":2,\"message\":\"系统已升级，会话凭证版本过低，请退出后，重新输入账号密码登录进入。\"}}"
+                .as_bytes()
+        ));
         assert!(!session_rejected(br#"{"header":{"status":0}}"#));
+    }
+
+    #[test]
+    fn detects_rejected_token() {
+        assert!(token_rejected(
+            "{\"Code\":400,\"Msg\":\"token无效\"}".as_bytes()
+        ));
+        assert!(token_rejected("token expired".as_bytes()));
+        assert!(token_rejected(
+            "{\"Code\":400,\"Msg\":\"系统已升级，会话凭证版本过低\"}".as_bytes()
+        ));
+        assert!(!token_rejected(
+            "{\"Code\":200,\"Msg\":\"保存成功\"}".as_bytes()
+        ));
     }
 
     #[test]

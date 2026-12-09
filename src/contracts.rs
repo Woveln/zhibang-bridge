@@ -170,14 +170,6 @@ fn validate_updates(updates: &[RowUpdate]) -> Result<(), SaveError> {
     if updates.is_empty() {
         return Err(SaveError::BadRequest("没有需要写入的合同明细行".into()));
     }
-    for update in updates {
-        if update.business_type.trim().is_empty() {
-            return Err(SaveError::BadRequest(format!(
-                "合同明细行 {} 的业务类型为空",
-                update.row_id
-            )));
-        }
-    }
     Ok(())
 }
 
@@ -286,9 +278,10 @@ fn build_save_form(page: &ContractPage, updates: &[RowUpdate]) -> Result<Prepare
     let rows = updates
         .iter()
         .zip(built.previous)
-        .map(|(update, previous)| RowOutcome {
+        .zip(built.business_types)
+        .map(|((update, previous), business_type)| RowOutcome {
             row_id: update.row_id,
-            business_type: update.business_type.clone(),
+            business_type,
             previous: previous.unwrap_or_default(),
         })
         .collect();
@@ -317,6 +310,8 @@ struct GridBuild {
     columns: Vec<(String, usize)>,
     rows: Vec<Vec<String>>,
     previous: Vec<Option<String>>,
+    /// 每行最终写入的业务类型（请求未给时是页面原值），与 updates 顺序一致。
+    business_types: Vec<String>,
     /// 请求里给了、但合同明细表格没有可保存的列：跳过并记录，不中断保存。
     skipped: Vec<String>,
 }
@@ -336,8 +331,13 @@ fn grid_rows(grid: GridView<'_>, updates: &[RowUpdate]) -> Result<GridBuild, Sav
         .ok_or_else(|| {
             SaveError::Upstream(format!("明细表格没有业务类型列（{BUSINESS_TYPE_DBNAME}）"))
         })?;
+    // 升级后智邦保存接口不再校验下拉值（实测任意文本都会写入），这里按修改页的
+    // source.options 做白名单，保持 /v1/contracts/{ord}/detail-fields 的文档约定。
+    // 旧页面没有 options 时跳过校验，避免把缺配置误判成非法值。
+    let allowed_types = business_type_options(grid);
     let mut rows = Vec::with_capacity(grid.rows.len());
     let mut previous: Vec<Option<String>> = vec![None; updates.len()];
+    let mut business_types: Vec<String> = vec![String::new(); updates.len()];
     let mut skipped: Vec<String> = Vec::new();
     for row in grid.rows {
         let cells = row
@@ -353,6 +353,20 @@ fn grid_rows(grid: GridView<'_>, updates: &[RowUpdate]) -> Result<GridBuild, Sav
             .find(|(_, update)| update.row_id == row_id)
         {
             previous[update_index] = Some(values[business_pos].clone());
+            let requested = update.business_type.trim();
+            if !requested.is_empty() {
+                if let Some(allowed) = &allowed_types {
+                    if !allowed.iter().any(|option| option == requested) {
+                        return Err(SaveError::BadRequest(format!(
+                            "合同明细行 {row_id} 的业务类型「{}」不在智邦下拉选项里（可选：{}）",
+                            update.business_type,
+                            allowed.join("、")
+                        )));
+                    }
+                }
+                values[business_pos] = requested.to_string();
+            }
+            business_types[update_index] = values[business_pos].clone();
             // 先按 dbname 批量写其它列，业务类型最后写，保持原有优先级。
             for (dbname, text) in &update.fields {
                 if dbname == BUSINESS_TYPE_DBNAME {
@@ -365,7 +379,7 @@ fn grid_rows(grid: GridView<'_>, updates: &[RowUpdate]) -> Result<GridBuild, Sav
                     )),
                 }
             }
-            values[business_pos] = update.business_type.clone();
+            values[business_pos] = business_types[update_index].clone();
         }
         rows.push(values);
     }
@@ -388,6 +402,7 @@ fn grid_rows(grid: GridView<'_>, updates: &[RowUpdate]) -> Result<GridBuild, Sav
         columns,
         rows,
         previous,
+        business_types,
         skipped,
     })
 }
@@ -408,6 +423,21 @@ fn save_columns(grid: GridView<'_>) -> Vec<(String, usize)> {
         columns.push((dbname.to_string(), index));
     }
     columns
+}
+
+/// 修改页业务类型下拉的可选文本；页面没有 options（例如旧模板或文本框配置）时返回 None。
+fn business_type_options(grid: GridView<'_>) -> Option<Vec<String>> {
+    let header = grid.headers.iter().find(|header| {
+        header.get("dbname").and_then(Value::as_str) == Some(BUSINESS_TYPE_DBNAME)
+    })?;
+    let options = header.get("source")?.get("options")?.as_array()?;
+    let values: Vec<String> = options
+        .iter()
+        .filter_map(|option| option.get("v").and_then(option_text))
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .collect();
+    (!values.is_empty()).then_some(values)
 }
 
 fn row_values(cells: &[Value], columns: &[(String, usize)]) -> Vec<String> {
@@ -663,7 +693,12 @@ mod tests {
         headers.extend([
             json!({"dbname": "id", "cansave": true}),
             json!({"dbname": "GoodsId", "cansave": true}),
-            json!({"dbname": BUSINESS_TYPE_DBNAME, "cansave": true}),
+            json!({"dbname": BUSINESS_TYPE_DBNAME, "cansave": true, "source": {"options": [
+                {"n": "", "v": ""},
+                {"n": "正常", "v": "正常"},
+                {"n": "赠送", "v": "赠送"},
+                {"n": "样品", "v": "样品"}
+            ]}}),
             json!({"dbname": "num1", "cansave": true}),
             json!({"dbname": "money1", "cansave": true}),
         ]);
@@ -869,6 +904,81 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, SaveError::BadRequest(message) if message.contains("999")));
+    }
+
+    #[test]
+    fn rejects_business_type_outside_page_options() {
+        let page = parse_contract_page(&sample_page("modify")).unwrap();
+        let err = build_save_form(
+            &page,
+            &[RowUpdate {
+                row_id: 64,
+                business_type: "不存在".into(),
+                fields: BTreeMap::new(),
+            }],
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, SaveError::BadRequest(message) if message.contains("不存在") && message.contains("赠送"))
+        );
+    }
+
+    #[test]
+    fn preserves_business_type_when_omitted() {
+        let mut fields = BTreeMap::new();
+        fields.insert("num1".to_string(), "3".to_string());
+        let save = prepared_with(&[RowUpdate {
+            row_id: 64,
+            business_type: String::new(),
+            fields,
+        }]);
+        assert_eq!(save.rows[0].business_type, "正常");
+        assert_eq!(
+            contract_list_rows(&save)[0],
+            ["64", "2528", "正常", "3", "12.5"]
+        );
+    }
+
+    #[test]
+    fn trims_business_type_before_saving() {
+        let save = prepared_with(&[RowUpdate {
+            row_id: 64,
+            business_type: "  赠送  ".into(),
+            fields: BTreeMap::new(),
+        }]);
+        assert_eq!(save.rows[0].business_type, "赠送");
+        assert_eq!(contract_list_rows(&save)[0][2], "赠送");
+    }
+
+    #[test]
+    fn skips_business_type_validation_when_page_has_no_options() {
+        let mut page = parse_contract_page(&sample_page("modify")).unwrap();
+        strip_business_type_options(&mut page.root);
+        let save = build_save_form(
+            &page,
+            &[RowUpdate {
+                row_id: 64,
+                business_type: "历史自定义值".into(),
+                fields: BTreeMap::new(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(contract_list_rows(&save)[0][2], "历史自定义值");
+    }
+
+    fn strip_business_type_options(value: &mut Value) {
+        if let Some(object) = value.as_object_mut() {
+            if object.get("dbname").and_then(Value::as_str) == Some(BUSINESS_TYPE_DBNAME) {
+                object.remove("source");
+            }
+            for child in object.values_mut() {
+                strip_business_type_options(child);
+            }
+        } else if let Some(items) = value.as_array_mut() {
+            for child in items {
+                strip_business_type_options(child);
+            }
+        }
     }
 
     #[test]
