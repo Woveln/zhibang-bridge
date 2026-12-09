@@ -366,7 +366,7 @@ def login(user, password):
 | `GET /v1/price-schemes/{id}` | 3–12 | `EffectTime`、客户、商品、单位、价格与页面一致；实际全部可解析 | 通过 |
 | `GET /v1/price-schemes/lookup` | `customer_id=4787&product_id=2139&unit_id=368` | `found=true`、`price_e4=530000`；实际一致；单位不匹配 `found=false`；缺参/非数字 400；不存在方案 404 | 通过 |
 | `POST /v1/price-schemes/refresh` | 显式 Id 与 `ZB_SCHEME_SCAN_MAX_ID=50` 各一次 | 全量成功才替换镜像；实际 `scanned=50 parsed=9 skipped=41 failures=0` | 通过 |
-| `POST /v1/contracts/{ord}/detail-fields` | 新建 `ord=65` 后按行 `Id=97` 写 4102 与其它列 | 保存成功并可回读；实际 4102 `促销→赠送`，`num1/4088/4089/4090/4091/4092/4093` 均回读一致；未知列只进 `notes`；空行/不存在行 Id 均 400；非法 4102 由网关按修改页选项拒绝 | 通过（含修复） |
+| `POST /v1/contracts/{ord}/detail-fields` | 新建 `ord=65` 后按行 `Id=97` 写 4102 与其它列 | 保存成功并可回读；实际 4102 `促销→赠送`，`num1/4088/4089/4090/4091/4092/4093` 均回读一致；未知列只进 `notes`；空行/不存在行 Id 均 400；非法 4102 或带 `source.options` 的 `fields` 值由网关按修改页选项拒绝；缺 options 时写 notes | 通过（含修复） |
 | `GET /v1/fields/{dbname}/options` | 4102、3974、4088、invoiceType、未知字段 | 从合同添加页整页解析；实际 4102 9 项、3974 5 项、4088 5 项、invoiceType 18 项；未知字段与非下拉（`remark`）404 | 通过 |
 | `GET /v1/raw` | `/SYSN/view/sales/contract/contract.ashx?view=Add|Modify` | 原样返回页面；实际 Add 160295 字节、Modify 158364 字节 | 通过 |
 | `ANY /v1/openapi/{path}` | 合同 `add`、`detail`、合同列表 | 注入网关 token；实际 `contract/add` 成功、`detail` 可回读 | 通过 |
@@ -376,17 +376,23 @@ def login(user, password):
 
 - **旧版本会话被明确拒绝**：移动端携带旧会话时返回
   `{"header":{"status":2,"message":"系统已升级，会话凭证版本过低，请退出后，重新输入账号密码登录进入。"}}`。
-  网关原先只识别 `需要登录/会话已失效/token无效`，会把这条消息当成普通业务响应；已把
-  `会话凭证版本过低` 纳入 token/session 失效判定，使网关自己的旧 token 也能触发重新登录。
-  调用方自带的 session 仍由调用方负责重登，网关不替调用方换身份。
+  网关原先的失效匹配只有 `需要登录 / 会话已失效 / session无效 / session expired /
+  token无效 / token expired / token失效 / Code:400+登录`，这条消息不在其中，会被当成普通业务
+  响应。现在 `src/upstream.rs` 提取共享常量 `SESSION_VERSION_REJECTED`：OpenAPI token 判定与
+  移动端统一谓词 `auth_rejected` 都覆盖它，移动端调用点只保留这一个谓词。
+  **范围限定**：这条短语只用于 OpenAPI token 与移动端 session；Web 页面被踢回登录页仍由
+  `looks_like_login`（HTML + 登录脚本标记）判断，不走这两个谓词。调用方自带的 session 仍由
+  调用方负责重登，网关不替调用方换身份。
 - **合同添加页新增空选项**：4102 业务类型、3974 运费承担方式、4088 运费支付方式的首项都是
   `{"n":"","v":""}`，所以接口返回的选项数量比旧文档多 1。`/v1/fields` 按页面原样返回，
   调用方应过滤空值（`erp-sales-ordering` 已过滤）。
 - **智邦保存接口不再校验下拉值**：旧笔记假设非法业务类型会被智邦拒绝；实测把 `ABC`、
   `正常 `、`正常,赠送`、`x` 写入 4102 都返回保存成功，详情回读也是这些值。网关已在
-  `src/contracts.rs` 按修改页 `source.options` 做白名单校验，非法值返回 `bad_request` 并列出
-  可选值；页面没有 `source.options` 时仍按文本透传。同时修正了文档承诺但代码未实现的
-  「省略 `business_type` 时保留页面原值」：现在未提供该字段时直接沿用修改页当前值。
+  `src/contracts.rs` 按修改页 `source.options` 做白名单校验：`business_type` 与本次请求里
+  带 `source.options` 的 `fields` 列都在校验范围内，非法值返回 `bad_request` 并列出该列可选值；
+  没有 `source.options` 的列仍按原文本透传。修改页缺 4102 表头或 options 全空时跳过校验，
+  同时 `tracing::warn!` 并写入 `report.notes`（两种原因分开）。同时修正了文档承诺但代码未实现
+  的「省略 `business_type` 时保留页面原值」：现在未提供或显式空串时直接沿用修改页当前值。
 - **4089 优惠政策不再是下拉**：添加页里该字段现在是 `uitype=textbox`、没有 `source.options`，
   因此 `GET /v1/fields/sysIcusIInheritIdIidI4089/options` 返回 404 `field_not_found` 是预期行为；
   这是实例字段配置变化，不是网关解析失效。写入仍可按文本值补写。

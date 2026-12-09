@@ -392,13 +392,21 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
 }
 ```
 
-- `rows[].row_id` 必填，是合同详情 `contractlist[].Id`，不是商品 Id。
+- `rows[].row_id` 必填，是合同详情 `contractlist[].Id`，不是商品 Id；未知键名（例如把
+  `row_id` 拼成 `rowId`）会返回 `bad_request`，不会被静默忽略。
 - `rows[].fields` 可选，键是页面里的明细列 `dbname`（如 `sysIcusIInheritIdIidI4092`），
-  值是原样文本；不在可保存列里的键会跳过并写进响应的 `report.notes`。
-- `business_type` 可选：`rows[]` 内的值优先，缺省取顶层默认值；都缺省则保留页面原值不变。
-- 值必须与智邦下拉文本一致；网关按修改页 `source.options` 校验，非法值返回 `bad_request`
-  （不在选项里）并列出可选值。页面没有 `source.options` 时跳过校验，按原文本透传。
-  首尾空白会先去掉再保存。
+  值是文本。**只有修改页表头里带非空 `source.options` 的列**才按下拉白名单校验：值会先去掉
+  首尾空白，必须命中选项，否则返回 `bad_request` 并列出该列的可选值。没有 `source.options`
+  的列（数量、金额等）按原文本**原样透传**，不做 trim 或格式转换。不在可保存列里的键会跳过
+  并写进响应的 `report.notes`。
+- 业务类型 `sysIcusIInheritIdIidI4102` 不要放进 `fields`，请用 `business_type`；放进去会返回
+  `bad_request`，避免业务类型列被静默覆盖。
+- `business_type` 可选：`rows[]` 内的值优先，缺省取顶层默认值；行级显式 `""` 或纯空白，
+  与省略等价，都保留页面原值不变（不会回落到顶层默认值）。首尾空白会先去掉再保存。
+- 修改页没有业务类型表头时，带非空 `business_type` 会返回 `bad_request`；表头存在但
+  `source.options` 为空（页面配置缺失）时跳过校验、按原文本透传。这两种情况都会在
+  `report.notes` 写一条「未找到 4102 options，已跳过校验」，并区分「表头缺失」与
+  「options 全空」。
 
 响应：
 
@@ -411,7 +419,7 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
     "attempts": 1,
     "rows": [
       { "row_id": 64, "business_type": "正常", "previous": "" },
-      { "row_id": 65, "business_type": "赠送", "previous": "赠送" }
+      { "row_id": 65, "business_type": "正常", "previous": "赠送" }
     ]
   }
 }
@@ -420,8 +428,12 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
 | 错误码 | 场景 |
 | --- | --- |
 | `config_error` | 未配置 `ZB_SAVE_USER` / `ZB_SAVE_PASSWORD`，或该账号没有合同修改权限（页面 `uistate` 不是 `modify`） |
-| `bad_request` | `ord`/行 Id 非法、行 Id 在合同里不存在、`business_type` 不在页面下拉选项里 |
+| `bad_request` | `ord`/行 Id 非法、行 Id 在合同里不存在、未知请求键、`fields` 里出现 4102、`business_type` 或带 options 的 `fields` 列不在页面下拉选项里 |
 | `upstream_error` | 修改页打不开、保存被智邦拒绝、重复尝试后仍失败 |
+
+`report.rows[].previous` 是**保存前**页面上的值，`business_type` 是本次实际写入后的值。行级与
+顶层都省略（或显式空串）时是「保留原值」，此时 `business_type` 与 `previous` 相同，不能用
+`previous` 判断这次是否真的改过；要判断变更请比较 `previous` 与请求值。
 
 注意：写入者审计是 `ZB_SAVE_USER` 这个 UI 账号，不是调用方的 OpenAPI 身份；主系统应在
 合同新增并回查成功后再调用本接口，失败时保留告警、提示人工在智邦合同详情补填。
@@ -511,7 +523,7 @@ curl -s -X POST localhost:8099/v1/openapi/sales/contract/detail \
 - 请求头里已带 `ZBAPI-Token` 时按调用方身份转发（见 1.5），不会覆盖；
 - 调用方没带 token 时用网关账号；若网关也没配 `ZB_API_USER`/`ZB_API_PASSWORD`，直接返回
   `500 config_error`（带可操作 `hint`），不会拿空账号去请求智邦；
-- 未带 token 且智邦返回「token无效」时自动重新登录并重试一次；
+- 未带 token 且智邦返回「token无效 / token expired / token失效 / 会话凭证版本过低」时自动重新登录并重试一次；
 - GET 且路径命中 `ZB_FORWARD_CACHE_PATHS` 时走 TTL 缓存，带 `x-bridge-cache`。
 
 **兼容别名**：`ANY /webapi/v3/{path}` 与上面完全等价。把主系统的 `ZHIBANG_URL` 指向网关后，
@@ -542,7 +554,7 @@ curl -s -X POST localhost:8099/v1/mobile/salesmanage/product/billlist.asp \
 ```
 
 - 请求体不是 JSON 对象时原样透传（不注入 session）；
-- 智邦返回「需要登录 / 会话已失效」时自动重登并重试一次；
+- 智邦返回「需要登录 / 会话已失效 / 会话凭证版本过低」时自动重登并重试一次；
 - 响应体原样返回（移动端响应结构是 `{"header":...,"body":{"source":{"table":...}}}`）。
 
 **兼容别名**：`ANY /sysa/mobilephone/{path}` 等价。
