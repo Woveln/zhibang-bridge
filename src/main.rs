@@ -8,9 +8,11 @@ mod contracts;
 mod crypto;
 mod error;
 mod fields;
+mod logistics;
 mod routes;
 mod schemes;
 mod session;
+mod singleflight;
 mod upstream;
 
 use std::sync::Arc;
@@ -22,6 +24,7 @@ use tracing_subscriber::EnvFilter;
 
 pub use crate::config::Config;
 use crate::fields::FieldOptions;
+use crate::logistics::Logistics;
 use crate::schemes::{Mirror, Syncer};
 use crate::session::SessionManager;
 use crate::upstream::Upstream;
@@ -56,6 +59,8 @@ async fn main() -> Result<()> {
     let upstream = Arc::new(Upstream::new(cfg.clone(), http, session));
     // 字段下拉选项：只读合同添加页，整页缓存；启动时不预热。
     let fields = Arc::new(FieldOptions::new(cfg.clone(), upstream.clone()));
+    // 物流公司列表：只读「设置物流公司」页 + ?jax=zb 回调，同样整列表缓存 + 单飞。
+    let logistics = Arc::new(Logistics::new(cfg.clone(), upstream.clone()));
     let mirror = Mirror::new(&cfg.state_dir);
     if let Err(err) = mirror.load_from_disk().await {
         tracing::warn!(error = %format!("{err:#}"), "载入本地镜像失败，将从空镜像启动");
@@ -68,6 +73,7 @@ async fn main() -> Result<()> {
         syncer: syncer.clone(),
         save_session,
         fields,
+        logistics,
         started: std::time::Instant::now(),
     });
 
@@ -88,6 +94,7 @@ async fn main() -> Result<()> {
         contract_save = cfg.save_credentials().is_some(),
         cache_ttl_s = cfg.forward_cache_ttl.as_secs(),
         field_options_ttl_s = cfg.field_options_ttl.as_secs(),
+        logistics_ttl_s = cfg.logistics_ttl.as_secs(),
         "智邦接入网关已启动"
     );
     for (method, path) in routes::route_list() {

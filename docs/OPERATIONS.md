@@ -105,6 +105,7 @@ curl -s localhost:8099/healthz | jq
 | `ZB_FORWARD_CACHE_SECONDS` | 否 | `0` | 转发 GET 缓存 TTL；`0` 关闭 |
 | `ZB_FORWARD_CACHE_PATHS` | 否 | `/webapi/v3/` | 参与缓存的路径前缀（逗号分隔） |
 | `ZB_FIELD_OPTIONS_TTL_SECONDS` | 否 | `300` | 字段下拉选项（合同添加页整页）缓存 TTL；`0` = 每次重新抓 |
+| `ZB_LOGISTICS_TTL_SECONDS` | 否 | `300` | 物流公司列表（设置物流公司页 + `?jax=zb` 回调）缓存 TTL；`0` = 每次重新抓 |
 | `ZB_ACCESS_TOKEN` | 否 | — | 设置后除 `GET /healthz` 外所有接口要求 `Authorization: Bearer` |
 | `ZB_API_TOKEN_SECONDS` | 否 | `1800` | OpenAPI token 复用时长（到期主动续） |
 | `ZB_LOG_FORMAT` | 否 | `text` | `json` 输出结构化日志 |
@@ -193,6 +194,9 @@ curl -fsS localhost:8099/healthz
 | `mirror` | 镜像刷新：scanned/parsed/schemes/skipped/failures/duration_ms；失败时有一行 `价格方案刷新失败，保留旧镜像` |
 | `http` | 每次转发的 method/path/status/upstream_ms/total_ms/cached/bytes |
 | `openapi` | token 刷新 |
+| `fields` | 合同添加页字段选项解析成功（bytes/dropdowns） |
+| `logistics` | 物流公司列表解析成功（count/enabled）、重要指数非数字告警、回显页号不一致 |
+| `zhibang_bridge::singleflight` | 通用单飞缓存（这些事件没有显式 `target`，按模块路径输出；`scope` 区分「字段选项」「物流公司列表」）：TTL 命中、抓取成功/失败、返回 stale |
 
 典型正常输出：
 

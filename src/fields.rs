@@ -7,19 +7,17 @@
 //! 并发请求单飞；刷新失败时回退到上次成功值并标记 `stale`。
 
 use std::collections::HashMap;
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use axum::http::StatusCode;
 use serde::Serialize;
 use serde_json::{Map, Value};
-use tokio::sync::{watch, Mutex};
 
 use crate::config::Config;
 use crate::error::ApiError;
+use crate::singleflight::{fetch_budget, Fetcher, TtlSingleFlight};
 use crate::upstream::Upstream;
 
 /// 合同添加页：只读，页面内联 window.PageInitParams[0]。
@@ -160,66 +158,20 @@ fn scalar_text(value: &Value) -> Option<String> {
     }
 }
 
-/// RFC3339，带 ERP 本地偏移（+08:00，与价格方案的时间口径一致）。
-fn now_rfc3339() -> String {
-    let offset = chrono::FixedOffset::east_opt(crate::schemes::ERP_UTC_OFFSET_HOURS * 3600)
-        .expect("固定偏移必然合法");
-    chrono::Utc::now()
-        .with_timezone(&offset)
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, false)
-}
-
-#[derive(Debug)]
-struct CachedCatalog {
-    catalog: FieldCatalog,
-    /// 上次成功抓取时间；stale 回退时保持不变。
-    fetched_at: String,
-}
-
-/// 抓取一次合同添加页并返回 HTML。
-pub type FetchFuture = Pin<Box<dyn Future<Output = Result<String>> + Send + 'static>>;
-pub type Fetcher = Arc<dyn Fn() -> FetchFuture + Send + Sync>;
-
 pub struct FieldOptions {
-    ttl: Duration,
-    fetcher: Fetcher,
-    state: Mutex<State>,
+    /// 整页 `FieldCatalog` 的 TTL 缓存 + 单飞 + stale 回退。抓取跑在独立任务里，
+    /// handler 被取消不会让缓存永久挂起。
+    flight: TtlSingleFlight<FieldCatalog>,
 }
 
-struct State {
-    last_success: Option<Arc<CachedCatalog>>,
-    /// None 表示 TTL 内也不复用（TTL=0），但 last_success 仍保留给 stale 回退。
-    expires_at: Option<Instant>,
-    inflight: bool,
-    /// 已完成的抓取次数，用于让等待者共享同一次抓取结果。
-    attempts: u64,
-    /// 最近一次成功抓取对应的 attempts。
-    success_attempt: u64,
-    last_error: Option<String>,
-    revision: u64,
-    changed: watch::Sender<u64>,
-}
-
-impl State {
-    fn new() -> Self {
-        let (changed, _) = watch::channel(0);
-        Self {
-            last_success: None,
-            expires_at: None,
-            inflight: false,
-            attempts: 0,
-            success_attempt: 0,
-            last_error: None,
-            revision: 0,
-            changed,
-        }
-    }
-}
+/// 测试/默认抓取预算；生产路径按 `ZB_HTTP_TIMEOUT_SECONDS` 推算。
+#[cfg(test)]
+const DEFAULT_FETCH_TIMEOUT: Duration = Duration::from_secs(120);
 
 impl FieldOptions {
     pub fn new(cfg: Arc<Config>, upstream: Arc<Upstream>) -> Self {
         let ttl = cfg.field_options_ttl;
-        let fetcher: Fetcher = Arc::new(move || {
+        let fetcher: Fetcher<FieldCatalog> = Arc::new(move || {
             let upstream = upstream.clone();
             Box::pin(async move {
                 let page = upstream
@@ -229,17 +181,31 @@ impl FieldOptions {
                 if page.status != 200 {
                     bail!("智邦合同添加页返回 HTTP {}", page.status);
                 }
-                Ok(page.body)
+                let catalog = parse_catalog(&page.body)?;
+                tracing::info!(
+                    target: "fields",
+                    bytes = page.body.len(),
+                    dropdowns = catalog.dropdowns(),
+                    "合同添加页字段选项解析成功"
+                );
+                Ok(catalog)
             })
         });
-        Self::with_fetcher(ttl, fetcher)
+        Self::with_timeouts(ttl, fetch_budget(&cfg), fetcher)
     }
 
-    fn with_fetcher(ttl: Duration, fetcher: Fetcher) -> Self {
+    #[cfg(test)]
+    fn with_fetcher(ttl: Duration, fetcher: Fetcher<FieldCatalog>) -> Self {
+        Self::with_timeouts(ttl, DEFAULT_FETCH_TIMEOUT, fetcher)
+    }
+
+    fn with_timeouts(
+        ttl: Duration,
+        fetch_timeout: Duration,
+        fetcher: Fetcher<FieldCatalog>,
+    ) -> Self {
         Self {
-            ttl,
-            fetcher,
-            state: Mutex::new(State::new()),
+            flight: TtlSingleFlight::new("字段选项", ttl, fetch_timeout, fetcher),
         }
     }
 
@@ -249,9 +215,13 @@ impl FieldOptions {
         dbname: &str,
         refresh: bool,
     ) -> std::result::Result<FieldOptionsReply, FieldOptionsError> {
-        let (cached, stale) = self.catalog(refresh).await?;
-        let field = cached
-            .catalog
+        let snapshot = self
+            .flight
+            .get(refresh)
+            .await
+            .map_err(FieldOptionsError::Upstream)?;
+        let field = snapshot
+            .value
             .field(dbname)
             .ok_or_else(|| FieldOptionsError::NotFound {
                 dbname: dbname.to_string(),
@@ -260,163 +230,9 @@ impl FieldOptions {
             dbname: dbname.to_string(),
             label: field.label.clone(),
             options: field.options.clone(),
-            fetched_at: cached.fetched_at.clone(),
-            stale,
+            fetched_at: snapshot.fetched_at,
+            stale: snapshot.stale,
         })
-    }
-
-    async fn catalog(
-        &self,
-        force: bool,
-    ) -> std::result::Result<(Arc<CachedCatalog>, bool), FieldOptionsError> {
-        let mut waited_attempt: Option<u64> = None;
-        loop {
-            let decision = {
-                let mut state = self.state.lock().await;
-
-                if !force {
-                    if let Some(cache) = state.last_success.clone() {
-                        if state
-                            .expires_at
-                            .is_some_and(|expires| expires > Instant::now())
-                        {
-                            tracing::info!(
-                                target: "fields",
-                                fetched_at = %cache.fetched_at,
-                                "字段选项缓存命中（TTL 内）"
-                            );
-                            return Ok((cache, false));
-                        }
-                    }
-                }
-
-                // 醒来后先看等待期间是否已有一次抓取完成：是则共享它的结果，避免 refresh=1
-                // 并发时每个请求各抓一次。
-                if let Some(seen) = waited_attempt {
-                    if state.attempts > seen {
-                        if state.success_attempt > seen {
-                            if let Some(cache) = state.last_success.clone() {
-                                return Ok((cache, false));
-                            }
-                        }
-                        if let Some(cache) = state.last_success.clone() {
-                            tracing::info!(
-                                target: "fields",
-                                fetched_at = %cache.fetched_at,
-                                "字段选项刷新失败，返回上次成功值（stale）"
-                            );
-                            return Ok((cache, true));
-                        }
-                        return Err(FieldOptionsError::Upstream(
-                            state
-                                .last_error
-                                .clone()
-                                .unwrap_or_else(|| "抓取智邦合同添加页失败".into()),
-                        ));
-                    }
-                }
-
-                if state.inflight {
-                    let seen = state.attempts;
-                    (Some(state.changed.subscribe()), seen)
-                } else {
-                    state.inflight = true;
-                    (None, state.attempts)
-                }
-            };
-
-            match decision {
-                (Some(mut changed), seen) => {
-                    // 发送端在锁内更新 revision，这里订阅也发生在锁内，不会漏掉通知。
-                    let _ = changed.changed().await;
-                    waited_attempt = Some(seen);
-                }
-                (None, _) => return self.fetch_and_store().await,
-            }
-        }
-    }
-
-    async fn fetch_and_store(
-        &self,
-    ) -> std::result::Result<(Arc<CachedCatalog>, bool), FieldOptionsError> {
-        let started = Instant::now();
-        let fetched = (self.fetcher)().await;
-        let mut state = self.state.lock().await;
-        state.attempts += 1;
-        let attempt = state.attempts;
-        let mut fresh: Option<Arc<CachedCatalog>> = None;
-
-        match fetched {
-            Ok(html) => match parse_catalog(&html) {
-                Ok(catalog) => {
-                    let cached = Arc::new(CachedCatalog {
-                        catalog,
-                        fetched_at: now_rfc3339(),
-                    });
-                    let dropdowns = cached.catalog.dropdowns();
-                    state.last_success = Some(cached.clone());
-                    state.expires_at = if self.ttl.is_zero() {
-                        None
-                    } else {
-                        Some(Instant::now() + self.ttl)
-                    };
-                    state.success_attempt = attempt;
-                    state.last_error = None;
-                    tracing::info!(
-                        target: "fields",
-                        bytes = html.len(),
-                        dropdowns,
-                        elapsed_ms = started.elapsed().as_millis() as u64,
-                        "合同添加页字段选项抓取成功"
-                    );
-                    fresh = Some(cached);
-                }
-                Err(err) => {
-                    let message = format!("{err:#}");
-                    state.last_error = Some(message.clone());
-                    tracing::warn!(
-                        target: "fields",
-                        error = %message,
-                        elapsed_ms = started.elapsed().as_millis() as u64,
-                        "合同添加页字段选项抓取失败"
-                    );
-                }
-            },
-            Err(err) => {
-                let message = format!("{err:#}");
-                state.last_error = Some(message.clone());
-                tracing::warn!(
-                    target: "fields",
-                    error = %message,
-                    elapsed_ms = started.elapsed().as_millis() as u64,
-                    "合同添加页字段选项抓取失败"
-                );
-            }
-        }
-
-        state.inflight = false;
-        state.revision = attempt;
-        let _ = state.changed.send(attempt);
-
-        if let Some(cache) = fresh {
-            return Ok((cache, false));
-        }
-        match state.last_success.clone() {
-            Some(cache) => {
-                tracing::info!(
-                    target: "fields",
-                    fetched_at = %cache.fetched_at,
-                    "字段选项刷新失败，返回上次成功值（stale）"
-                );
-                Ok((cache, true))
-            }
-            None => Err(FieldOptionsError::Upstream(
-                state
-                    .last_error
-                    .clone()
-                    .unwrap_or_else(|| "抓取智邦合同添加页失败".into()),
-            )),
-        }
     }
 }
 
@@ -457,6 +273,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use serde_json::json;
+    use tokio::sync::Mutex;
 
     use super::*;
 
@@ -595,7 +412,7 @@ mod tests {
             self.calls.load(Ordering::SeqCst)
         }
 
-        fn fetcher(&self) -> Fetcher {
+        fn fetcher(&self) -> Fetcher<FieldCatalog> {
             let responses = self.responses.clone();
             let calls = self.calls.clone();
             let delay = self.delay;
@@ -612,7 +429,11 @@ mod tests {
                         .await
                         .pop_front()
                         .expect("fake fetcher 的响应队列已耗尽");
-                    next.map_err(anyhow::Error::msg)
+                    match next {
+                        // 解析在生产路径的抓取闭包里；测试同样在抓取闭包里解析。
+                        Ok(html) => parse_catalog(&html).map_err(|err| anyhow!("{err:#}")),
+                        Err(message) => Err(anyhow!("{message}")),
+                    }
                 })
             })
         }
@@ -818,13 +639,6 @@ mod tests {
             task.await.unwrap();
         }
         assert_eq!(fake.calls(), 1);
-    }
-
-    #[test]
-    fn fetched_at_has_local_offset() {
-        let stamp = now_rfc3339();
-        assert!(stamp.ends_with("+08:00"), "{stamp}");
-        assert_eq!(stamp.len(), "+08:00".len() + 19, "{stamp}");
     }
 
     #[test]

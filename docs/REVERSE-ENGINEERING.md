@@ -241,6 +241,75 @@ GET /SYSN/view/sales/contract/contract.ashx?view=Add
 
 实现见 `fields.rs::parse_catalog`；接口契约见 [API.md](API.md#get-v1fieldsdbnameoptions)。
 
+### 3.6 物流公司列表（`?jax=zb` 列表回调）
+
+智邦的通用列表控件是 **WebForms + ajax 回调**：页面只给模型，行数据靠 POST 回同一个 url
+（加 `?jax=zb`）由服务端渲染成 JSON。`设置物流公司` 页就是这套：
+
+```
+① GET  /SYSN/view/store/sent/ExpressCompany.ashx
+② POST /SYSN/view/store/sent/ExpressCompany.ashx?jax=zb
+   Content-Type: application/x-www-form-urlencoded
+```
+
+**隐藏域**：DOM 里是 `#__viewstate_lvw_MainList`。注意它不是页面里那个 `__ViewState`，
+而且这个页面**HTML 源码里没有这个 `<input>`**：它由页面脚本从
+`window.PageInitParams[0].listview.viewstate` 生成（实测 2026-12-09）。所以一次抓取只要
+「1 次 GET + N 次 POST（N=页数）」，不需要跑 JS；网关优先读隐藏域（若将来改成服务端渲染，
+值必须是 `GZ$` 开头，空串/模板占位会回退），否则用 `listview.viewstate`。
+
+参数表（2026-12-09 实测，除 `__ViewState` 外都是固定值）：
+
+| 参数 | 值 | 说明 |
+| --- | --- | --- |
+| `__Command` | 空 | |
+| `__ViewState` | `listview.viewstate`（以 `GZ$` 开头） | **不是**页面的 `__ViewState` |
+| `__ListViewID` | `MainList` | 取 `listview.id` |
+| `__HeadersConfig` | `[]` | |
+| `__ListViewPageInfo` | `{"selpos":0,"isdbsize":true,"recordcount":0,"pagesize":500,"pageindex":1,"pagecount":1,"IsApplyFormuled":1,"NullDataNeedFormuled":0,"endpos":499}` | 见下 |
+| `__ListViewSubtotal` | 空 | |
+| `__ListViewUiInfo` | `{}` | |
+| `__ajaxsign` | `1` | |
+| `__sys_msgid` | `sdk_sys_ListViewCallBack` | |
+| `__SearchRecordID` | **可省略** | 实测省略照样返回全量 |
+
+`__ListViewPageInfo` 的关键字段：`pagesize` 是每页行数（网关固定请求 500），`pageindex` 从 1
+开始，`endpos = pageindex * pagesize - 1`，`pagecount` 是总页数（第一页可以传 1，网关后续页回填
+响应值），`recordcount` 第一页传 `0` 服务端也会自己算。翻页时 viewstate 可以继续用第一页那个
+（实测第二页仍返回正确行），只需改 `pageindex`/`endpos` 并把第一页的 `recordcount` 回填。
+
+网关的翻页规则（`logistics.rs::fetch_companies`）：用**本次请求的** `pageindex` 递增，不用响应
+回显的页号；`recordcount` 只认第一页（后续页变小或为 0 不覆盖）；每行按 `id` 去重，最后拿
+**去重后的行数**与第一页 `recordcount` 比较，不等就报错（有重复行或分页取不全），不会把缺行
+当成成功。
+
+响应是 JSON 对象（不是页面）：
+
+```json
+{
+  "headers": [{"dbname": "id", "title": "id"}, {"dbname": "sort1", "title": "sort1"}, ...],
+  "rows": [[974, "示例物流<font color=red>（手动）</font>", "", 389, 0, "启用", ...]],
+  "page": {"recordcount": 387, "pagesize": 500, "pageindex": 1, "pagecount": 1}
+}
+```
+
+坑（都是实测踩到的）：
+
+- **`rows` 是数组不是对象**，按 `headers[].dbname` 建索引取值。列顺序随 `pagesize` 变化
+  （实测 20 与 500 的列集合相同但顺序不保证），单位格可能是**数字**（`id`、`gate1`、`isStop`），
+  不能只按字符串解析。
+- `sort1` 带 HTML：`<font color=red>（手动）</font>`、`（未对接）`；先剥标签再剥后缀。
+- `headers` 里还有 `Stoptxt`（启用/停用文本）、`Stopbtn`/`Stopbtntips`（操作按钮与确认文案）、
+  `delShow`/`detailShow`，都是页面控件，不要当业务字段。
+- 2026-12-09 实测（pagesize=500、pageindex=1，与网关实际请求一致）：`recordcount=387`、
+  `pagecount=1`、387 行；`isStop=0`（启用）41 条，名称含「手动」4 条，含「未对接」372 条，
+  其余 11 条无后缀（算已对接）；统一社会信用代码几乎全空。翻页能力另用 pagesize=200 验证
+  （第一页 200 行、第二页 187 行，合计 387），网关固定用 500/页，只有超过 500 行时才会发第二次
+  POST。
+
+实现见 `logistics.rs`（`parse_list_state` / `build_form` / `parse_rows`）；
+接口契约见 [API.md](API.md#get-v1logistics-companies)。
+
 ## 4. 移动端接口
 
 ```
@@ -272,7 +341,7 @@ Content-Type: application/json
 | 合同单据价格对不上 | 方案价是"开单时"的价，历史合同不重算 | 以订单快照为准 |
 | 浏览器裸导航方案页被踢回登录 | 页面依赖 ERP 外壳会话 | 用网关的 Cookie 直接 GET，不走浏览器导航 |
 | 新建连接偶发挂 20–30s（`ov1/login`、移动端 `billlist` 都遇到过） | **本机到实例的网络路径丢 SYN**。本机只能经异地组网隧道（`utun4`，`10.88.0.2`，MTU 1420）到达 `192.168.2.49`，没有直连路由；隧道上 TCP 握手丢包重传，macOS SYN 退避 1/2/4/8/16s，连丢几次就超过 30s（2026-12-04 对照：绕开网关直接 `socket.connect()` 350 次里 2 次 10s 内握不上手、p95 168ms–3s；经网关 `pageindex=2` 170+ 次里 2 次 30.0s 后 502，都是空闲后的第一个请求，连发时全部 <1s）。`pageindex=2`、固定 `serialnum` 都已排除：同参数重复请求全部正常 | 客户端超时设为网关 `ZB_HTTP_TIMEOUT_SECONDS`（默认 30s）的 3 倍以上；**只对读请求**重试一次（第二次会复用已建好的连接或重新握手，实测必成）；不要为此调大网关超时，那只会把失败拖得更慢。数据量大时优先 `pagesize=500` 单页取完（296 行 0.5s），减少建连次数 |
-| 想靠 `code` 区分「握手超时」和「上游报错」 | 区分不了，**而且不需要**：转发失败（连接/握手超时、上游 5xx、返回登录页、非 JSON）一律 502 `upstream_error`，这是契约设计（[API.md](API.md) 错误码表：`upstream_error` → 可重试 1 次）。超时只是其中一种，重试一次正好是它的解药。顺带：[src/error.rs](../src/error.rs) 里 `From<reqwest::Error>` 的 `is_timeout()` 分支是死代码——转发失败带 `context`，走的是 `From<anyhow::Error>`（2026-12-04 看 message 形态确认） | 读请求遇到 502 直接按契约重试 1 次，不用解析 `message`；写请求不重试（靠主系统自己按接口类型判断，与 `code` 无关）。排障时看网关日志的「转发失败」行，`total_ms≈30000` + `operation timed out` 就是握手超时 |
+| 想靠 `code` 区分「握手超时」和「上游报错」 | 区分不了，**而且不需要**：转发失败（连接/握手超时、上游 5xx、返回登录页、非 JSON）一律 502 `upstream_error`（转发路径没有旧值缓存；带缓存的接口如物流公司列表刷新失败时，有旧值会返回 200 + `stale:true`），这是契约设计（[API.md](API.md) 错误码表：`upstream_error` → 可重试 1 次）。超时只是其中一种，重试一次正好是它的解药。顺带：[src/error.rs](../src/error.rs) 里 `From<reqwest::Error>` 的 `is_timeout()` 分支是死代码——转发失败带 `context`，走的是 `From<anyhow::Error>`（2026-12-04 看 message 形态确认） | 读请求遇到 502 直接按契约重试 1 次，不用解析 `message`；写请求不重试（靠主系统自己按接口类型判断，与 `code` 无关）。排障时看网关日志的「转发失败」行，`total_ms≈30000` + `operation timed out` 就是握手超时 |
 | `contract/detail` 传空 body 也返回 200 | 上游对缺失 `ord` 不报错，会返回某张真实合同（2026-12-04 实测） | 主系统必须传 `ord` 并回查 `Data.Htid` 等关键字段，不能把 200 当"有数据" |
 
 写这张表的规矩：「原因」栏只填**有对照证据**的结论。只观察到一次、没有换变量复现过的现象，要么写明「仅 N 次、未做对照复现」并标日期，
@@ -346,6 +415,10 @@ def login(user, password):
 - [ ] 枚举一个 `CustomerDimension != 2` 的方案（如全客户/按分类），记录其 `CustomerDimension` 与客户表行数；
       当前实现**只按客户表包含关系取价、不校验维度**，这类方案只要客户表真含该客户就会命中；
       记录实测结果（`CustomerDimension`、客户表行数、是否命中）以决定后续是否要加维度过滤
+- [ ] `GET /v1/logistics-companies` **按 id 去重后的行数**等于页面 recordcount，`enabled_count` 与页面「启用」一致；
+      `sort1` 仍带 `<font color=red>（手动）</font>` / `（未对接）` 后缀（后缀变了对应 `manual`/`connected` 要改）
+- [ ] 物流公司页仍有 `PageInitParams[0].listview.viewstate`（或隐藏域 `__viewstate_lvw_MainList`），
+      `POST ...?jax=zb` 仍返回 `headers` + `rows` + `page`；`__HeadersConfig=[]`、`__ListViewUiInfo={}` 仍被接受
 - [ ] `POST /v1/mobile/salesmanage/product/billlist.asp` 返回 `body.source.table.rows`
 - [ ] `POST /v1/openapi/sales/contract/detail` 返回合同详情（用一张真实合同的 ord）
 
@@ -368,6 +441,7 @@ def login(user, password):
 | `POST /v1/price-schemes/refresh` | 显式 Id 与 `ZB_SCHEME_SCAN_MAX_ID=50` 各一次 | 全量成功才替换镜像；实际 `scanned=50 parsed=9 skipped=41 failures=0` | 通过 |
 | `POST /v1/contracts/{ord}/detail-fields` | 新建 `ord=65` 后按行 `Id=97` 写 4102 与其它列 | 保存成功并可回读；实际 4102 `促销→赠送`，`num1/4088/4089/4090/4091/4092/4093` 均回读一致；未知列只进 `notes`；空行/不存在行 Id 均 400；非法 4102 或带 `source.options` 的 `fields` 值由网关按修改页选项拒绝；缺 options 时写 notes | 通过（含修复） |
 | `GET /v1/fields/{dbname}/options` | 4102、3974、4088、invoiceType、未知字段 | 从合同添加页整页解析；实际 4102 9 项、3974 5 项、4088 5 项、invoiceType 18 项；未知字段与非下拉（`remark`）404 | 通过 |
+| `GET /v1/logistics-companies` | `refresh=1`、`enabled_only=1`、缓存命中各一次 | 387 行、`enabled_count=41`、手动 4、未对接 372、无后缀 11；`refresh=1` 约 0.27s，缓存命中约 5ms；断开上游后 `refresh=1` 返回 `stale=true` 且 `fetched_at` 不变 | 通过 |
 | `GET /v1/raw` | `/SYSN/view/sales/contract/contract.ashx?view=Add|Modify` | 原样返回页面；实际 Add 160295 字节、Modify 158364 字节 | 通过 |
 | `ANY /v1/openapi/{path}` | 合同 `add`、`detail`、合同列表 | 注入网关 token；实际 `contract/add` 成功、`detail` 可回读 | 通过 |
 | `ANY /v1/mobile/{path}` | 合同 `billlist` / `contractlist` | 网关 token 注入后 `header.status=0`；调用方自带 session 时按调用方身份转发 | 通过 |
@@ -404,6 +478,10 @@ def login(user, password):
   `ZB_SCHEME_IDS` 的部署需要把新 Id 加进白名单，否则镜像不会包含它们。
 - 新方案的商品价格单元格是 JSON 小数（如 `53.0`），`price` 字符串会原样是 `"53.0"`，
   `price_e4` 仍为 `530000`；取价方应使用 `price_e4`，不要用字符串相等比较。
+- **物流公司列表走 `?jax=zb` 回调**：`ExpressCompany.ashx` 的 HTML 里没有列表数据，隐藏域
+  `__viewstate_lvw_MainList` 也不在源码里（由脚本从 `listview.viewstate` 生成）。协议与参数表见
+  §3.6；列顺序随 `pagesize` 变化，必须按 `headers[].dbname` 取值。`__SearchRecordID` 可省略，
+  `recordcount` 第一页传 0 即可。该端点本次首次接入网关（`GET /v1/logistics-companies`）。
 - `EffectTime`、`uistate=modify`、`savetimestamp`、`b_f_sv_contractlist` 控制字符表格均未变化。
 
 ### 9.3 下次升级的最小回归命令
@@ -414,5 +492,6 @@ curl -s -X POST localhost:8099/v1/session/login
 curl -s -X POST localhost:8099/v1/price-schemes/refresh
 curl -s 'localhost:8099/v1/price-schemes/lookup?customer_id=4787&product_id=2139&unit_id=368'
 curl -s 'localhost:8099/v1/fields/sysIcusIInheritIdIidI4102/options?refresh=1'
+curl -s 'localhost:8099/v1/logistics-companies?refresh=1'
 # 合同写：先用 OpenAPI 新建自己的测试合同，再用 detail-fields 写一行并回读
 ```
