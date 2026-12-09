@@ -554,8 +554,9 @@ GET /SYSN/view/sales/contract/contract.ashx?view=Add
   「（未对接）」时 `connected=false, manual=false`，结尾有「（手动）」时
   `manual=true, connected=false`（人工维护的同样没有运单接口）。
 - `code`：统一社会信用代码，页面为空时返回 `""`（不是 null）。
-- `importance`：重要指数（页面 `gate1`），整数。空值或非数字（含 `389.0` 这种浮点写法）按
-  `0` 返回并打 `warn`，不会因为一条脏数据让整份列表失败。
+- `importance`：重要指数（页面 `gate1`），整数。空值按 `0`（不打日志）；整数写法直接使用；
+  `389.0` 这类浮点写法按浮点解析后取整；其它非数字按 `0` 并打 `warn`，不会因为一条脏数据让
+  整份列表失败。
 - `enabled`：`isStop == 0`。`isStop` 不是 `0`/`1`（或为 null）时回退看 `Stoptxt` 的
   「启用」/「停用」文本；两者都无法判定才算解析失败。
 - 列按响应里的 `headers[].dbname` 取，**不依赖列顺序**（智邦会随 `pagesize` 调整列顺序）。

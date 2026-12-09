@@ -195,8 +195,8 @@ curl -fsS localhost:8099/healthz
 | `http` | 每次转发的 method/path/status/upstream_ms/total_ms/cached/bytes |
 | `openapi` | token 刷新 |
 | `fields` | 合同添加页字段选项解析成功（bytes/dropdowns） |
-| `logistics` | 物流公司列表解析成功（count/enabled）、重要指数脏值告警、回显页号不一致 |
-| `singleflight` | 通用单飞缓存（`scope` 区分「字段选项」「物流公司列表」）：TTL 命中、抓取成功/失败、返回 stale |
+| `logistics` | 物流公司列表解析成功（count/enabled）、重要指数非数字告警、回显页号不一致 |
+| `zhibang_bridge::singleflight` | 通用单飞缓存（这些事件没有显式 `target`，按模块路径输出；`scope` 区分「字段选项」「物流公司列表」）：TTL 命中、抓取成功/失败、返回 stale |
 
 典型正常输出：
 
