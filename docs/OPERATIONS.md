@@ -195,6 +195,7 @@ curl -fsS localhost:8099/healthz
 | `http` | 每次转发的 method/path/status/upstream_ms/total_ms/cached/bytes |
 | `openapi` | token 刷新 |
 | `fields` | 合同添加页字段选项解析成功（bytes/dropdowns） |
+| `contract_logistics_skip` | 合同明细物流公司列被跳过但整单保存成功时的固定 `reason` 枚举；不含业务值或原始键名。默认 `info` 级别可见，也可用 `RUST_LOG=contract_logistics_skip=warn` 单独启用 |
 | `logistics` | 物流公司列表解析成功（count/enabled）、重要指数非数字告警、回显页号不一致 |
 | `zhibang_bridge::singleflight` | 通用单飞缓存（这些事件没有显式 `target`，按模块路径输出；`scope` 区分「字段选项」「物流公司列表」）：TTL 命中、抓取成功/失败、返回 stale |
 
