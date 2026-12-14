@@ -413,7 +413,12 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
   `tracing::warn!` + 在 `report.notes` 写「未找到 4102 options，已跳过校验」；不带则不提示。
 - 物流公司列 `4023`（`sysIcusIInheritIdIidI4023`）是 **textbox 列**（没有下拉选项），
   传名称字符串即可，值来自 [`GET /v1/logistics-companies`](#get-v1logistics-companies)；
-  整单同值不是服务端自动展开的，**每一行都要传**。
+  整单同值不是服务端自动展开的，**每一行都要传**。如果该列被跳过但整单保存成功，
+  网关会按固定 target `contract_logistics_skip` 写一条 `reason` 枚举警告日志：多行只记一条，
+  重试只记最终成功的那次。原因码包括 `MissingKey`、`MissingKeyNameUnknown`、
+  `MissingKeySameTitleCandidate`、`MissingKeyAmbiguousTitle`、`DuplicateKey`、`CansaveFalse`、
+  `CansaveMissing`、`CansaveNull`、`CansaveTypeMismatch` 和防御性的 `UnexpectedFiltered`。
+  日志不包含业务值、行 Id、原始候选键名或表头原文；响应中的 `report.notes` 保持原样。
 
 响应：
 

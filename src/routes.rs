@@ -639,6 +639,8 @@ pub fn route_list() -> Vec<(&'static str, &'static str)> {
 mod tests {
     use super::*;
 
+    mod skip_probe;
+
     #[test]
     fn auth_exempt_only_covers_healthz() {
         assert!(auth_exempt("/healthz"));

@@ -15,6 +15,8 @@ use crate::error::ApiError;
 use crate::session::SessionManager;
 use crate::upstream::Upstream;
 
+mod logistics_skip;
+
 /// 合同明细「业务类型」自定义字段（原点实例：正常/赠送/样品/…）。
 pub const BUSINESS_TYPE_DBNAME: &str = "sysIcusIInheritIdIidI4102";
 /// 单据自定义表格的字段分隔符：控制字符 01 03。
@@ -130,6 +132,10 @@ pub async fn save_business_types(
         };
         match classify_save(&response.body) {
             SaveOutcome::Saved => {
+                // 只记录最终成功尝试的跳过原因；失败尝试和重试中间态不输出。
+                if let Some(reason) = prepared.logistics_skip_reason {
+                    tracing::warn!(target: logistics_skip::LOG_TARGET, parent: None, ?reason);
+                }
                 return Ok(SaveReport {
                     ord,
                     saved: true,
@@ -242,6 +248,7 @@ struct PreparedSave {
     form: Vec<(String, String)>,
     rows: Vec<RowOutcome>,
     notes: Vec<String>,
+    logistics_skip_reason: Option<logistics_skip::Reason>,
 }
 
 fn build_save_form(page: &ContractPage, updates: &[RowUpdate]) -> Result<PreparedSave, SaveError> {
@@ -297,6 +304,7 @@ fn build_save_form(page: &ContractPage, updates: &[RowUpdate]) -> Result<Prepare
         form,
         rows,
         notes: built.skipped,
+        logistics_skip_reason: built.logistics_skip_reason,
     })
 }
 
@@ -322,6 +330,8 @@ struct GridBuild {
     business_types: Vec<String>,
     /// 请求里给了、但合同明细表格没有可保存的列：跳过并记录，不中断保存。
     skipped: Vec<String>,
+    /// 物流公司列被跳过时本次表头的固定原因码；仅供成功后记录诊断日志。
+    logistics_skip_reason: Option<logistics_skip::Reason>,
 }
 
 fn grid_rows(grid: GridView<'_>, updates: &[RowUpdate]) -> Result<GridBuild, SaveError> {
@@ -377,6 +387,7 @@ fn grid_rows(grid: GridView<'_>, updates: &[RowUpdate]) -> Result<GridBuild, Sav
     let mut previous: Vec<Option<String>> = vec![None; updates.len()];
     let mut business_types: Vec<String> = vec![String::new(); updates.len()];
     let mut skipped: Vec<String> = Vec::new();
+    let mut logistics_skip_reason = None;
     if business_pos.is_none() {
         skipped.push("未找到 4102 options，已跳过校验（修改页没有业务类型列）".to_string());
     } else if allowed_types.is_none() && requested_business_type {
@@ -439,9 +450,17 @@ fn grid_rows(grid: GridView<'_>, updates: &[RowUpdate]) -> Result<GridBuild, Sav
                             None => text.clone(),
                         };
                     }
-                    None => skipped.push(format!(
-                        "明细列 {dbname} 不在合同明细可保存列中，已跳过（行 Id={row_id}）"
-                    )),
+                    None => {
+                        if dbname == logistics_skip::TARGET_DBNAME
+                            && logistics_skip_reason.is_none()
+                            && tracing::enabled!(target: logistics_skip::LOG_TARGET, tracing::Level::WARN)
+                        {
+                            logistics_skip_reason = Some(logistics_skip::classify(grid.headers));
+                        }
+                        skipped.push(format!(
+                            "明细列 {dbname} 不在合同明细可保存列中，已跳过（行 Id={row_id}）"
+                        ));
+                    }
                 }
             }
             if let Some(business_pos) = business_pos {
@@ -471,6 +490,7 @@ fn grid_rows(grid: GridView<'_>, updates: &[RowUpdate]) -> Result<GridBuild, Sav
         previous,
         business_types,
         skipped,
+        logistics_skip_reason,
     })
 }
 
