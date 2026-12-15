@@ -310,6 +310,24 @@ GET /SYSN/view/sales/contract/contract.ashx?view=Add
 实现见 `logistics.rs`（`parse_list_state` / `build_form` / `parse_rows`）；
 接口契约见 [API.md](API.md#get-v1logistics-companies)。
 
+### 3.7 客户收货地址与合同收货地址（未实证设计，仅离线夹具）
+
+本节记录的是**尚未在真实实例验证**的页面依据与断言，不是逆向结论；实现与验收边界见
+[SHIPPING-ADDRESSES.md](SHIPPING-ADDRESSES.md)，对外契约见 [API.md](API.md)。
+
+- 功能手册显示「库存 › 物流管理 › 物流设置 › 收货信息管理」页为
+  `/SYSN/uview/stock/Pages/Logistics/ReceiveGoodsList.ashx`，列标题含收货人姓名、手机、电话、地址、
+  关联客户、关联供应商、备注，并有分页。真实回调协议、控件 ID、`headers[].dbname`、行主键列、
+  关联客户单元格结构、是否存在默认标记/邮编列均**未验证**。
+- 合同修改页里的收货地址网格沿用仓库既有合成样例 `addresslist`，列标题按手册使用收件人姓名、
+  手机、电话、地址、邮编、备注；真实网格 ID、列 `dbname`、`cansave`、审批状态字段与取值均
+  **未验证**。当前解析按 UI 标题精确唯一匹配，缺列/重列/未知结构一律报错。
+- 测试夹具中的 `row-1`/`row-2` 只是合成行主键；`address_id`/`address_version` 是绑定客户+
+  行主键/快照的本地哈希，不能说明真实上游主键形态。
+- 「收货信息管理」页与销售开单客户选址来源是否同一套数据需隔离实例单独验证。
+- 真实上游合同写入因缺少可靠锁/条件更新证据而硬禁用；只读合同修改页也会加锁，真实模式同样禁用。
+- 真实样本只能进入脱敏合成夹具：不要提交含客户名、电话、地址的生产页面。
+
 ## 4. 移动端接口
 
 ```
@@ -417,6 +435,8 @@ def login(user, password):
       记录实测结果（`CustomerDimension`、客户表行数、是否命中）以决定后续是否要加维度过滤
 - [ ] `GET /v1/logistics-companies` **按 id 去重后的行数**等于页面 recordcount，`enabled_count` 与页面「启用」一致；
       `sort1` 仍带 `<font color=red>（手动）</font>` / `（未对接）` 后缀（后缀变了对应 `manual`/`connected` 要改）
+- [ ] 收货地址（仅隔离实例验证后）：收货信息管理页列标题/分页/行主键与客户关联结构、客户选址来源一致性；
+      合同修改页 `addresslist` 列 `dbname`/`cansave`、审批状态字段与自动审核/重审行为；真实写入默认禁用
 - [ ] 物流公司页仍有 `PageInitParams[0].listview.viewstate`（或隐藏域 `__viewstate_lvw_MainList`），
       `POST ...?jax=zb` 仍返回 `headers` + `rows` + `page`；`__HeadersConfig=[]`、`__ListViewUiInfo={}` 仍被接受
 - [ ] `POST /v1/mobile/salesmanage/product/billlist.asp` 返回 `body.source.table.rows`

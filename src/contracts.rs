@@ -20,12 +20,12 @@ mod logistics_skip;
 /// 合同明细「业务类型」自定义字段（原点实例：正常/赠送/样品/…）。
 pub const BUSINESS_TYPE_DBNAME: &str = "sysIcusIInheritIdIidI4102";
 /// 单据自定义表格的字段分隔符：控制字符 01 03。
-const FIELD_SEP: &str = "\u{1}\u{3}";
+pub(crate) const FIELD_SEP: &str = "\u{1}\u{3}";
 /// 单据自定义表格的行分隔符：控制字符 02 04。
-const ROW_SEP: &str = "\u{2}\u{4}";
+pub(crate) const ROW_SEP: &str = "\u{2}\u{4}";
 const SAVE_ATTEMPTS: usize = 2;
 /// 合同明细表格在单据页面里的 listview 名称。
-const CONTRACT_LIST: &str = "contractlist";
+pub(crate) const CONTRACT_LIST: &str = "contractlist";
 
 /// 一行要写入的明细字段。
 #[derive(Debug, Clone, Default, serde::Deserialize)]
@@ -187,14 +187,15 @@ fn validate_updates(updates: &[RowUpdate]) -> Result<(), SaveError> {
     Ok(())
 }
 
-struct ContractPage {
-    root: Value,
-    savetimestamp: String,
-    uistate: String,
-    uistate_text: String,
+#[derive(Debug, Clone)]
+pub(crate) struct ContractPage {
+    pub(crate) root: Value,
+    pub(crate) savetimestamp: String,
+    pub(crate) uistate: String,
+    pub(crate) uistate_text: String,
 }
 
-fn parse_contract_page(html: &str) -> Result<ContractPage> {
+pub(crate) fn parse_contract_page(html: &str) -> Result<ContractPage> {
     let marker = "window.PageInitParams[0]=";
     let index = html
         .find(marker)
@@ -308,7 +309,7 @@ fn build_save_form(page: &ContractPage, updates: &[RowUpdate]) -> Result<Prepare
     })
 }
 
-fn table_text(columns: &[(String, usize)], rows: &[Vec<String>]) -> String {
+pub(crate) fn table_text(columns: &[(String, usize)], rows: &[Vec<String>]) -> String {
     let names: Vec<&str> = columns.iter().map(|(name, _)| name.as_str()).collect();
     let mut text = names.join(FIELD_SEP);
     text.push_str(ROW_SEP);
@@ -494,7 +495,7 @@ fn grid_rows(grid: GridView<'_>, updates: &[RowUpdate]) -> Result<GridBuild, Sav
     })
 }
 
-fn save_columns(grid: GridView<'_>) -> Vec<(String, usize)> {
+pub(crate) fn save_columns(grid: GridView<'_>) -> Vec<(String, usize)> {
     let mut columns = Vec::new();
     for (index, header) in grid.headers.iter().enumerate() {
         if header.get("cansave") != Some(&Value::Bool(true)) {
@@ -543,14 +544,14 @@ fn header_options(header: &Value) -> Option<Vec<String>> {
     (!values.is_empty()).then_some(values)
 }
 
-fn row_values(cells: &[Value], columns: &[(String, usize)]) -> Vec<String> {
+pub(crate) fn row_values(cells: &[Value], columns: &[(String, usize)]) -> Vec<String> {
     columns
         .iter()
         .map(|(_, index)| cell_text(cells.get(*index)))
         .collect()
 }
 
-fn plain_rows(grid: GridView<'_>, columns: &[(String, usize)]) -> Vec<Vec<String>> {
+pub(crate) fn plain_rows(grid: GridView<'_>, columns: &[(String, usize)]) -> Vec<Vec<String>> {
     grid.rows
         .iter()
         .filter_map(Value::as_array)
@@ -559,13 +560,13 @@ fn plain_rows(grid: GridView<'_>, columns: &[(String, usize)]) -> Vec<Vec<String
 }
 
 #[derive(Clone, Copy)]
-struct GridView<'a> {
-    headers: &'a [Value],
-    rows: &'a [Value],
+pub(crate) struct GridView<'a> {
+    pub(crate) headers: &'a [Value],
+    pub(crate) rows: &'a [Value],
 }
 
 /// 按 listview 的 id 找表格：页面里 addresslist / ShipAddressList / contractlist 各有自己的网格。
-fn find_grid_by_id<'a>(value: &'a Value, id: &str) -> Option<GridView<'a>> {
+pub(crate) fn find_grid_by_id<'a>(value: &'a Value, id: &str) -> Option<GridView<'a>> {
     if let Some(object) = value.as_object() {
         if object.get("id").and_then(Value::as_str) == Some(id) {
             if let (Some(headers), Some(rows)) = (
@@ -593,7 +594,7 @@ fn find_grid_by_id<'a>(value: &'a Value, id: &str) -> Option<GridView<'a>> {
 }
 
 /// 页面上的自定义表格字段（uitype=listview），含合同明细与地址列表。
-fn listview_ids(root: &Value) -> Vec<String> {
+pub(crate) fn listview_ids(root: &Value) -> Vec<String> {
     let mut ids = Vec::new();
     if let Some(groups) = root.get("groups").and_then(Value::as_array) {
         for group in groups {
@@ -624,7 +625,7 @@ fn collect_listview_ids(fields: &[Value], out: &mut Vec<String>) {
     }
 }
 
-fn collect_header_fields(root: &Value) -> Result<Vec<(String, String)>> {
+pub(crate) fn collect_header_fields(root: &Value) -> Result<Vec<(String, String)>> {
     let groups = root
         .get("groups")
         .and_then(Value::as_array)
@@ -669,7 +670,7 @@ fn collect_leaf_fields(fields: &[Value], out: &mut Vec<(String, String)>) {
 }
 
 /// 页面单元格 → 表单文本：__json 包装取 fieldvalue，空则回落到选项首值。
-fn cell_text(value: Option<&Value>) -> String {
+pub(crate) fn cell_text(value: Option<&Value>) -> String {
     match value {
         None | Some(Value::Null) => String::new(),
         Some(Value::String(text)) => match text.strip_prefix("__json:") {
@@ -684,7 +685,7 @@ fn cell_text(value: Option<&Value>) -> String {
     }
 }
 
-fn json_field_value(value: &Value) -> String {
+pub(crate) fn json_field_value(value: &Value) -> String {
     if let Some(text) = value.get("fieldvalue").and_then(option_text) {
         if !text.is_empty() {
             return text;
@@ -696,7 +697,7 @@ fn json_field_value(value: &Value) -> String {
         .unwrap_or_default()
 }
 
-fn option_text(value: &Value) -> Option<String> {
+pub(crate) fn option_text(value: &Value) -> Option<String> {
     match value {
         Value::String(text) => Some(text.clone()),
         Value::Number(number) => Some(number.to_string()),
@@ -705,7 +706,7 @@ fn option_text(value: &Value) -> Option<String> {
     }
 }
 
-enum SaveOutcome {
+pub(crate) enum SaveOutcome {
     Saved,
     Duplicate,
     /// 智邦页面抛出的临时错误（例如明细临时表关联异常），重取页面后可能成功。
@@ -713,7 +714,7 @@ enum SaveOutcome {
     Rejected(String),
 }
 
-fn classify_save(body: &str) -> SaveOutcome {
+pub(crate) fn classify_save(body: &str) -> SaveOutcome {
     if body.contains("保存成功") || body.contains("ContractSimpleList.ashx") {
         return SaveOutcome::Saved;
     }
@@ -735,7 +736,7 @@ fn classify_save(body: &str) -> SaveOutcome {
     ))
 }
 
-fn extract_pop_message(body: &str) -> Option<String> {
+pub(crate) fn extract_pop_message(body: &str) -> Option<String> {
     let marker = "PopMessage(\"";
     let index = body.find(marker)?;
     let rest = &body[index + marker.len()..];
@@ -744,7 +745,7 @@ fn extract_pop_message(body: &str) -> Option<String> {
 }
 
 /// 从智邦 SystemErrorSign 页面里取出 "Message" 文本。
-fn extract_json_message(body: &str) -> Option<String> {
+pub(crate) fn extract_json_message(body: &str) -> Option<String> {
     let marker = "\"Message\":\"";
     let index = body.find(marker)?;
     let mut out = String::new();
@@ -768,7 +769,7 @@ fn extract_json_message(body: &str) -> Option<String> {
     None
 }
 
-fn truncate(text: &str, limit: usize) -> String {
+pub(crate) fn truncate(text: &str, limit: usize) -> String {
     text.chars().take(limit).collect()
 }
 

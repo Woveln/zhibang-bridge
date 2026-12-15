@@ -19,6 +19,7 @@ use crate::fields::FieldOptions;
 use crate::logistics::Logistics;
 use crate::schemes::{Lookup, Syncer};
 use crate::session::SessionManager;
+use crate::shipping::{self, SetShippingRequest};
 use crate::upstream::Upstream;
 use crate::Config;
 
@@ -48,6 +49,14 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route(
             "/v1/contracts/{ord}/detail-fields",
             post(contract_detail_fields),
+        )
+        .route(
+            "/v1/customers/{customer_id}/shipping-addresses",
+            get(customer_shipping_addresses),
+        )
+        .route(
+            "/v1/contracts/{ord}/shipping-address",
+            get(get_contract_shipping_address).put(set_contract_shipping_address),
         )
         // 自定义字段下拉选项：读只读的合同添加页，绝不用合同修改页。
         .route("/v1/fields/{dbname}/options", get(field_options))
@@ -120,6 +129,12 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
         },
         "contract_save": {
             "configured": state.save_session.is_some(),
+        },
+        "features": {
+            "shipping_addresses": {
+                "read_enabled": state.cfg.shipping_customer_list_read_enabled(),
+                "write_enabled": state.cfg.shipping_write_available(),
+            }
         }
     }))
 }
@@ -486,6 +501,84 @@ async fn contract_detail_fields(
     Ok(Json(json!({ "ok": true, "report": report })))
 }
 
+/// 路径里的客户/合同 ID：只接受规范的十进制正整数（不含前导零）。
+fn path_positive_id(name: &str, raw: &str) -> ApiResult<u64> {
+    if raw.is_empty()
+        || (raw.len() > 1 && raw.starts_with('0'))
+        || !raw.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Err(ApiError::bad(format!(
+            "{name} 必须是规范的十进制正整数（不含前导零）：{raw}"
+        )));
+    }
+    let value = raw
+        .parse::<u64>()
+        .map_err(|_| ApiError::bad(format!("{name} 超出 u64 范围：{raw}")))?;
+    if value == 0 {
+        return Err(ApiError::unprocessable(format!("{name} 必须是正整数")));
+    }
+    Ok(value)
+}
+
+/// 客户收货地址列表：GET /v1/customers/{customer_id}/shipping-addresses
+async fn customer_shipping_addresses(
+    State(state): State<Arc<AppState>>,
+    Path(customer_id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let customer_id = path_positive_id("customer_id", &customer_id)?;
+    let reply = shipping::list_customer_addresses(&state.cfg, &state.upstream, customer_id).await?;
+    Ok(Json(json!({
+        "ok": true,
+        "customer_id": reply.customer_id,
+        "addresses": reply.addresses,
+    })))
+}
+
+/// 合同当前收货地址：GET /v1/contracts/{ord}/shipping-address
+async fn get_contract_shipping_address(
+    State(state): State<Arc<AppState>>,
+    Path(ord): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let ord = path_positive_id("ord", &ord)?;
+    let reply = shipping::get_contract_shipping_address(
+        &state.cfg,
+        &state.upstream,
+        state.save_session.as_ref(),
+        ord,
+    )
+    .await?;
+    Ok(Json(json!({
+        "ok": true,
+        "ord": reply.ord,
+        "customer_id": reply.customer_id,
+        "shipping_address": reply.shipping_address,
+    })))
+}
+
+/// 设置合同收货地址：PUT /v1/contracts/{ord}/shipping-address
+async fn set_contract_shipping_address(
+    State(state): State<Arc<AppState>>,
+    Path(ord): Path<String>,
+    payload: Result<Json<SetShippingRequest>, JsonRejection>,
+) -> ApiResult<Json<Value>> {
+    let Json(request) = payload.map_err(|rejection| ApiError::bad(rejection.body_text()))?;
+    let ord = path_positive_id("ord", &ord)?;
+    let reply = shipping::set_contract_shipping_address(
+        &state.cfg,
+        &state.upstream,
+        state.save_session.as_ref(),
+        ord,
+        request,
+    )
+    .await?;
+    Ok(Json(json!({
+        "ok": true,
+        "ord": reply.ord,
+        "customer_id": reply.customer_id,
+        "shipping_address": reply.shipping_address,
+    })))
+}
+
 #[derive(serde::Deserialize)]
 struct FieldOptionsQuery {
     /// `refresh=1` 绕过 TTL 强制抓取一次；其它值按 false 处理。
@@ -625,6 +718,9 @@ pub fn route_list() -> Vec<(&'static str, &'static str)> {
         ("GET", "/v1/price-schemes/{id}"),
         ("POST", "/v1/price-schemes/refresh"),
         ("POST", "/v1/contracts/{ord}/detail-fields"),
+        ("GET", "/v1/customers/{customer_id}/shipping-addresses"),
+        ("GET", "/v1/contracts/{ord}/shipping-address"),
+        ("PUT", "/v1/contracts/{ord}/shipping-address"),
         ("GET", "/v1/fields/{dbname}/options?refresh=1"),
         ("GET", "/v1/logistics-companies?refresh=1&enabled_only=1"),
         ("ANY", "/v1/openapi/{path}"),
@@ -766,7 +862,11 @@ mod tests {
     }
 
     async fn gateway_url(base_url: &str) -> String {
-        let cfg = Arc::new(Config::for_test(base_url));
+        gateway_url_with_cfg(Config::for_test(base_url)).await
+    }
+
+    async fn gateway_url_with_cfg(cfg: Config) -> String {
+        let cfg = Arc::new(cfg);
         let http = reqwest::Client::new();
         let save_session = Arc::new(crate::session::SessionManager::with_credentials(
             cfg.clone(),
@@ -1335,5 +1435,388 @@ mod tests {
                 .contains("recordcount"),
             "{body}"
         );
+    }
+    // ---- 收货地址路由层测试：本地 HTTP + 假上游，验证 JSON 类型/001/healthz/脱敏样例 ----
+
+    async fn fake_shipping_upstream() -> (
+        String,
+        Arc<std::sync::Mutex<Option<Vec<String>>>>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+
+        use axum::extract::State as AxumState;
+        use axum::http::header::SET_COOKIE;
+        use axum::response::IntoResponse;
+        use axum::routing::{get, post};
+
+        type Shared = (Arc<Mutex<Option<Vec<String>>>>, Arc<AtomicUsize>);
+
+        async fn login() -> impl IntoResponse {
+            r#"{"result":0,"message":"0123456789abcdef"}"#
+        }
+        async fn checkin() -> impl IntoResponse {
+            ([(SET_COOKIE, "ZBCCSN=test-cookie; Path=/")], "登录成功")
+        }
+        async fn address_page() -> impl IntoResponse {
+            let page = serde_json::json!({
+                "listview": {
+                    "id": "MainList",
+                    "viewstate": "GZ$test-address-list",
+                    "headers": [],
+                    "rows": []
+                }
+            });
+            format!("<html><script>window.PageInitParams[0]={page};</script></html>")
+        }
+        async fn address_list() -> impl IntoResponse {
+            axum::Json(serde_json::json!({
+                "headers": [
+                    {"dbname": "id", "title": "id"},
+                    {"dbname": "receiver", "title": "收货人姓名"},
+                    {"dbname": "mobile", "title": "手机"},
+                    {"dbname": "tel", "title": "电话"},
+                    {"dbname": "addr", "title": "地址"},
+                    {"dbname": "zip", "title": "邮编"},
+                    {"dbname": "customerId", "title": "关联客户"},
+                    {"dbname": "supplierId", "title": "关联供应商"},
+                    {"dbname": "memo", "title": "备注"}
+                ],
+                "rows": [
+                    ["row-1", "张三", "13800000000", "", "示例路 1 号", "310000", 7, null, "样例备注"],
+                    ["row-2", "李四", "13900000000", null, "示例路 2 号", null, 8, null, ""],
+                    ["row-3", "供应商联系人", "13700000000", null, "示例路 3 号", null, null, 9, ""]
+                ],
+                "page": {"recordcount": 3, "pagesize": 500, "pageindex": 1, "pagecount": 1}
+            }))
+        }
+        async fn contract_page(AxumState((state, _)): AxumState<Shared>) -> impl IntoResponse {
+            let cells = state
+                .lock()
+                .expect("测试锁未中毒")
+                .clone()
+                .unwrap_or_else(|| vec!["".to_string(); 6]);
+            let page = serde_json::json!({
+                "uistate": "modify",
+                "uistatetext": "修改",
+                "savetimestamp": "TS1",
+                "groups": [{"fields": [
+                    {"dbname": "company", "title": "关联客户", "value": "7"},
+                    {"dbname": "approval", "title": "审批状态", "value": "未审核"},
+                    {"dbname": "remark", "title": "备注", "value": "保留的表头备注"},
+                    {"dbname": "addresslist", "uitype": "listview"},
+                    {"dbname": "contractlist", "uitype": "listview"}
+                ]}],
+                "layers": [{"children": [
+                    {
+                        "id": "addresslist",
+                        "headers": [
+                            {"dbname": "receiver", "title": "收件人姓名", "cansave": true},
+                            {"dbname": "mobile", "title": "收件人手机", "cansave": true},
+                            {"dbname": "tel", "title": "收件人电话", "cansave": true},
+                            {"dbname": "addr", "title": "收件人地址", "cansave": true},
+                            {"dbname": "zip", "title": "邮编", "cansave": true},
+                            {"dbname": "memo", "title": "备注", "cansave": true}
+                        ],
+                        "rows": [cells]
+                    },
+                    {
+                        "id": "contractlist",
+                        "headers": [{"dbname": "id", "cansave": true}, {"dbname": "num1", "cansave": true}],
+                        "rows": [["64", "2"]]
+                    }
+                ]}]
+            });
+            format!("<html><script>window.PageInitParams[0]={page};</script></html>")
+        }
+        async fn save_contract(
+            AxumState((state, saves)): AxumState<Shared>,
+            body: String,
+        ) -> impl IntoResponse {
+            saves.fetch_add(1, Ordering::SeqCst);
+            let table = form_field(&body, "b_f_sv_addresslist").unwrap_or_default();
+            let (names, rows) = table
+                .split_once("\u{2}\u{4}")
+                .unwrap_or((table.as_str(), ""));
+            let names: Vec<&str> = names.split("\u{1}\u{3}").collect();
+            let values: Vec<&str> = rows.split("\u{1}\u{3}").collect();
+            let mut cells = vec![String::new(); names.len()];
+            for (index, _name) in names.iter().enumerate() {
+                if let Some(value) = values.get(index) {
+                    cells[index] = value.to_string();
+                }
+            }
+            let _ = name_index(&names, "receiver");
+            *state.lock().expect("测试锁未中毒") = Some(cells);
+            "保存成功"
+        }
+        fn name_index(names: &[&str], needle: &str) -> Option<usize> {
+            names.iter().position(|name| *name == needle)
+        }
+
+        let address_state = Arc::new(Mutex::new(None));
+        let saves = Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route("/sysn/view/init/login.ashx", post(login))
+            .route("/SYSA/checkin2.asp", post(checkin))
+            .route(
+                shipping::CUSTOMER_ADDRESSES_PATH,
+                get(address_page).post(address_list),
+            )
+            .route(
+                "/SYSN/view/sales/contract/contract.ashx",
+                get(contract_page).post(save_contract),
+            )
+            .with_state((address_state.clone(), saves.clone()));
+        let base = serve(app).await;
+        (base, address_state, saves)
+    }
+
+    async fn shipping_gateway(base_url: &str, simulator: bool, write: bool) -> String {
+        let mut cfg = Config::for_test(base_url);
+        if simulator {
+            cfg.enable_shipping_simulator();
+        } else {
+            cfg.shipping_addresses_enabled = true;
+        }
+        cfg.shipping_write_enabled = write;
+        gateway_url_with_cfg(cfg).await
+    }
+
+    #[tokio::test]
+    async fn route_shipping_healthz_and_json_types_and_001() {
+        let (upstream, _state, saves) = fake_shipping_upstream().await;
+        let gateway = shipping_gateway(&upstream, true, true).await;
+        let client = reqwest::Client::new();
+
+        // healthz 必须实际输出 features.shipping_addresses.read_enabled/write_enabled。
+        let health: Value = client
+            .get(format!("{gateway}/healthz"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            health["features"]["shipping_addresses"]["read_enabled"],
+            true
+        );
+        assert_eq!(
+            health["features"]["shipping_addresses"]["write_enabled"],
+            true
+        );
+
+        // 默认关闭：healthz 两项均 false，新接口 fail-closed（不访问上游）。
+        let default_gateway = gateway_url(&upstream).await;
+        let health: Value = client
+            .get(format!("{default_gateway}/healthz"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            health["features"]["shipping_addresses"]["read_enabled"],
+            false
+        );
+        assert_eq!(
+            health["features"]["shipping_addresses"]["write_enabled"],
+            false
+        );
+        for path in [
+            "/v1/customers/7/shipping-addresses",
+            "/v1/contracts/48/shipping-address",
+        ] {
+            let response = client
+                .get(format!("{default_gateway}{path}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                reqwest::StatusCode::INTERNAL_SERVER_ERROR
+            );
+            let body: Value = response.json().await.unwrap();
+            assert_eq!(body["error"]["code"], "config_error", "{path}: {body}");
+        }
+
+        // 仅环境读开关（非模拟器）：read_enabled 可为 true，但合同 GET 仍被模拟器门槛
+        // 拒绝为 500 config_error；write_enabled 恒 false。
+        let real_like = shipping_gateway(&upstream, false, true).await;
+        let health: Value = client
+            .get(format!("{real_like}/healthz"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            health["features"]["shipping_addresses"]["read_enabled"],
+            true
+        );
+        assert_eq!(
+            health["features"]["shipping_addresses"]["write_enabled"],
+            false
+        );
+        let response = client
+            .get(format!("{real_like}/v1/contracts/48/shipping-address"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR
+        );
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "config_error");
+
+        // 列表 GET：customer_id 是 JSON 数字；addresses 含脱敏样例字段；过滤供应商行。
+        let (status, list) = {
+            let response = client
+                .get(format!("{gateway}/v1/customers/7/shipping-addresses"))
+                .send()
+                .await
+                .unwrap();
+            let status = response.status();
+            (status, response.json::<Value>().await.unwrap())
+        };
+        assert_eq!(status, reqwest::StatusCode::OK, "{list}");
+        assert!(list["ok"].as_bool().unwrap());
+        assert!(list["customer_id"].is_u64(), "{list}");
+        assert_eq!(list["customer_id"], 7);
+        assert_eq!(list["addresses"].as_array().unwrap().len(), 1);
+        let address = &list["addresses"][0];
+        assert!(address["address_id"].as_str().unwrap().starts_with("sa_"));
+        assert!(address["address_version"]
+            .as_str()
+            .unwrap()
+            .starts_with("v1_"));
+        assert!(address["is_default"].is_null());
+        assert_eq!(address["recipient"], "张三");
+        assert_eq!(address["mobile"], "13800000000");
+        assert_eq!(address["postal_code"], "310000");
+
+        // GET 合同地址：ord/customer_id 是 JSON 数字，空地址为 null。
+        let (status, contract) = {
+            let response = client
+                .get(format!("{gateway}/v1/contracts/48/shipping-address"))
+                .send()
+                .await
+                .unwrap();
+            let status = response.status();
+            (status, response.json::<Value>().await.unwrap())
+        };
+        assert_eq!(status, reqwest::StatusCode::OK, "{contract}");
+        assert!(contract["ord"].is_u64(), "{contract}");
+        assert!(contract["customer_id"].is_u64(), "{contract}");
+        assert_eq!(contract["ord"], 48);
+        assert!(contract["shipping_address"].is_null());
+
+        // 路径 001：拒绝（非规范数字），不当作 1。
+        for path in [
+            "/v1/customers/001/shipping-addresses",
+            "/v1/contracts/001/shipping-address",
+        ] {
+            let response = client.get(format!("{gateway}{path}")).send().await.unwrap();
+            assert_eq!(
+                response.status(),
+                reqwest::StatusCode::BAD_REQUEST,
+                "{path}"
+            );
+            let body: Value = response.json().await.unwrap();
+            assert_eq!(body["error"]["code"], "bad_request");
+        }
+        // 路径 0 -> 422 invalid。
+        let response = client
+            .get(format!("{gateway}/v1/customers/0/shipping-addresses"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "invalid");
+
+        // PUT body：customer_id 必须是 JSON 数字；字符串 "7"/"001" 被 serde 拒绝 400；
+        // 数字 0 是 422 invalid；未知字段 400。
+        let address_id = address["address_id"].as_str().unwrap().to_string();
+        let version = address["address_version"].as_str().unwrap().to_string();
+        for bad in [
+            serde_json::json!({"customer_id": "001", "address_id": address_id, "expected_address_version": version}),
+            serde_json::json!({"customer_id": "7", "address_id": address_id, "expected_address_version": version}),
+            serde_json::json!({"customer_id": 7, "address_id": address_id, "expected_address_version": version, "extra": 1}),
+        ] {
+            let response = client
+                .put(format!("{gateway}/v1/contracts/48/shipping-address"))
+                .json(&bad)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST, "{bad}");
+            let body: Value = response.json().await.unwrap();
+            assert_eq!(body["error"]["code"], "bad_request");
+        }
+        let response = client
+            .put(format!("{gateway}/v1/contracts/48/shipping-address"))
+            .json(&serde_json::json!({"customer_id": 0, "address_id": address_id, "expected_address_version": version}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "invalid");
+        // 以上非法请求都不得触发上游保存。
+        assert_eq!(saves.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 路径 001 的 PUT 同样 400。
+        let response = client
+            .put(format!("{gateway}/v1/contracts/001/shipping-address"))
+            .json(&serde_json::json!({"customer_id": 7, "address_id": address_id, "expected_address_version": version}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        // 成功 PUT：回读确认后返回数字 ord/customer_id 与非空快照。
+        let response = client
+            .put(format!("{gateway}/v1/contracts/48/shipping-address"))
+            .json(&serde_json::json!({"customer_id": 7, "address_id": address_id, "expected_address_version": version}))
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+        assert!(body["ord"].is_u64(), "{body}");
+        assert!(body["customer_id"].is_u64(), "{body}");
+        assert_eq!(body["shipping_address"]["recipient"], "张三");
+        assert!(body["shipping_address"].get("address_id").is_none());
+        assert_eq!(saves.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn route_shipping_real_write_is_hard_refused_without_upstream_calls() {
+        let (upstream, _state, saves) = fake_shipping_upstream().await;
+        let gateway = shipping_gateway(&upstream, false, true).await;
+        let client = reqwest::Client::new();
+        // 即使两个环境开关都打开、带合法 body，真实模式也在访问上游前 500 config_error。
+        let response = client
+            .put(format!("{gateway}/v1/contracts/48/shipping-address"))
+            .json(&serde_json::json!({
+                "customer_id": 7,
+                "address_id": format!("sa_{}", "A".repeat(43)),
+                "expected_address_version": format!("v1_{}", "B".repeat(43))
+            }))
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(status, reqwest::StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert_eq!(body["error"]["code"], "config_error");
+        assert_eq!(saves.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 }

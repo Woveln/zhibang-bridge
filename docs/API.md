@@ -41,7 +41,17 @@
 | `not_found` | 404 | 镜像里没有该方案 | 换成"按客户+商品+单位取价"，不要按 Id 猜 |
 | `field_not_found` | 404 | 字段在合同添加页不存在，或存在但没有 `source.options`（不是下拉） | 检查 `dbname`；不要按字段名猜下拉值 |
 | `upstream_error` | 502 | 智邦不可达、返回登录页、返回非 JSON | 可重试 1 次；持续失败查 [OPERATIONS.md](OPERATIONS.md#排障) |
-| `config_error` | 500 | 网关自身配置缺失：需要以网关身份访问智邦，但没配 `ZB_API_USER`/`ZB_API_PASSWORD`，调用方也没自带身份 | 按 `hint` 补齐网关 OpenAPI 账号后重启，或让调用方自带 `ZBAPI-Token`/`body.session` |
+| `config_error` | 500 | 网关自身配置缺失：需要以网关身份访问智邦，但没配 `ZB_API_USER`/`ZB_API_PASSWORD`，调用方也没自带身份；或收货地址能力/写入被配置或安全边界禁用 | 按 `hint` 补齐配置；收货地址写入在真实上游当前恒禁用，禁止绕过 |
+| `invalid` | 422 | 格式合法但语义无效（如路径/请求里的 `ord`、`customer_id` 为 0，地址/版本格式非法，来源地址全空） | 修正参数后由用户重新选择，不要重试写入 |
+| `address_changed` | 409 | 写前重读来源地址发现版本变化（含同 ID 修改任一收件字段） | 重新拉取地址列表并让用户重新选择，禁止自动刷新覆盖 |
+| `address_conflict` | 409 | 目标合同已有不同/部分/仅备注人工收货信息，或读后出现人工修改 | 不覆盖；先 GET 核对，由人工决定 |
+| `customer_mismatch` | 409 | 合同归属客户或地址归属与请求 `customer_id` 不一致 | 核对客户与地址，禁止写入 |
+| `state_conflict` | 409 | 合同不可编辑、已审批/审批状态未知、多行空白行、列不可安全保存等写前状态冲突 | 未提交写入；转人工处理，不自动反审/重审 |
+| `upstream_rejected` | 409 | 保存请求**已提交**后上游明确拒绝（`PopMessage` 文案脱敏） | 不能视为零提交；先 GET 对账，不要自动重发 |
+| `upstream_duplicate` | 409 | 保存请求**已提交**后上游提示重复提交，目标快照未确认 | 先 GET 对账，不要自动重发 |
+| `readback_mismatch` | 502 | 上游保存响应成功，但回读与目标快照不符 | 先 GET 对账，不要自动重发 |
+| `upstream_uncertain` | 502 | 保存请求**已提交**后连接异常/临时错误/无法识别响应且回读未确认 | 结果未知；先 GET 对账，禁止自动重发 |
+| `upstream_timeout` | 504 | 保存请求**已提交**超时且单次回读未确认目标快照 | 结果未知；先 GET 对账，禁止自动重发 |
 
 ### 1.3 鉴权
 
@@ -116,9 +126,22 @@ curl -s localhost:8099/healthz | jq
     "last_error": null
   },
   "contract_save": { "configured": true },
-  "forward_cache": { "enabled": false, "ttl_s": 0, "hits": 0, "misses": 0, "entries": 0 }
+  "forward_cache": { "enabled": false, "ttl_s": 0, "hits": 0, "misses": 0, "entries": 0 },
+  "features": {
+    "shipping_addresses": { "read_enabled": false, "write_enabled": false }
+  }
 }
 ```
+
+`features.shipping_addresses` 是纯新增能力探测字段：
+
+| 字段 | 语义 |
+| --- | --- |
+| `read_enabled` | 客户收货地址列表读取开关 `ZB_SHIPPING_ADDRESSES_ENABLED` 是否打开（默认 `false`）。注意合同收货地址 GET 还要求非真实上游的模拟器门槛，真实实例即使此字段为 `true`，合同 GET 仍返回 `500 config_error` |
+| `write_enabled` | 仅测试专用离线模拟器同时打开读取与写入开关时为 `true`；真实进程恒为 `false`，即使设置 `ZB_SHIPPING_ADDRESS_WRITE_ENABLED=1` 也不会变成 `true` |
+
+未包含 `features.shipping_addresses` 的旧版网关对收货地址接口返回 `500 config_error`；调用方应据此降级，
+不要把能力不可用当作「没有地址」。
 
 `session.phase` 取值：
 
@@ -449,6 +472,138 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
 
 注意：写入者审计是 `ZB_SAVE_USER` 这个 UI 账号，不是调用方的 OpenAPI 身份；主系统应在
 合同新增并回查成功后再调用本接口，失败时保留告警、提示人工在智邦合同详情补填。
+
+### 客户收货地址与合同收货地址（离线验证版，真实写入禁用）
+
+这组接口把客户多收货地址列表与合同收货地址设置收敛为显式契约。**当前仅完成离线模拟器与本地假上游
+验证**；证据边界、未验证项与隔离验收顺序见 [SHIPPING-ADDRESSES.md](SHIPPING-ADDRESSES.md)。
+不猜造字段、不用档案地址兜底、不整单覆盖无关字段、不自动反审/重审、不自动重发写请求。
+
+配置与能力：
+
+| 环境变量 | 默认 | 作用 |
+| --- | --- | --- |
+| `ZB_SHIPPING_ADDRESSES_ENABLED` | 关 | 客户地址列表读取开关；合同 GET 还需离线模拟器门槛（真实进程恒禁用） |
+| `ZB_SHIPPING_ADDRESS_WRITE_ENABLED` | 关 | 写入开关；真实进程因未验证可靠锁/条件更新而硬拒绝，仅离线模拟器可写入 |
+
+- `GET /healthz` 的 `features.shipping_addresses.read_enabled` / `write_enabled` 表示能力状态，
+  默认均为 `false`；真实进程 `write_enabled` 恒为 `false`，`PUT` 会在访问上游前返回
+  `500 config_error`，不会打开可能锁单的 `view=Modify`。
+- 所有路径的 `{customer_id}` / `{ord}` 必须是规范十进制正整数路径段：`0` 返回 `422 invalid`，
+  非数字或带前导零（如 `001`）返回 `400 bad_request`，不会被解释成 `1`。
+- 请求/响应 JSON 中 `ord`、`customer_id` 都是 `u64` **数字**（不是字符串）；`PUT` 请求体
+  `customer_id` 也必须是 JSON 数字，传 `"7"`/`"001"` 等字符串返回 `400 bad_request`，传 `0`
+  返回 `422 invalid`。
+
+#### GET /v1/customers/{customer_id}/shipping-addresses
+
+成功响应（字段键恒存在；空串/空白单元格归一为 `null`）：
+
+```json
+{
+  "ok": true,
+  "customer_id": 7,
+  "addresses": [
+    {
+      "address_id": "sa_...",
+      "address_version": "v1_...",
+      "is_default": null,
+      "recipient": "张三",
+      "mobile": "13800000000",
+      "phone": null,
+      "address": "示例路 1 号",
+      "postal_code": "310000"
+    }
+  ]
+}
+```
+
+- `address_id` 是稳定不透明字符串（`sa_` + 43 位 base64url 哈希），绑定客户与上游行主键；客户端
+  只保存/回传，不解析。测试样本里的行主键是合成值，**不是**已实证的真实客户地址主键。
+- `address_version` 是 `v1_` + 43 位哈希，绑定客户、`address_id`、全部收件字段与 `is_default`；
+  同一地址 ID 任一收件字段变化都会换版本；不包含可逆 PII。
+- `is_default` 当前恒为 `null`（没有默认标记证据）。
+- 只返回关联客户等于 `customer_id` 的行；关联供应商或无关联客户的行不进入列表。
+- 客户不存在与客户没有地址当前不可区分，都会返回 200 空数组（未验限制，调用方不要把空数组当
+  客户存在证明）。
+- 缺表头/重复标题列/缺行主键/重复行主键/跨页列变化/分页不全/未知关联客户结构/页面结构变化均返回
+  `502 upstream_error`，绝不返回空数组或残缺列表。
+
+#### GET /v1/contracts/{ord}/shipping-address
+
+```json
+{ "ok": true, "ord": 48, "customer_id": 7, "shipping_address": null }
+```
+
+或：
+
+```json
+{
+  "ok": true,
+  "ord": 48,
+  "customer_id": 7,
+  "shipping_address": {
+    "recipient": "张三",
+    "mobile": "13800000000",
+    "phone": null,
+    "address": "示例路 1 号",
+    "postal_code": "310000"
+  }
+}
+```
+
+- 没有收货信息时 `shipping_address` 为 `null`；存在无法识别/多行内容时返回 `502 upstream_error`，
+  不把未知结构当 `null` 或空值。
+- 快照不含 `address_id`/`address_version`；不猜未持久化的 ID。
+- 合同不存在返回 `404 not_found`；真实进程因合同页读取门槛返回 `500 config_error`。
+
+#### PUT /v1/contracts/{ord}/shipping-address
+
+请求体必须且只能包含以下三字段：
+
+```json
+{
+  "customer_id": 7,
+  "address_id": "sa_...",
+  "expected_address_version": "v1_..."
+}
+```
+
+成功响应形状同 GET（返回回读确认的非空快照，调用方不必再 GET）：
+
+```json
+{
+  "ok": true,
+  "ord": 48,
+  "customer_id": 7,
+  "shipping_address": {
+    "recipient": "张三",
+    "mobile": "13800000000",
+    "phone": null,
+    "address": "示例路 1 号",
+    "postal_code": "310000"
+  }
+}
+```
+
+语义与顺序：
+
+1. 写前重新读取来源客户地址列表：找不到返回 `404 not_found`；地址属于其他客户返回
+   `409 customer_mismatch`；`expected_address_version` 与当前不一致（包括同 ID 改任一字段）返回
+   `409 address_changed`；来源地址全空返回 `422 invalid`。此阶段不打开合同修改页。
+2. 读取/复读目标合同并做写前检查：目标已有**完全相同**快照且无备注/未知非空列时，零提交幂等返回
+   `200`；不同/部分人工收货信息或仅备注 -> `409 address_conflict`；合同客户不符 ->
+   `409 customer_mismatch`；不可编辑、多行空白行、收货列不可安全保存、已审批（`通过`/`审批通过`/
+   `已审核`/`已审批`）或审批状态无法唯一解析为 `未审核`/`无需审批` -> `409 state_conflict`；
+   未知/多行内容 -> `502 upstream_error`。这些均发生在提交前，不写任何数据；不调用反审/重审。
+3. 提交时只重建表单里的收货地址网格目标列，保留其它表头字段、明细网格与无关字段；不触碰财审/返利。
+4. 提交后：回读确认目标快照 -> `200`（包含提交超时但上游实际已生效的情形）；保存成功但回读不符 ->
+   `502 readback_mismatch`；上游明确拒绝 -> `409 upstream_rejected`；重复提交提示 ->
+   `409 upstream_duplicate`；临时错误/未知响应 -> `502 upstream_uncertain`；超时且回读未确认 ->
+   `504 upstream_timeout`。提交后的异常/否定不代表零提交，`error.hint` 提示先 GET 对账、
+   禁止自动重发；网关自身也不会盲重发写请求。
+5. 操作时序：销售端先用 OpenAPI 创建合同；未选地址时完全跳过本接口（不填默认、不清空、不回退档案
+   地址）；用户选了地址才对新建合同调用 PUT，超时后只 GET 对账。
 
 ### GET /v1/fields/{dbname}/options
 

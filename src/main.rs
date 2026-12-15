@@ -12,6 +12,7 @@ mod logistics;
 mod routes;
 mod schemes;
 mod session;
+mod shipping;
 mod singleflight;
 mod upstream;
 

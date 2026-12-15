@@ -23,5 +23,6 @@ anyhow = "1"
 thiserror = "2"
 chrono = { version = "0.4", features = ["serde"] }
 percent-encoding = "2"
+sha2 = "0.10"
 
 [workspace]

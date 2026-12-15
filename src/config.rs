@@ -38,6 +38,14 @@ pub struct Config {
     pub field_options_ttl: Duration,
     /// 物流公司列表（设置物流公司页 + ?jax=zb 回调）缓存 TTL，0 表示每次重新抓取
     pub logistics_ttl: Duration,
+    /// 客户收货地址列表读取（手册「收货信息管理」页）开关：默认关闭。
+    /// 页面结构与字段映射尚未在隔离实例验证，只有隔离验收时才允许打开。
+    pub shipping_addresses_enabled: bool,
+    /// 收货地址写入开关：默认关闭；仅在离线模拟器（测试）中生效，
+    /// 真实上游整单写入因未验证锁/条件更新而被代码硬拒绝。
+    pub shipping_write_enabled: bool,
+    /// 离线模拟模式：生产入口永远为 false（不读环境变量），仅测试构造可打开。
+    shipping_simulator: bool,
     /// 参与缓存的路径前缀（逗号分隔）
     pub forward_cache_paths: Vec<String>,
     /// 调用方鉴权令牌；为空表示不校验（仅建议在回环监听时使用）
@@ -80,6 +88,13 @@ fn seconds(name: &str, default: u64) -> Duration {
     Duration::from_secs(var(name).and_then(|v| v.parse().ok()).unwrap_or(default))
 }
 
+fn flag(name: &str) -> bool {
+    var(name).is_some_and(|v| {
+        let value = v.trim();
+        value == "1" || value.eq_ignore_ascii_case("true")
+    })
+}
+
 impl Config {
     pub fn from_env() -> Result<Self> {
         let base_url = required("ZB_BASE_URL")?.trim_end_matches('/').to_string();
@@ -120,6 +135,9 @@ impl Config {
             forward_cache_ttl: seconds("ZB_FORWARD_CACHE_SECONDS", 0),
             field_options_ttl: seconds("ZB_FIELD_OPTIONS_TTL_SECONDS", 300),
             logistics_ttl: seconds("ZB_LOGISTICS_TTL_SECONDS", 300),
+            shipping_addresses_enabled: flag("ZB_SHIPPING_ADDRESSES_ENABLED"),
+            shipping_write_enabled: flag("ZB_SHIPPING_ADDRESS_WRITE_ENABLED"),
+            shipping_simulator: false,
             forward_cache_paths: var("ZB_FORWARD_CACHE_PATHS")
                 .unwrap_or_else(|| "/webapi/v3/".into())
                 .split(',')
@@ -168,6 +186,34 @@ impl Config {
         self.api_credentials().is_ok()
     }
 
+    /// 客户收货地址列表读取是否可用（离线模拟或显式打开的隔离读）。
+    pub fn shipping_customer_list_read_enabled(&self) -> bool {
+        self.shipping_addresses_enabled
+    }
+
+    /// 合同收货地址 GET：真实上游只有可能锁单的 view=Modify 依据，未验证非锁单只读路径前
+    /// 一律禁用；离线模拟器里才开放。
+    pub fn shipping_contract_read_enabled(&self) -> bool {
+        self.shipping_simulator && self.shipping_addresses_enabled
+    }
+
+    /// 合同收货地址 PUT：真实上游缺少可靠锁/条件更新依据，即使打开环境开关也硬拒绝；
+    /// 只有离线模拟器才可能为 true。
+    pub fn shipping_write_available(&self) -> bool {
+        self.shipping_simulator && self.shipping_addresses_enabled && self.shipping_write_enabled
+    }
+
+    pub fn shipping_simulator(&self) -> bool {
+        self.shipping_simulator
+    }
+
+    /// 测试构造：打开离线模拟器（生产代码不读环境变量，无法打开）。
+    #[cfg(test)]
+    pub(crate) fn enable_shipping_simulator(&mut self) {
+        self.shipping_simulator = true;
+        self.shipping_addresses_enabled = true;
+    }
+
     /// 合同明细写入账号；未配置时为 None（写入路由返回配置错误）。
     pub fn save_credentials(&self) -> Option<(&str, &str)> {
         match (&self.save_user, &self.save_password) {
@@ -196,6 +242,9 @@ impl Config {
             forward_cache_ttl: Duration::from_secs(0),
             field_options_ttl: Duration::from_secs(300),
             logistics_ttl: Duration::from_secs(300),
+            shipping_addresses_enabled: false,
+            shipping_write_enabled: false,
+            shipping_simulator: false,
             forward_cache_paths: vec!["/webapi/v3/".into()],
             access_token: None,
             api_token_ttl: Duration::from_secs(1800),
