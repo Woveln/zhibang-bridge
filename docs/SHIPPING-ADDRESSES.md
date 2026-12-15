@@ -3,7 +3,7 @@
 本文件说明 `GET /v1/customers/{customer_id}/shipping-addresses`、
 `GET /v1/contracts/{ord}/shipping-address` 与 `PUT /v1/contracts/{ord}/shipping-address`
 的**当前实现边界**。对外字段与错误码契约以 [API.md](API.md) 为准；本文记录哪些结论有证据、
-哪些仍是未验项，以及为什么真实上游写入默认被硬拒绝。
+哪些仍是未验项，以及为什么真实进程的收货地址读取/写入默认被硬拒绝。
 
 ## 1. 当前状态（重要）
 
@@ -26,10 +26,11 @@
   - `GET /v1/contracts/{ord}/shipping-address` 代码使用 `ContractDetails.ashx?ord=...`，但
     真实页面仍返回 `uistate=modify` 且 `control.lockwatch=true`，加锁语义、释放方式与已填
     地址快照结构均未证实；真实进程同样恒返回 `500 config_error`，只允许离线模拟器。
-  - `GET /v1/customers/{id}/shipping-addresses` 由 `ZB_SHIPPING_ADDRESSES_ENABLED` 显式打开
-    （默认关闭）。打开后只做只读页面 GET + 列表回调 POST；但回调结构与字段映射尚未在生产
-    实证，解析不符会返回 `502 upstream_error`，不会用空数组冒充成功。未完成第 5 节前不应
-    在生产打开。
+  - `GET /v1/customers/{id}/shipping-addresses` 同样只可能在测试专用离线模拟器里执行；真实
+    进程即使设置 `ZB_SHIPPING_ADDRESSES_ENABLED=1` 也在访问上游前返回 `500 config_error`。
+    原因是列表页/回调没有客户列，网关无法从响应独立复核每条地址的客户归属；`company` 请求
+    参数是否严格按客户服务端过滤尚未验证，不能仅凭该参数向调用方返回无法确认归属的地址。
+    离线模拟器仍可验证列表解析（列表回调结构与字段映射亦尚未在生产实证，解析不符会显式报错）。
 
 ## 2. 真实只读证据（2026-12-16 抽查，脱敏记录）
 
@@ -50,6 +51,11 @@
 的另一套页面（标题「收货信息管理」，列为收货人/手机/电话/地址/关联客户/关联供应商/备注），
 **不是**合同添加页 `addresslist` 的客户选址来源，代码已不使用该页。
 
+**跨客户隔离风险**：列表页已观测的表头没有关联客户/供应商列；因此“返回的每行属于哪个客户”
+无法由响应本身复核，只能信任请求里的 `company={customer_id}` 被上游严格过滤。在该过滤行为
+通过多客户样本验证前，代码把真实进程的列表读取也列为未证实能力硬禁用（`GET` 直接
+`500 config_error`，不访问上游、不返回地址），而不是只靠默认关闭或解析报错兜底。
+
 ## 3. 未验证项（不得当成已证实）
 
 1. `sendaddresslist.ashx?company={id}&jax=zb` 列表回调的真实协议与结构：请求方法/POST 表单字段、
@@ -60,7 +66,8 @@
    类型为何均未验；`is_default` 对外保持 `null`。
 3. 客户归属过滤：列表响应没有客户/供应商列；`company` 参数是否严格服务端过滤、跨客户是否
    绝对隔离，尚未用两个客户样本交叉验证。不能凭客户名或本地哈希声称归属已证实；写入前仍
-   核对合同页 `Company` 与请求 `customer_id`。
+   核对合同页 `Company` 与请求 `customer_id`。**在过滤隔离性验证完成前，真实进程的列表读取
+   硬禁用（即使打开环境开关也不返回地址），仅离线模拟器可用。**
 4. 合同 `addresslist` 非空快照：目前只观察到空白行与 OpenAPI 的 `[]`；非空时
    `receiver` linkbox 的 `fieldvalue/links` 形态、`mobile/phone/AllAddress/zip` 是否带
    `__json` 包装、`addressId` 是否引用客户地址 `id`、`Areaid` 非零含义均未验。
@@ -220,16 +227,18 @@
 
 1. **管理员回传最小结构**：按第 4 节只采集结构与类型；比对当前解析器期望的 7 列
    （`id/receiver/mobile/phone/AllAddress/zip/DeliveryRemark`）与 `headers/rows/page`；
-   不一致时只按实测结构改代码与合成夹具，保持失败显式报错。
+   不一致时只按实测结构改代码与合成夹具，保持失败显式报错。**注意：结构核对通过也不自动
+   解除真实进程列表禁用**，还必须完成第 4 步的客户过滤隔离验证。
 2. **受控只读回调执行**：若运维提供可串行执行 `sendaddresslist.ashx?company={id}&jax=zb` 的
    受控只读方式（不另登录、不写、不锁），先以 `pagesize` 较小、`pageindex=1` 串行试一次，
    核对响应是否为 JSON、`headers/rows/page`、行主键类型、`__json`/空值形态与分页；
    确认登录计数/重登计数不变，不保留原文，只把脱敏结构写入文档与合成测试夹具。
 3. **空/分页/默认标记**：核对 `recordcount=0` 空列表形态、多页表头一致与行主键去重；
    若回调存在默认标记字段，再决定 `is_default` 是否从 `null` 升级并补测试；否则继续 `null`。
-4. **客户过滤与归属**：在管理员正常界面或隔离只读样本上确认 `company` 参数的服务端过滤；
-   不以客户名或哈希做归属证明。若无法确认隔离性，文档和接口继续注明归属依赖合同页 `Company`
-   与请求 `customer_id` 的比对，不扩大写入。
+4. **客户过滤与归属**：在管理员正常界面或隔离只读样本上确认 `company` 参数的服务端过滤，
+   并用两个客户样本交叉确认不会返回对方的行（只记录脱敏集合/计数结论，不输出行值）；
+   不以客户名或哈希做归属证明。若无法确认隔离性，真实进程列表读取继续硬禁用，文档和接口
+   继续注明归属依赖合同页 `Company` 与请求 `customer_id` 的比对，不扩大写入。
 5. **非空合同快照**：由协调者提供已生效、允许只读的合同样本，优先走无锁的 OpenAPI
    `sales/contract/detail` 或经确认不会加锁的只读通道；确认非空 `addresslist` 的单元格形态、
    `addressId` 与客户地址的关联以及空白哨兵。禁止为了取样本打开生产合同 Modify。
@@ -242,7 +251,11 @@
 
 ## 6. 已覆盖的离线语义（合成夹具）
 
-- 客户列表协议：先 GET `sendaddresslist.ashx?company={id}` 取列表状态，再 POST 同路径
+- 真实进程硬门禁：列表 GET、合同 GET/PUT 在生产二进制里都不开放；即使设置
+  `ZB_SHIPPING_ADDRESSES_ENABLED=1` / `ZB_SHIPPING_ADDRESS_WRITE_ENABLED=1`，也都在访问上游前
+  返回 `500 config_error`，`healthz.features.shipping_addresses.{read_enabled,write_enabled}`
+  恒为 `false`；只有测试专用离线模拟器可执行这些路径。
+- 客户列表协议（仅离线模拟器）：先 GET `sendaddresslist.ashx?company={id}` 取列表状态，再 POST 同路径
   `?company={id}&jax=zb` 取 JSON；表头按 `dbname` 精确查找
   `id/receiver/mobile/phone/AllAddress/zip/DeliveryRemark`，缺列/重复列/未知结构报错；
   逐页校验列数与完整表头顺序一致、行主键非空且非 `"0"`、主键不重复、解析行数等于

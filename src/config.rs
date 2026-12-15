@@ -38,9 +38,9 @@ pub struct Config {
     pub field_options_ttl: Duration,
     /// 物流公司列表（设置物流公司页 + ?jax=zb 回调）缓存 TTL，0 表示每次重新抓取
     pub logistics_ttl: Duration,
-    /// 客户收货地址列表读取（`sendaddresslist.ashx?company=...` 列表壳 + `?jax=zb` 回调）
-    /// 开关：默认关闭。真实列表壳已只读抽查，但回调行结构/分页/默认标记/客户过滤尚未完整验证，
-    /// 仅在显式开启且接受结构变化即报错的前提下允许只读调用。
+    /// 客户收货地址列表读取开关：默认关闭，且仅测试专用离线模拟器有效。
+    /// 真实页面列表响应没有客户列，`company` 参数是否严格按客户过滤尚未验证；
+    /// 为避免仅凭请求参数返回无法确认归属的地址，真实进程即使设置环境变量也被硬禁用。
     pub shipping_addresses_enabled: bool,
     /// 收货地址写入开关：默认关闭；仅在离线模拟器（测试）中生效，
     /// 真实上游整单写入因未验证锁/条件更新而被代码硬拒绝。
@@ -187,9 +187,11 @@ impl Config {
         self.api_credentials().is_ok()
     }
 
-    /// 客户收货地址列表读取是否可用（显式开关；真实来源为 sendaddresslist.ashx，默认关闭）。
+    /// 客户收货地址列表读取是否可用：只有测试专用离线模拟器 + 开关同时满足才可用。
+    /// 真实进程的模拟器标志恒为 false，即使设置 `ZB_SHIPPING_ADDRESSES_ENABLED=1` 也不开放，
+    /// 因为响应无客户列、`company` 过滤归属尚未验证。
     pub fn shipping_customer_list_read_enabled(&self) -> bool {
-        self.shipping_addresses_enabled
+        self.shipping_simulator && self.shipping_addresses_enabled
     }
 
     /// 合同收货地址 GET：ContractDetails.ashx 只读详情页的真实结构已抽样核对，但页面仍返回
@@ -351,6 +353,24 @@ mod tests {
         std::env::remove_var(format!("{name}_FILE"));
         std::fs::remove_file(&path).ok();
         assert_eq!(value, None);
+    }
+
+    #[test]
+    fn shipping_real_process_is_hard_disabled_even_with_env_flags() {
+        let mut cfg = Config::for_test("http://example.test");
+        cfg.shipping_addresses_enabled = true;
+        cfg.shipping_write_enabled = true;
+        assert!(
+            !cfg.shipping_customer_list_read_enabled(),
+            "真实列表响应无客户列，company 归属过滤未验证时必须硬禁用"
+        );
+        assert!(!cfg.shipping_contract_read_enabled());
+        assert!(!cfg.shipping_write_available());
+
+        cfg.enable_shipping_simulator();
+        assert!(cfg.shipping_customer_list_read_enabled());
+        assert!(cfg.shipping_contract_read_enabled());
+        assert!(cfg.shipping_write_available());
     }
 
     #[test]

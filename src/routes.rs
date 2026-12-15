@@ -1647,8 +1647,8 @@ mod tests {
             assert_eq!(body["error"]["code"], "config_error", "{path}: {body}");
         }
 
-        // 仅环境读开关（非模拟器）：read_enabled 可为 true，但合同 GET 仍被模拟器门槛
-        // 拒绝为 500 config_error；write_enabled 恒 false。
+        // 仅环境读开关（非模拟器）：即使两个环境开关都打开，真实进程的列表/合同/写入均硬禁用。
+        // 列表响应无客户列，绝不能凭 company 请求参数向调用方返回归属未确认的地址。
         let real_like = shipping_gateway(&upstream, false, true).await;
         let health: Value = client
             .get(format!("{real_like}/healthz"))
@@ -1660,23 +1660,35 @@ mod tests {
             .unwrap();
         assert_eq!(
             health["features"]["shipping_addresses"]["read_enabled"],
-            true
+            false
         );
         assert_eq!(
             health["features"]["shipping_addresses"]["write_enabled"],
             false
         );
-        let response = client
-            .get(format!("{real_like}/v1/contracts/48/shipping-address"))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(
-            response.status(),
-            reqwest::StatusCode::INTERNAL_SERVER_ERROR
-        );
-        let body: Value = response.json().await.unwrap();
-        assert_eq!(body["error"]["code"], "config_error");
+        for path in [
+            "/v1/customers/7/shipping-addresses",
+            "/v1/contracts/48/shipping-address",
+        ] {
+            let response = client
+                .get(format!("{real_like}{path}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+                "{path}"
+            );
+            let body: Value = response.json().await.unwrap();
+            assert_eq!(body["error"]["code"], "config_error", "{path}: {body}");
+            assert!(
+                body["error"]["hint"]
+                    .as_str()
+                    .is_some_and(|hint| hint.contains("模拟")),
+                "{path}: {body}"
+            );
+        }
 
         // 列表 GET：customer_id 是 JSON 数字；addresses 含脱敏样例字段；来源按 company 查询。
         let (status, list) = {
@@ -1802,11 +1814,49 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn route_shipping_real_write_is_hard_refused_without_upstream_calls() {
+    async fn route_shipping_real_process_is_hard_refused_without_upstream_calls() {
         let (upstream, _state, saves) = fake_shipping_upstream().await;
         let gateway = shipping_gateway(&upstream, false, true).await;
         let client = reqwest::Client::new();
-        // 即使两个环境开关都打开、带合法 body，真实模式也在访问上游前 500 config_error。
+        let health: Value = client
+            .get(format!("{gateway}/healthz"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            health["features"]["shipping_addresses"]["read_enabled"],
+            false
+        );
+        assert_eq!(
+            health["features"]["shipping_addresses"]["write_enabled"],
+            false
+        );
+        // 即使两个环境开关都打开，真实模式列表/合同读取都在访问上游前 500 config_error，
+        // 不能凭未验证的 company 参数返回归属不确定的地址。
+        for path in [
+            "/v1/customers/7/shipping-addresses",
+            "/v1/contracts/48/shipping-address",
+        ] {
+            let response = client.get(format!("{gateway}{path}")).send().await.unwrap();
+            let status = response.status();
+            let body: Value = response.json().await.unwrap();
+            assert_eq!(
+                status,
+                reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+                "{path}: {body}"
+            );
+            assert_eq!(body["error"]["code"], "config_error", "{path}: {body}");
+            assert!(
+                body["error"]["hint"]
+                    .as_str()
+                    .is_some_and(|hint| hint.contains("模拟")),
+                "{path}: {body}"
+            );
+        }
+        // 写入同样在访问上游前硬拒绝，且没有触发任何保存。
         let response = client
             .put(format!("{gateway}/v1/contracts/48/shipping-address"))
             .json(&serde_json::json!({

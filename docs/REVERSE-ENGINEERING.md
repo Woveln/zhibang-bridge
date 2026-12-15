@@ -336,6 +336,8 @@ GET /SYSN/view/sales/contract/contract.ashx?view=Add
   列表回调 `?company={id}&jax=zb` 的真实 POST 响应在本轮**未能经现有网关执行**
   （`/v1/raw` 仅 GET/HEAD、无 WebForms POST 转发、独立身份未确定），协议/行结构/分页/默认
   标记仍待管理员按 [SHIPPING-ADDRESSES.md](SHIPPING-ADDRESSES.md) 第 4 节回传最小结构。
+  列表没有客户列，无法从响应复核归属；在 `company` 服务端过滤隔离性未验证前，真实进程的
+  客户列表读取硬禁用（即使打开环境开关也返回 `500 config_error`、不访问上游），仅离线模拟器可用。
 - 合同添加/详情页 `addresslist` 真实列（按顺序）：
   `addressId`(hidden, cansave=true)、`receiver`(linkbox, cansave=true)、`mobile`、
   `phone`、`AllAddress`、`zip`、`DeliveryRemark`、`Areaid`(hidden, cansave=true)。
@@ -363,7 +365,8 @@ GET /SYSN/view/sales/contract/contract.ashx?view=Add
 **仍未验证（不得当成已证实）：**
 
 - `sendaddresslist.ashx?company={id}&jax=zb` 列表回调的实际 JSON 结构、请求表单/ViewState、
-  行主键类型、`__json`/空值形态、分页与默认标记、`company` 参数服务端过滤隔离性。
+  行主键类型、`__json`/空值形态、分页与默认标记、`company` 参数服务端过滤隔离性；
+  在过滤隔离性验证前真实进程列表读取硬禁用，不能仅凭请求参数返回地址。
 - 非空合同 `addresslist` 的单元格形态（linkbox 非空 `fieldvalue/links`、`addressId` 与客户地址
   `id` 关系、`Areaid` 含义、备注/邮编格式）。
 - 合同详情/修改页的加锁与释放、审批状态实际枚举与保存是否重审、是否存在专用设址入口、
@@ -481,7 +484,7 @@ def login(user, password):
 - [ ] 收货地址（只读证据见 §3.7）：`sendaddresslist.ashx?company={id}&jax=zb` 列表回调需按管理员
       最小脱敏结构清单核对 `headers/rows/page`、行主键、`__json`/空值、分页与默认标记及客户过滤；
       合同 `addresslist` 非空快照、合同详情页 `lockwatch`/锁释放、审批字段实际取值与自动审核/重审、
-      专用设址入口与真实 `cansave` 限制仍待验证；真实写入默认硬禁用
+      专用设址入口与真实 `cansave` 限制仍待验证；真实进程列表/合同读取与写入均硬禁用
 - [ ] 物流公司页仍有 `PageInitParams[0].listview.viewstate`（或隐藏域 `__viewstate_lvw_MainList`），
       `POST ...?jax=zb` 仍返回 `headers` + `rows` + `page`；`__HeadersConfig=[]`、`__ListViewUiInfo={}` 仍被接受
 - [ ] `POST /v1/mobile/salesmanage/product/billlist.asp` 返回 `body.source.table.rows`
