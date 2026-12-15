@@ -72,7 +72,7 @@ docker compose -f deploy/docker-compose.yml up -d
 | GET | `/v1/price-schemes/lookup` | 按 `customer_id`+`product_id`+`unit_id` 取价 |
 | POST | `/v1/price-schemes/refresh` | 立即刷新镜像 |
 | POST | `/v1/contracts/{ord}/detail-fields` | 经老版「合同修改」页补写合同明细业务类型（4102） |
-| GET | `/v1/customers/{customer_id}/shipping-addresses` | 客户收货地址列表（离线验证版，默认关闭） |
+| GET | `/v1/customers/{customer_id}/shipping-addresses` | 客户收货地址列表（来源已只读抽查、回调未验，默认关闭） |
 | GET | `/v1/contracts/{ord}/shipping-address` | 合同收货地址快照（仅离线模拟器验证，真实进程禁用） |
 | PUT | `/v1/contracts/{ord}/shipping-address` | 设置合同收货地址（仅离线模拟器验证，真实进程强制拒写） |
 | GET | `/v1/fields/{dbname}/options` | 读合同添加页，返回自定义字段下拉选项（TTL + `refresh=1`） |
@@ -105,7 +105,7 @@ docker compose -f deploy/docker-compose.yml up -d
 | `ZB_FORWARD_CACHE_PATHS` | 否 | `/webapi/v3/` | 参与缓存的路径前缀（逗号分隔） |
 | `ZB_FIELD_OPTIONS_TTL_SECONDS` | 否 | `300` | 字段下拉选项缓存 TTL；`0` = 每次重新抓 |
 | `ZB_LOGISTICS_TTL_SECONDS` | 否 | `300` | 物流公司列表缓存 TTL；`0` = 每次重新抓 |
-| `ZB_SHIPPING_ADDRESSES_ENABLED` | 否 | 关 | 客户收货地址列表读取开关；证据边界见 [docs/SHIPPING-ADDRESSES.md](docs/SHIPPING-ADDRESSES.md) |
+| `ZB_SHIPPING_ADDRESSES_ENABLED` | 否 | 关 | 客户收货地址列表只读开关（默认关；真实回调结构未验，详见 [docs/SHIPPING-ADDRESSES.md](docs/SHIPPING-ADDRESSES.md)） |
 | `ZB_SHIPPING_ADDRESS_WRITE_ENABLED` | 否 | 关 | 收货地址写入开关；真实上游硬禁用，仅离线模拟器有效 |
 | `ZB_ACCESS_TOKEN` | 否 | — | 设置后除 `GET /healthz` 外的接口要求 `Authorization: Bearer <token>` |
 | `ZB_API_TOKEN_SECONDS` | 否 | `1800` | OpenAPI token 复用时长 |

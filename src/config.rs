@@ -38,8 +38,9 @@ pub struct Config {
     pub field_options_ttl: Duration,
     /// 物流公司列表（设置物流公司页 + ?jax=zb 回调）缓存 TTL，0 表示每次重新抓取
     pub logistics_ttl: Duration,
-    /// 客户收货地址列表读取（手册「收货信息管理」页）开关：默认关闭。
-    /// 页面结构与字段映射尚未在隔离实例验证，只有隔离验收时才允许打开。
+    /// 客户收货地址列表读取（`sendaddresslist.ashx?company=...` 列表壳 + `?jax=zb` 回调）
+    /// 开关：默认关闭。真实列表壳已只读抽查，但回调行结构/分页/默认标记/客户过滤尚未完整验证，
+    /// 仅在显式开启且接受结构变化即报错的前提下允许只读调用。
     pub shipping_addresses_enabled: bool,
     /// 收货地址写入开关：默认关闭；仅在离线模拟器（测试）中生效，
     /// 真实上游整单写入因未验证锁/条件更新而被代码硬拒绝。
@@ -186,13 +187,14 @@ impl Config {
         self.api_credentials().is_ok()
     }
 
-    /// 客户收货地址列表读取是否可用（离线模拟或显式打开的隔离读）。
+    /// 客户收货地址列表读取是否可用（显式开关；真实来源为 sendaddresslist.ashx，默认关闭）。
     pub fn shipping_customer_list_read_enabled(&self) -> bool {
         self.shipping_addresses_enabled
     }
 
-    /// 合同收货地址 GET：真实上游只有可能锁单的 view=Modify 依据，未验证非锁单只读路径前
-    /// 一律禁用；离线模拟器里才开放。
+    /// 合同收货地址 GET：ContractDetails.ashx 只读详情页的真实结构已抽样核对，但页面仍返回
+    /// uistate=modify/lockwatch=true，加锁语义与已填地址快照结构未证实，因此真实进程仍禁用；
+    /// 只有测试专用离线模拟器开放。
     pub fn shipping_contract_read_enabled(&self) -> bool {
         self.shipping_simulator && self.shipping_addresses_enabled
     }

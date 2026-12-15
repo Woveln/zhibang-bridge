@@ -1473,22 +1473,18 @@ mod tests {
         async fn address_list() -> impl IntoResponse {
             axum::Json(serde_json::json!({
                 "headers": [
-                    {"dbname": "id", "title": "id"},
-                    {"dbname": "receiver", "title": "收货人姓名"},
+                    {"dbname": "id", "title": "id", "display": "hidden"},
+                    {"dbname": "receiver", "title": "收货人"},
                     {"dbname": "mobile", "title": "手机"},
-                    {"dbname": "tel", "title": "电话"},
-                    {"dbname": "addr", "title": "地址"},
+                    {"dbname": "phone", "title": "固定电话"},
+                    {"dbname": "AllAddress", "title": "收货地址"},
                     {"dbname": "zip", "title": "邮编"},
-                    {"dbname": "customerId", "title": "关联客户"},
-                    {"dbname": "supplierId", "title": "关联供应商"},
-                    {"dbname": "memo", "title": "备注"}
+                    {"dbname": "DeliveryRemark", "title": "备注"}
                 ],
                 "rows": [
-                    ["row-1", "张三", "13800000000", "", "示例路 1 号", "310000", 7, null, "样例备注"],
-                    ["row-2", "李四", "13900000000", null, "示例路 2 号", null, 8, null, ""],
-                    ["row-3", "供应商联系人", "13700000000", null, "示例路 3 号", null, null, 9, ""]
+                    ["row-1", "张三", "13800000000", "", "示例路 1 号", "310000", "样例备注"]
                 ],
-                "page": {"recordcount": 3, "pagesize": 500, "pageindex": 1, "pagecount": 1}
+                "page": {"recordcount": 1, "pagesize": 500, "pageindex": 1, "pagecount": 1}
             }))
         }
         async fn contract_page(AxumState((state, _)): AxumState<Shared>) -> impl IntoResponse {
@@ -1496,14 +1492,19 @@ mod tests {
                 .lock()
                 .expect("测试锁未中毒")
                 .clone()
-                .unwrap_or_else(|| vec!["".to_string(); 6]);
+                .unwrap_or_else(|| {
+                    ["0", "", "", "", "", "", "", "0"]
+                        .into_iter()
+                        .map(str::to_string)
+                        .collect()
+                });
             let page = serde_json::json!({
                 "uistate": "modify",
                 "uistatetext": "修改",
                 "savetimestamp": "TS1",
                 "groups": [{"fields": [
-                    {"dbname": "company", "title": "关联客户", "value": "7"},
-                    {"dbname": "approval", "title": "审批状态", "value": "未审核"},
+                    {"dbname": "Company", "title": "关联主客户", "value": "7"},
+                    {"dbname": "SpStatus", "title": "审批状态", "value": "未审核"},
                     {"dbname": "remark", "title": "备注", "value": "保留的表头备注"},
                     {"dbname": "addresslist", "uitype": "listview"},
                     {"dbname": "contractlist", "uitype": "listview"}
@@ -1512,12 +1513,14 @@ mod tests {
                     {
                         "id": "addresslist",
                         "headers": [
+                            {"dbname": "addressId", "title": "addressId", "display": "hidden", "cansave": true},
                             {"dbname": "receiver", "title": "收件人姓名", "cansave": true},
                             {"dbname": "mobile", "title": "收件人手机", "cansave": true},
-                            {"dbname": "tel", "title": "收件人电话", "cansave": true},
-                            {"dbname": "addr", "title": "收件人地址", "cansave": true},
+                            {"dbname": "phone", "title": "收件人电话", "cansave": true},
+                            {"dbname": "AllAddress", "title": "收件人地址", "cansave": true},
                             {"dbname": "zip", "title": "邮编", "cansave": true},
-                            {"dbname": "memo", "title": "备注", "cansave": true}
+                            {"dbname": "DeliveryRemark", "title": "备注", "cansave": true},
+                            {"dbname": "Areaid", "title": "Areaid", "display": "hidden", "cansave": true}
                         ],
                         "rows": [cells]
                     },
@@ -1568,6 +1571,7 @@ mod tests {
                 "/SYSN/view/sales/contract/contract.ashx",
                 get(contract_page).post(save_contract),
             )
+            .route(shipping::CONTRACT_DETAILS_PATH, get(contract_page))
             .with_state((address_state.clone(), saves.clone()));
         let base = serve(app).await;
         (base, address_state, saves)
@@ -1674,7 +1678,7 @@ mod tests {
         let body: Value = response.json().await.unwrap();
         assert_eq!(body["error"]["code"], "config_error");
 
-        // 列表 GET：customer_id 是 JSON 数字；addresses 含脱敏样例字段；过滤供应商行。
+        // 列表 GET：customer_id 是 JSON 数字；addresses 含脱敏样例字段；来源按 company 查询。
         let (status, list) = {
             let response = client
                 .get(format!("{gateway}/v1/customers/7/shipping-addresses"))

@@ -1,9 +1,18 @@
-//! 客户多收货地址列表与合同收货地址读取/设置（离线模拟验证版）。
+//! 客户多收货地址列表与合同收货地址读取/设置。
 //!
-//! 目前只依据 `zhibang-erp` 手册与仓库现有样本实现了页面解析、版本绑定、
-//! 冲突/回读/超时语义；**没有**在隔离智邦实例上验证真实页面结构与写入路径。
-//! 因此真实上游的合同写入被代码硬拒绝（即使打开环境开关），合同读取也只允许在
-//! 测试专用离线模拟器中运行；生产入口不会打开可能锁单的 `view=Modify`。
+//! 真实只读证据（2026-12-16）：
+//! - 客户收货地址来源是 `sendaddresslist.ashx?company={客户ID}`（不是收货信息管理页）；
+//!   列表 GET 是带 viewstate 的壳，数据走同路径 `?company=...&jax=zb` 的列表回调；
+//! - 合同添加/详情页收货网格 `addresslist` 的真实列是
+//!   `addressId/receiver/mobile/phone/AllAddress/zip/DeliveryRemark/Areaid`；
+//! - 合同只读详情页 `/SYSN/view/sales/contract/ContractDetails.ashx?ord={ord}` 有
+//!   `Company`（标题「关联主客户」）、`SpStatus`（标题「审批状态」）等字段；
+//!   空白地址行是 `addressId=0`、`Areaid="0"`、空 linkbox `__json` 与空白 `AllAddress`。
+//!
+//! 真实写入仍未验证：真实页 `addresslist` 只有 `addressId/receiver/Areaid` 带
+//! `cansave=true`，收件快照列不能按现有整单表单重建路径安全写入；真实进程写入被硬拒绝。
+//! 合同读取也因 `ContractDetails.ashx` 仍返回 `uistate=modify` 且 `control.lockwatch=true`
+//! （加锁语义未证实）而只允许测试专用离线模拟器；生产入口不会打开 `view=Modify`。
 //!
 //! 证据与未验项见 `docs/SHIPPING-ADDRESSES.md` 与 `docs/REVERSE-ENGINEERING.md`。
 
@@ -22,12 +31,13 @@ use crate::error::{ApiError, ApiResult};
 use crate::session::SessionManager;
 use crate::upstream::Upstream;
 
-/// 手册「库存 › 物流管理 › 物流设置 › 收货信息管理」页。
-/// 路径与列标题来自手册；回调协议、真实 dbname、行主键与客户关联单元格结构未验证。
-pub const CUSTOMER_ADDRESSES_PATH: &str = "/SYSN/uview/stock/Pages/Logistics/ReceiveGoodsList.ashx";
-pub const CUSTOMER_ADDRESSES_AJAX_PATH: &str =
-    "/SYSN/uview/stock/Pages/Logistics/ReceiveGoodsList.ashx?jax=zb";
-/// 合同修改页里的收货地址网格名（仓库既有注释/合成样例；真实含义待隔离验证）。
+/// 合同添加页 receiver linkbox 的实际自动完成来源（按客户过滤的收货地址列表）。
+/// 实测 GET `?company={id}` 返回列表壳，数据由同路径 `?company={id}&jax=zb` 列表回调返回；
+/// 真实回调行结构仍待逐项核验（当前只允许离线模拟器/显式只读开关下使用）。
+pub const CUSTOMER_ADDRESSES_PATH: &str = "/SYSN/view/store/sent/sendaddresslist.ashx";
+/// 合同列表页 `detailsurl` 指向的只读详情页。
+pub const CONTRACT_DETAILS_PATH: &str = "/SYSN/view/sales/contract/ContractDetails.ashx";
+/// 合同页里的收货地址网格名（添加/详情页实测）。
 pub const ADDRESS_LIST_ID: &str = "addresslist";
 const PAGE_SIZE: u32 = 500;
 const MAX_PAGES: u32 = 50;
@@ -102,22 +112,21 @@ struct PageMeta {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AddressColumns {
+    header_count: usize,
     id: usize,
     id_dbname: String,
     recipient: usize,
     mobile: usize,
     phone: usize,
     address: usize,
-    postal_code: Option<usize>,
-    customer: usize,
-    remark: Option<usize>,
+    postal_code: usize,
+    remark: usize,
     signature: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone)]
 struct AddressRow {
     raw_id: String,
-    customer_id: Option<u64>,
     snapshot: ShippingSnapshot,
 }
 
@@ -130,6 +139,8 @@ struct ContractColumn {
 
 #[derive(Debug, Clone)]
 struct ContractColumns {
+    address_id: Option<ContractColumn>,
+    area_id: Option<ContractColumn>,
     recipient: ContractColumn,
     mobile: ContractColumn,
     phone: ContractColumn,
@@ -147,9 +158,17 @@ impl ContractColumns {
             self.address.index,
             self.postal_code.index,
         ];
+        if let Some(column) = &self.address_id {
+            indices.push(column.index);
+        }
+        if let Some(column) = &self.area_id {
+            indices.push(column.index);
+        }
         if let Some(remark) = &self.remark {
             indices.push(remark.index);
         }
+        indices.sort_unstable();
+        indices.dedup();
         indices
     }
 
@@ -182,6 +201,7 @@ struct ParsedContractRow {
     remark: Option<String>,
     unknown_nonempty: bool,
     has_known: bool,
+    has_reference: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -241,7 +261,7 @@ fn conflict(code: &'static str, message: impl Into<String>) -> ApiError {
 
 fn upstream_err(message: impl Into<String>) -> ApiError {
     ApiError::upstream(message).with_hint(
-        "收货地址页面结构/字段映射尚未在隔离实例验证；请核对 docs/SHIPPING-ADDRESSES.md 的最小样本清单",
+        "收货地址页面结构/字段映射与已实证版本不一致，或仍属未验范围；请核对 docs/SHIPPING-ADDRESSES.md",
     )
 }
 
@@ -400,8 +420,15 @@ fn cell_optional(value: &Value) -> Result<Option<String>> {
     if let Some(rest) = raw.strip_prefix("__json:") {
         let parsed: Value =
             serde_json::from_str(rest).map_err(|_| anyhow!("__json 单元格解析失败"))?;
-        let text = json_cell_text(&parsed).ok_or_else(|| anyhow!("__json 单元格缺少可用值"))?;
-        return Ok(normalize_text(&text));
+        if let Some(text) = json_cell_text(&parsed) {
+            return Ok(normalize_text(&text));
+        }
+        // 真实空白 linkbox 是 {"fieldvalue":"","links":[]}：有 fieldvalue 但为空，
+        // 属于合法空值；缺少结构字段才视为形态变化。
+        if parsed.get("fieldvalue").is_some() || parsed.get("source").is_some() {
+            return Ok(None);
+        }
+        bail!("__json 单元格缺少可用值");
     }
     Ok(normalize_text(&raw))
 }
@@ -445,43 +472,6 @@ fn field_display_text(value: Option<&Value>) -> Result<Option<String>> {
         return Ok(json_cell_display(&parsed).and_then(|text| normalize_text(&text)));
     }
     Ok(normalize_text(&raw))
-}
-
-fn parse_customer_assoc(value: &Value) -> Result<Option<u64>> {
-    let Some(raw) = scalar_raw(value)? else {
-        return Ok(None);
-    };
-    let Some(text) = (if let Some(rest) = raw.strip_prefix("__json:") {
-        let parsed: Value =
-            serde_json::from_str(rest).map_err(|_| anyhow!("关联客户 __json 解析失败"))?;
-        let mut candidates = Vec::new();
-        for key in ["fieldvalue", "value", "id"] {
-            if let Some(candidate) = parsed.get(key).and_then(|v| match v {
-                Value::String(text) => Some(text.clone()),
-                Value::Number(number) => Some(number.to_string()),
-                _ => None,
-            }) {
-                if let Some(text) = normalize_text(&candidate) {
-                    candidates.push(text);
-                }
-            }
-        }
-        candidates.sort();
-        candidates.dedup();
-        if candidates.len() > 1 {
-            bail!("关联客户 __json 里出现多个候选客户 ID");
-        }
-        candidates.into_iter().next()
-    } else {
-        normalize_text(&raw)
-    }) else {
-        return Ok(None);
-    };
-    let customer_id = text
-        .trim()
-        .parse::<u64>()
-        .map_err(|_| anyhow!("关联客户单元格不是数字客户 ID"))?;
-    Ok(Some(customer_id))
 }
 
 fn parse_page_root(html: &str, page_name: &str) -> Result<Value> {
@@ -565,23 +555,33 @@ fn hidden_viewstate(html: &str, expected_id: Option<&str>) -> Option<(String, St
 }
 
 fn parse_address_list_state(html: &str) -> Result<ListState> {
-    let root = parse_page_root(html, "收货信息管理页")?;
+    let root = parse_page_root(html, "客户收货地址列表页")?;
     let listview = root.get("listview").and_then(Value::as_object);
     let list_view_id = listview
         .and_then(|lv| scalar_trim(lv.get("id")))
         .or_else(|| hidden_viewstate(html, None).map(|(id, _)| id))
-        .ok_or_else(|| anyhow!("收货信息管理页缺少 listview.id，页面结构可能已变化"))?;
+        .ok_or_else(|| anyhow!("客户收货地址列表页缺少 listview.id，页面结构可能已变化"))?;
     let hidden = hidden_viewstate(html, Some(&list_view_id)).map(|(_, value)| value);
     let model_viewstate = listview
         .and_then(|lv| scalar_trim(lv.get("viewstate")))
         .filter(|value| usable_view_state(value));
     let view_state = hidden.or(model_viewstate).ok_or_else(|| {
-        anyhow!("收货信息管理页缺少可用的 listview.viewstate（需以 GZ$ 开头），页面结构可能已变化")
+        anyhow!(
+            "客户收货地址列表页缺少可用的 listview.viewstate（需以 GZ$ 开头），页面结构可能已变化"
+        )
     })?;
     Ok(ListState {
         view_state,
         list_view_id,
     })
+}
+
+fn customer_addresses_page_path(customer_id: u64) -> String {
+    format!("{CUSTOMER_ADDRESSES_PATH}?company={customer_id}")
+}
+
+fn customer_addresses_ajax_path(customer_id: u64) -> String {
+    format!("{CUSTOMER_ADDRESSES_PATH}?company={customer_id}&jax=zb")
 }
 
 fn build_list_form(
@@ -639,71 +639,37 @@ fn header_info(headers: &[Value], index: usize) -> Result<(String, String)> {
     Ok((dbname, title))
 }
 
-fn find_role_column(
-    headers: &[Value],
-    role: &str,
-    aliases: &[&str],
-    required: bool,
-) -> Result<Option<usize>> {
+fn find_address_column(headers: &[Value], role: &str, dbname: &str) -> Result<usize> {
     let mut matches = Vec::new();
     for (index, _) in headers.iter().enumerate() {
-        let (_, title) = header_info(headers, index)?;
-        if aliases.iter().any(|alias| *alias == title) {
+        let (actual, _) = header_info(headers, index)?;
+        if actual == dbname {
             matches.push(index);
         }
     }
     match matches.len() {
-        0 if required => {
-            bail!("收货信息列表缺少「{role}」列（按标题精确匹配），页面结构可能已变化")
-        }
-        0 => Ok(None),
-        1 => Ok(Some(matches[0])),
-        _ => bail!("收货信息列表出现多个「{role}」列，无法确定取值列"),
+        0 => bail!("客户收货地址列表缺少「{role}」列（dbname={dbname}），页面结构可能已变化"),
+        1 => Ok(matches[0]),
+        _ => bail!("客户收货地址列表出现多个「{role}」列（dbname={dbname}），无法确定取值列"),
     }
 }
 
 fn parse_address_columns(headers: &[Value]) -> Result<AddressColumns> {
-    let mut id_matches = Vec::new();
-    for (index, _) in headers.iter().enumerate() {
-        let (dbname, _) = header_info(headers, index)?;
-        if dbname == "id" {
-            id_matches.push(index);
-        }
-    }
-    if id_matches.is_empty() {
-        bail!("收货信息列表缺少行主键列 id（真实主键字段待隔离验证），不能返回空列表");
-    }
-    if id_matches.len() > 1 {
-        bail!("收货信息列表出现多个 dbname=id 的行主键列，无法确定行主键");
-    }
-    let id = id_matches[0];
+    let id = find_address_column(headers, "行主键", "id")?;
     let (id_dbname, _) = header_info(headers, id)?;
-    let recipient = find_role_column(headers, "收货人姓名", &["收货人姓名", "收件人姓名"], true)?
-        .expect("required");
-    let mobile = find_role_column(headers, "手机", &["手机", "收件人手机", "收货人手机"], true)?
-        .expect("required");
-    let phone = find_role_column(headers, "电话", &["电话", "收件人电话", "收货人电话"], true)?
-        .expect("required");
-    let address = find_role_column(headers, "地址", &["地址", "收件人地址", "收货人地址"], true)?
-        .expect("required");
-    let postal_code = find_role_column(headers, "邮编", &["邮编", "邮政编码"], false)?;
-    let customer = find_role_column(headers, "关联客户", &["关联客户"], true)?.expect("required");
-    let remark = find_role_column(headers, "备注", &["备注"], false)?;
-    let mut signature = vec![
-        ("id".to_string(), id_dbname.clone()),
-        ("recipient".to_string(), header_info(headers, recipient)?.0),
-        ("mobile".to_string(), header_info(headers, mobile)?.0),
-        ("phone".to_string(), header_info(headers, phone)?.0),
-        ("address".to_string(), header_info(headers, address)?.0),
-        ("customer".to_string(), header_info(headers, customer)?.0),
-    ];
-    if let Some(idx) = postal_code {
-        signature.push(("postal_code".to_string(), header_info(headers, idx)?.0));
-    }
-    if let Some(idx) = remark {
-        signature.push(("remark".to_string(), header_info(headers, idx)?.0));
+    let recipient = find_address_column(headers, "收货人", "receiver")?;
+    let mobile = find_address_column(headers, "手机", "mobile")?;
+    let phone = find_address_column(headers, "固定电话", "phone")?;
+    let address = find_address_column(headers, "收货地址", "AllAddress")?;
+    let postal_code = find_address_column(headers, "邮编", "zip")?;
+    let remark = find_address_column(headers, "备注", "DeliveryRemark")?;
+    // 跨页校验完整表头顺序与标题，不只校验已知 7 列：额外列增删也必须显式报错。
+    let mut signature = Vec::with_capacity(headers.len());
+    for index in 0..headers.len() {
+        signature.push(header_info(headers, index)?);
     }
     Ok(AddressColumns {
+        header_count: headers.len(),
         id,
         id_dbname,
         recipient,
@@ -711,7 +677,6 @@ fn parse_address_columns(headers: &[Value]) -> Result<AddressColumns> {
         phone,
         address,
         postal_code,
-        customer,
         remark,
         signature,
     })
@@ -721,11 +686,11 @@ fn page_meta(value: &Value) -> Result<PageMeta> {
     let page = value
         .get("page")
         .and_then(Value::as_object)
-        .ok_or_else(|| anyhow!("收货信息列表响应里没有 page，页面结构可能已变化"))?;
+        .ok_or_else(|| anyhow!("客户收货地址列表响应里没有 page，页面结构可能已变化"))?;
     let number = |name: &str| -> Result<u64> {
         page.get(name)
             .and_then(Value::as_u64)
-            .ok_or_else(|| anyhow!("收货信息列表 page 缺少 {name}"))
+            .ok_or_else(|| anyhow!("客户收货地址列表 page 缺少 {name}"))
     };
     Ok(PageMeta {
         recordcount: number("recordcount")?,
@@ -749,59 +714,60 @@ fn parse_address_rows(
     let rows = value
         .get("rows")
         .and_then(Value::as_array)
-        .ok_or_else(|| anyhow!("收货信息列表响应里没有 rows，页面结构可能已变化"))?;
+        .ok_or_else(|| anyhow!("客户收货地址列表响应里没有 rows，页面结构可能已变化"))?;
     let mut out = Vec::with_capacity(rows.len());
     for (offset, row) in rows.iter().enumerate() {
         let position = format!("第 {pageindex} 页第 {} 行", offset + 1);
         let cells = row
             .as_array()
             .ok_or_else(|| anyhow!("{position} 不是数组"))?;
+        if cells.len() != columns.header_count {
+            bail!(
+                "{position} 列数 {} 与表头列数 {} 不一致，页面结构可能已变化",
+                cells.len(),
+                columns.header_count
+            );
+        }
         let raw_id = cell_optional(cell_at(cells, columns.id, &position, "行主键 id")?)
             .with_context(|| format!("{position} 行主键 id 解析失败"))?
             .ok_or_else(|| anyhow!("{position} 缺少行主键 id，不能把残缺列表当成功"))?;
-        let customer =
-            parse_customer_assoc(cell_at(cells, columns.customer, &position, "关联客户")?)
-                .with_context(|| {
-                    format!("{position} 关联客户单元格结构无法识别（不猜测客户归属）")
-                })?;
+        if raw_id == "0" {
+            bail!("{position} 行主键 id 为 0（空行哨兵），不能当作真实收货地址");
+        }
         let snapshot = ShippingSnapshot {
-            recipient: cell_optional(cell_at(cells, columns.recipient, &position, "收货人姓名")?)
-                .with_context(|| format!("{position} 收货人姓名解析失败"))?,
+            recipient: cell_optional(cell_at(cells, columns.recipient, &position, "收货人")?)
+                .with_context(|| format!("{position} 收货人解析失败"))?,
             mobile: cell_optional(cell_at(cells, columns.mobile, &position, "手机")?)
                 .with_context(|| format!("{position} 手机解析失败"))?,
-            phone: cell_optional(cell_at(cells, columns.phone, &position, "电话")?)
-                .with_context(|| format!("{position} 电话解析失败"))?,
-            address: cell_optional(cell_at(cells, columns.address, &position, "地址")?)
-                .with_context(|| format!("{position} 地址解析失败"))?,
-            postal_code: match columns.postal_code {
-                Some(index) => cell_optional(cell_at(cells, index, &position, "邮编")?)
-                    .with_context(|| format!("{position} 邮编解析失败"))?,
-                None => None,
-            },
+            phone: cell_optional(cell_at(cells, columns.phone, &position, "固定电话")?)
+                .with_context(|| format!("{position} 固定电话解析失败"))?,
+            address: cell_optional(cell_at(cells, columns.address, &position, "收货地址")?)
+                .with_context(|| format!("{position} 收货地址解析失败"))?,
+            postal_code: cell_optional(cell_at(cells, columns.postal_code, &position, "邮编")?)
+                .with_context(|| format!("{position} 邮编解析失败"))?,
         };
-        if let Some(index) = columns.remark {
-            cell_optional(cell_at(cells, index, &position, "备注")?)
-                .with_context(|| format!("{position} 备注解析失败"))?;
-        }
-        out.push(AddressRow {
-            raw_id,
-            customer_id: customer,
-            snapshot,
-        });
+        cell_optional(cell_at(cells, columns.remark, &position, "备注")?)
+            .with_context(|| format!("{position} 备注解析失败"))?;
+        out.push(AddressRow { raw_id, snapshot });
     }
     Ok(out)
 }
 
-async fn fetch_all_address_rows(upstream: &Upstream) -> Result<Vec<AddressRow>> {
+async fn fetch_customer_address_rows(
+    upstream: &Upstream,
+    customer_id: u64,
+) -> Result<Vec<AddressRow>> {
+    let page_path = customer_addresses_page_path(customer_id);
     let page = upstream
-        .web_get(CUSTOMER_ADDRESSES_PATH)
+        .web_get(&page_path)
         .await
-        .context("抓取收货信息管理页失败")?;
+        .context("抓取客户收货地址列表页失败")?;
     if page.status != 200 {
-        bail!("收货信息管理页返回 HTTP {}", page.status);
+        bail!("客户收货地址列表页返回 HTTP {}", page.status);
     }
     let state = parse_address_list_state(&page.body)?;
 
+    let ajax_path = customer_addresses_ajax_path(customer_id);
     let mut rows: Vec<AddressRow> = Vec::new();
     let mut seen_ids: HashSet<String> = HashSet::new();
     let mut baseline: Option<u64> = None;
@@ -811,15 +777,15 @@ async fn fetch_all_address_rows(upstream: &Upstream) -> Result<Vec<AddressRow>> 
     loop {
         let form = build_list_form(&state, pageindex, baseline.unwrap_or(0), pagecount);
         let response = upstream
-            .web_post_form_with(upstream.session(), CUSTOMER_ADDRESSES_AJAX_PATH, &form)
+            .web_post_form_with(upstream.session(), &ajax_path, &form)
             .await
-            .with_context(|| format!("抓取收货信息列表第 {pageindex} 页失败"))?;
+            .with_context(|| format!("抓取客户收货地址列表第 {pageindex} 页失败"))?;
         if response.status != 200 {
-            bail!("收货信息列表返回 HTTP {}", response.status);
+            bail!("客户收货地址列表返回 HTTP {}", response.status);
         }
         let value: Value = serde_json::from_str(&response.body).with_context(|| {
             format!(
-                "收货信息列表不是 JSON（HTTP {}，content-type={}，{} 字节）",
+                "客户收货地址列表不是 JSON（HTTP {}，content-type={}，{} 字节）",
                 response.status,
                 response.content_type.as_deref().unwrap_or("未知"),
                 response.body.len()
@@ -828,7 +794,7 @@ async fn fetch_all_address_rows(upstream: &Upstream) -> Result<Vec<AddressRow>> 
         let meta = page_meta(&value)?;
         if meta.pagesize == 0 || meta.pagesize > u64::from(PAGE_SIZE) {
             bail!(
-                "收货信息列表 pagesize={}，超出请求的 {}（末页可以更小），分页可能异常",
+                "客户收货地址列表 pagesize={}，超出请求的 {}（末页可以更小），分页可能异常",
                 meta.pagesize,
                 PAGE_SIZE
             );
@@ -838,17 +804,17 @@ async fn fetch_all_address_rows(upstream: &Upstream) -> Result<Vec<AddressRow>> 
                 target: "shipping",
                 requested = pageindex,
                 echoed = meta.pageindex,
-                "收货信息列表回显页号与请求不一致，按请求页号继续"
+                "客户收货地址列表回显页号与请求不一致，按请求页号继续"
             );
         }
         let headers = value
             .get("headers")
             .and_then(Value::as_array)
-            .ok_or_else(|| anyhow!("收货信息列表响应里没有 headers，页面结构可能已变化"))?;
+            .ok_or_else(|| anyhow!("客户收货地址列表响应里没有 headers，页面结构可能已变化"))?;
         let columns = parse_address_columns(headers)?;
         match &columns_signature {
             Some(expected) if expected != &columns.signature => {
-                bail!("收货信息列表各页列定义不一致，分页结果不完整或页面结构已变化");
+                bail!("客户收货地址列表各页列定义不一致，分页结果不完整或页面结构已变化");
             }
             Some(_) => {}
             None => columns_signature = Some(columns.signature.clone()),
@@ -857,7 +823,7 @@ async fn fetch_all_address_rows(upstream: &Upstream) -> Result<Vec<AddressRow>> 
         pagecount = meta.pagecount.max(1);
         for row in parse_address_rows(&value, &columns, pageindex)? {
             if !seen_ids.insert(row.raw_id.clone()) {
-                bail!("收货信息列表行主键重复（不返回残缺或重复地址列表）");
+                bail!("客户收货地址列表行主键重复（不返回残缺或重复地址列表）");
             }
             rows.push(row);
         }
@@ -865,20 +831,20 @@ async fn fetch_all_address_rows(upstream: &Upstream) -> Result<Vec<AddressRow>> 
             break;
         }
         if pageindex >= MAX_PAGES {
-            bail!("收货信息列表分页超过 {MAX_PAGES} 页，分页参数可能异常");
+            bail!("客户收货地址列表分页超过 {MAX_PAGES} 页，分页参数可能异常");
         }
         pageindex += 1;
     }
     let expected = baseline.unwrap_or(0);
     if rows.len() as u64 != expected {
         bail!(
-            "收货信息列表解析出 {} 行，recordcount={}（行主键缺失/重复或分页不全，不返回空列表）",
+            "客户收货地址列表解析出 {} 行，recordcount={}（行主键缺失/重复或分页不全，不返回空列表）",
             rows.len(),
             expected
         );
     }
     if columns_signature.is_none() && expected == 0 {
-        bail!("收货信息列表没有表头信息，无法确认页面结构");
+        bail!("客户收货地址列表没有表头信息，无法确认页面结构");
     }
     Ok(rows)
 }
@@ -907,22 +873,20 @@ pub async fn list_customer_addresses(
     if !cfg.shipping_customer_list_read_enabled() {
         return Err(config_disabled(
             "收货地址能力未启用",
-            "仅在确认隔离实例与字段映射后设置 ZB_SHIPPING_ADDRESSES_ENABLED=1；生产地址禁止使用",
+            "仅在确认生产只读路径与字段映射后设置 ZB_SHIPPING_ADDRESSES_ENABLED=1；当前能力默认关闭",
         ));
     }
-    let rows = fetch_all_address_rows(upstream)
+    let rows = fetch_customer_address_rows(upstream, customer_id)
         .await
         .map_err(|err| upstream_err(format!("读取客户收货地址失败：{err:#}")))?;
     let addresses = rows
         .iter()
-        .filter(|row| row.customer_id == Some(customer_id))
         .map(|row| address_from_row(customer_id, row))
         .collect::<Vec<_>>();
     tracing::info!(
         target: "shipping",
         customer_id,
         addresses = addresses.len(),
-        total_rows = rows.len(),
         "读取客户收货地址列表"
     );
     Ok(CustomerAddressesReply {
@@ -937,36 +901,16 @@ async fn resolve_source_address(
     address_id: &str,
     expected_version: &str,
 ) -> ApiResult<ShippingSnapshot> {
-    let rows = fetch_all_address_rows(upstream)
+    let rows = fetch_customer_address_rows(upstream, customer_id)
         .await
         .map_err(|err| upstream_err(format!("写前重读来源收货地址失败：{err:#}")))?;
-    let mut found_same_customer = None;
-    let mut found_other_customer = false;
-    for row in &rows {
-        let Some(owner) = row.customer_id else {
-            continue;
-        };
-        let candidate_id = make_address_id(owner, &row.raw_id);
-        if candidate_id != address_id {
-            continue;
-        }
-        if owner != customer_id {
-            found_other_customer = true;
-            continue;
-        }
-        let candidate = address_from_row(owner, row);
-        found_same_customer = Some(candidate);
-        break;
-    }
-    if found_other_customer && found_same_customer.is_none() {
-        return Err(conflict(
-            "customer_mismatch",
-            "address_id 不属于请求的客户，拒绝写入",
-        ));
-    }
-    let Some(source) = found_same_customer else {
+    let Some(row) = rows
+        .iter()
+        .find(|row| make_address_id(customer_id, &row.raw_id) == address_id)
+    else {
         return Err(ApiError::not_found("当前客户收货地址里不存在该 address_id"));
     };
+    let source = address_from_row(customer_id, row);
     if source.address_version != expected_version {
         return Err(conflict(
             "address_changed",
@@ -1044,7 +988,10 @@ fn field_dbname(field: &Value) -> &str {
 fn parse_contract_customer_id(root: &Value) -> Result<u64> {
     let mut values = Vec::new();
     for field in header_leaf_fields(root) {
-        if field_dbname(field) == "company" || field_title(field) == "关联客户" {
+        let dbname = field_dbname(field);
+        let title = field_title(field);
+        if dbname.eq_ignore_ascii_case("company") || title == "关联客户" || title == "关联主客户"
+        {
             if let Some(text) = field_raw_text(field.get("value"))? {
                 values.push(text);
             }
@@ -1084,53 +1031,53 @@ fn parse_approval_state(root: &Value) -> ApprovalState {
     }
 }
 
-fn find_contract_role_column(
+fn find_contract_column(
     headers: &[Value],
     role: &str,
-    aliases: &[&str],
+    dbname: &str,
     required: bool,
 ) -> Result<Option<ContractColumn>> {
     let mut matches = Vec::new();
     for (index, _) in headers.iter().enumerate() {
-        let (dbname, title) = header_info(headers, index)?;
-        if aliases.iter().any(|alias| *alias == title) {
-            let cansave = headers
-                .get(index)
-                .and_then(|h| h.get("cansave"))
-                .and_then(Value::as_bool)
-                == Some(true);
-            matches.push(ContractColumn {
-                index,
-                dbname,
-                cansave,
-            });
+        let (actual, _) = header_info(headers, index)?;
+        if actual != dbname {
+            continue;
         }
+        let cansave = headers
+            .get(index)
+            .and_then(|h| h.get("cansave"))
+            .and_then(Value::as_bool)
+            == Some(true);
+        matches.push(ContractColumn {
+            index,
+            dbname: actual,
+            cansave,
+        });
     }
     match matches.len() {
-        0 if required => bail!("合同收货地址表缺少「{role}」列，无法确认收件快照"),
+        0 if required => {
+            bail!("合同收货地址表缺少「{role}」列（dbname={dbname}），无法确认收件快照")
+        }
         0 => Ok(None),
         1 => Ok(matches.into_iter().next()),
-        _ => bail!("合同收货地址表出现多个「{role}」列，无法确定取值列"),
+        _ => bail!("合同收货地址表出现多个「{role}」列（dbname={dbname}），无法确定取值列"),
     }
 }
 
 fn parse_contract_columns(headers: &[Value]) -> Result<ContractColumns> {
+    let address_id = find_contract_column(headers, "addressId", "addressId", false)?;
+    let area_id = find_contract_column(headers, "Areaid", "Areaid", false)?;
     let recipient =
-        find_contract_role_column(headers, "收件人姓名", &["收件人姓名", "收货人姓名"], true)?
-            .expect("required");
-    let mobile =
-        find_contract_role_column(headers, "收件人手机", &["收件人手机", "收货人手机"], true)?
-            .expect("required");
-    let phone =
-        find_contract_role_column(headers, "收件人电话", &["收件人电话", "收货人电话"], true)?
-            .expect("required");
+        find_contract_column(headers, "收件人姓名", "receiver", true)?.expect("required");
+    let mobile = find_contract_column(headers, "收件人手机", "mobile", true)?.expect("required");
+    let phone = find_contract_column(headers, "收件人电话", "phone", true)?.expect("required");
     let address =
-        find_contract_role_column(headers, "收件人地址", &["收件人地址", "收货人地址"], true)?
-            .expect("required");
-    let postal_code =
-        find_contract_role_column(headers, "邮编", &["邮编", "邮政编码"], true)?.expect("required");
-    let remark = find_contract_role_column(headers, "备注", &["备注"], false)?;
+        find_contract_column(headers, "收件人地址", "AllAddress", true)?.expect("required");
+    let postal_code = find_contract_column(headers, "邮编", "zip", true)?.expect("required");
+    let remark = find_contract_column(headers, "备注", "DeliveryRemark", false)?;
     Ok(ContractColumns {
+        address_id,
+        area_id,
         recipient,
         mobile,
         phone,
@@ -1174,6 +1121,15 @@ fn parse_contract_address_info(root: &Value) -> Result<ContractAddressInfo> {
             Some(column) => pick(column, "备注")?,
             None => None,
         };
+        let has_reference = |column: &Option<ContractColumn>, role: &str| -> Result<bool> {
+            let Some(column) = column else {
+                return Ok(false);
+            };
+            let value = pick(column, role)?;
+            Ok(value.as_deref().is_some_and(|text| text != "0"))
+        };
+        let has_reference = has_reference(&columns.address_id, "addressId")?
+            || has_reference(&columns.area_id, "Areaid")?;
         let has_known = !snapshot.is_empty();
         let mut unknown_nonempty = false;
         for index in 0..grid.headers.len() {
@@ -1190,19 +1146,23 @@ fn parse_contract_address_info(root: &Value) -> Result<ContractAddressInfo> {
             remark,
             unknown_nonempty,
             has_known,
+            has_reference,
         });
     }
     let content_rows: Vec<usize> = rows
         .iter()
         .enumerate()
-        .filter(|(_, row)| row.has_known || row.remark.is_some() || row.unknown_nonempty)
+        .filter(|(_, row)| {
+            row.has_known || row.remark.is_some() || row.has_reference || row.unknown_nonempty
+        })
         .map(|(index, _)| index)
         .collect();
     let state = match content_rows.len() {
         0 => TargetAddressState::Empty,
         1 => {
             let row = &rows[content_rows[0]];
-            if !row.has_known && row.remark.is_none() && row.unknown_nonempty {
+            if !row.has_known && row.remark.is_none() && (row.unknown_nonempty || row.has_reference)
+            {
                 TargetAddressState::UnknownContent
             } else {
                 TargetAddressState::Occupied {
@@ -1239,28 +1199,67 @@ fn contract_modify_path(ord: u64) -> String {
     format!("/SYSN/view/sales/contract/contract.ashx?view=Modify&ord={ord}")
 }
 
-async fn fetch_contract_context(
+fn contract_details_path(ord: u64) -> String {
+    format!("{CONTRACT_DETAILS_PATH}?ord={ord}")
+}
+
+async fn fetch_contract_context_at(
     upstream: &Upstream,
     session: &SessionManager,
     ord: u64,
+    path: &str,
+    page_label: &str,
+    hint: &str,
 ) -> ApiResult<ContractContext> {
-    let path = contract_modify_path(ord);
-    let page = upstream.web_get_with(session, &path).await.map_err(|err| {
-        ApiError::upstream(format!("读取合同修改页失败：{err:#}"))
-            .with_hint("合同修改页会加锁，真实上游读取/写入均未在隔离实例验证；禁止对生产使用")
+    let page = upstream.web_get_with(session, path).await.map_err(|err| {
+        ApiError::upstream(format!("读取{page_label}失败：{err:#}")).with_hint(hint)
     })?;
     if page.status == 404 {
         return Err(ApiError::not_found(format!("智邦未找到合同 {ord}")));
     }
     if page.status != 200 {
         return Err(ApiError::upstream(format!(
-            "读取合同修改页返回 HTTP {}",
+            "读取{page_label}返回 HTTP {}",
             page.status
         )));
     }
     let parsed = contracts::parse_contract_page(&page.body)
-        .map_err(|err| upstream_err(format!("解析合同修改页失败：{err}")))?;
+        .map_err(|err| upstream_err(format!("解析{page_label}失败：{err:#}")))?;
     build_contract_context(parsed)
+}
+
+async fn fetch_contract_context(
+    upstream: &Upstream,
+    session: &SessionManager,
+    ord: u64,
+) -> ApiResult<ContractContext> {
+    let path = contract_details_path(ord);
+    fetch_contract_context_at(
+        upstream,
+        session,
+        ord,
+        &path,
+        "合同详情页",
+        "合同详情页返回 uistate=modify 且 lockwatch=true，加锁语义未证实；真实进程暂禁用",
+    )
+    .await
+}
+
+async fn fetch_contract_modify_context(
+    upstream: &Upstream,
+    session: &SessionManager,
+    ord: u64,
+) -> ApiResult<ContractContext> {
+    let path = contract_modify_path(ord);
+    fetch_contract_context_at(
+        upstream,
+        session,
+        ord,
+        &path,
+        "合同修改页",
+        "合同修改页会加锁，仅测试专用离线模拟器可用；禁止对真实上游使用",
+    )
+    .await
 }
 
 fn snapshot_from_state(state: &TargetAddressState) -> ApiResult<Option<ShippingSnapshot>> {
@@ -1283,13 +1282,13 @@ pub async fn get_contract_shipping_address(
     if !cfg.shipping_addresses_enabled {
         return Err(config_disabled(
             "收货地址能力未启用",
-            "仅在确认隔离实例与字段映射后设置 ZB_SHIPPING_ADDRESSES_ENABLED=1；生产地址禁止使用",
+            "仅在确认只读路径与字段映射后设置 ZB_SHIPPING_ADDRESSES_ENABLED=1；当前能力默认关闭",
         ));
     }
     if !cfg.shipping_contract_read_enabled() {
         return Err(config_disabled(
             "合同收货地址读取未启用",
-            "真实上游只有可能锁单的 view=Modify 依据，未验证非锁单只读路径前禁用；离线模拟仅在测试中可用",
+            "ContractDetails.ashx 只读详情页仍返回 uistate=modify/lockwatch=true，加锁语义与已填快照结构未证实；真实进程暂禁用，离线模拟仅在测试中可用",
         ));
     }
     let Some(session) = session else {
@@ -1607,7 +1606,7 @@ pub async fn set_contract_shipping_address(
 
     // 2. 读取目标合同（模拟器内允许；真实路径在上方已硬拒绝）。
     let path = contract_modify_path(ord);
-    let first_page = fetch_contract_context(upstream, session, ord).await?;
+    let first_page = fetch_contract_modify_context(upstream, session, ord).await?;
     if first_page.page.uistate != "modify" {
         return Err(conflict(
             "state_conflict",
@@ -1668,7 +1667,7 @@ pub async fn set_contract_shipping_address(
     verify_contract_has_snapshot_grids(&first_page.page.root)?;
 
     // 3. 提交前再次读取，捕获读后人工修改/并发变化（仍不能替代上游锁/条件更新）。
-    let second_page = fetch_contract_context(upstream, session, ord).await?;
+    let second_page = fetch_contract_modify_context(upstream, session, ord).await?;
     if second_page.page.uistate != "modify" {
         return Err(conflict(
             "state_conflict",
@@ -1818,16 +1817,15 @@ mod tests {
     }
 
     fn address_headers() -> Vec<Value> {
+        // 真实 sendaddresslist.ashx 列表表头（2026-12-16 只读实证）。
         vec![
-            json!({"dbname": "id", "title": "id"}),
-            json!({"dbname": "receiver", "title": "收货人姓名"}),
+            json!({"dbname": "id", "title": "id", "display": "hidden"}),
+            json!({"dbname": "receiver", "title": "收货人"}),
             json!({"dbname": "mobile", "title": "手机"}),
-            json!({"dbname": "tel", "title": "电话"}),
-            json!({"dbname": "addr", "title": "地址"}),
+            json!({"dbname": "phone", "title": "固定电话"}),
+            json!({"dbname": "AllAddress", "title": "收货地址"}),
             json!({"dbname": "zip", "title": "邮编"}),
-            json!({"dbname": "customerId", "title": "关联客户"}),
-            json!({"dbname": "supplierId", "title": "关联供应商"}),
-            json!({"dbname": "memo", "title": "备注"}),
+            json!({"dbname": "DeliveryRemark", "title": "备注"}),
         ]
     }
 
@@ -1883,7 +1881,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_addresses_and_skips_other_customers_and_suppliers() {
+    fn parses_addresses_from_real_columns_and_normalizes_blank_cells() {
         let page = synthetic_page(json!({
             "listview": {
                 "id": "MainList",
@@ -1898,27 +1896,55 @@ mod tests {
         let value = json!({
             "headers": headers,
             "rows": [
-                ["1", "张三", "13800000001", null, "示例地址一", "310000", 7, null, "备注一"],
-                [2, "李四", "13800000002", "", "示例地址二", "", "8", "供应商A", ""],
-                [3, "供应商联系人", "13800000003", null, "示例地址三", null, null, 9, ""]
+                ["1", "张三", "13800000001", null, "示例地址一", "310000", "备注一"],
+                [2, "李四", "13800000002", " ", "示例地址二", "", "  "]
             ]
         });
         let rows = parse_address_rows(&value, &columns, 1).unwrap();
-        assert_eq!(rows.len(), 3);
-        assert_eq!(rows[0].customer_id, Some(7));
-        assert_eq!(rows[1].customer_id, Some(8));
-        assert_eq!(rows[2].customer_id, None);
-        let for_seven: Vec<_> = rows
-            .iter()
-            .filter(|row| row.customer_id == Some(7))
-            .map(|row| address_from_row(7, row))
-            .collect();
-        assert_eq!(for_seven.len(), 1);
-        assert_eq!(for_seven[0].recipient.as_deref(), Some("张三"));
-        assert_eq!(for_seven[0].postal_code.as_deref(), Some("310000"));
-        assert_eq!(for_seven[0].is_default, None);
+        assert_eq!(rows.len(), 2);
+        let first = address_from_row(7, &rows[0]);
+        assert_eq!(first.recipient.as_deref(), Some("张三"));
+        assert_eq!(first.mobile.as_deref(), Some("13800000001"));
+        assert_eq!(first.phone, None);
+        assert_eq!(first.address.as_deref(), Some("示例地址一"));
+        assert_eq!(first.postal_code.as_deref(), Some("310000"));
+        assert_eq!(first.is_default, None);
+        let second = address_from_row(7, &rows[1]);
+        assert_eq!(second.phone, None);
+        assert_eq!(second.postal_code, None);
         // 合成行主键只用于离线样例，不能视为生产已实证主键。
-        assert!(for_seven[0].address_id.starts_with("sa_"));
+        assert!(first.address_id.starts_with("sa_"));
+        assert_ne!(
+            first.address_id, second.address_id,
+            "不同行主键必须生成不同地址标识"
+        );
+    }
+
+    #[test]
+    fn blank_linkbox_json_is_null_but_malformed_json_errors() {
+        let headers = address_headers();
+        let columns = parse_address_columns(&headers).unwrap();
+        let blank_linkbox = json!({
+            "headers": headers,
+            "rows": [[
+                "1",
+                "__json:{\"fieldvalue\":\"\",\"links\":[]}",
+                "",
+                "",
+                "  ",
+                "",
+                ""
+            ]]
+        });
+        let rows = parse_address_rows(&blank_linkbox, &columns, 1).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].snapshot.is_empty());
+
+        let malformed = json!({
+            "headers": address_headers(),
+            "rows": [["1", "__json:{broken", "", "", "", "", ""]]
+        });
+        assert!(parse_address_rows(&malformed, &columns, 1).is_err());
     }
 
     #[test]
@@ -1927,28 +1953,38 @@ mod tests {
         let columns = parse_address_columns(&headers).unwrap();
         let missing_id = json!({
             "headers": headers,
-            "rows": [["", "张三", "13800000001", null, "示例地址", "310000", 7, null, ""]]
+            "rows": [["", "张三", "13800000001", null, "示例地址", "310000", ""]]
         });
         assert!(parse_address_rows(&missing_id, &columns, 1).is_err());
+
+        let zero_id = json!({
+            "headers": headers,
+            "rows": [["0", "张三", "13800000001", null, "示例地址", "310000", ""]]
+        });
+        assert!(parse_address_rows(&zero_id, &columns, 1).is_err());
 
         let duplicate = json!({
             "headers": headers,
             "rows": [
-                ["1", "张三", "13800000001", null, "示例地址", "310000", 7, null, ""],
-                ["1", "李四", "13800000002", null, "示例地址", "310000", 8, null, ""]
+                ["1", "张三", "13800000001", null, "示例地址", "310000", ""],
+                ["1", "李四", "13800000002", null, "示例地址", "310000", ""]
             ]
         });
         let rows = parse_address_rows(&duplicate, &columns, 1).unwrap();
         let mut seen = HashSet::new();
         assert!(rows.iter().any(|row| !seen.insert(row.raw_id.clone())));
 
-        let mut missing_customer_headers = headers.clone();
-        for header in &mut missing_customer_headers {
-            if header["title"] == "关联客户" {
-                header["title"] = json!("关联单位");
+        let mut missing_required_headers = headers.clone();
+        for header in &mut missing_required_headers {
+            if header["dbname"] == "phone" {
+                header["dbname"] = json!("tel");
             }
         }
-        assert!(parse_address_columns(&missing_customer_headers).is_err());
+        assert!(parse_address_columns(&missing_required_headers).is_err());
+
+        let mut duplicate_headers = headers.clone();
+        duplicate_headers[2]["dbname"] = json!("receiver");
+        assert!(parse_address_columns(&duplicate_headers).is_err());
 
         let mut no_id_headers = headers;
         no_id_headers[0] = json!({"dbname": "rid", "title": "id"});
@@ -1961,7 +1997,6 @@ mod tests {
         let rows = [
             AddressRow {
                 raw_id: "1".into(),
-                customer_id: Some(7),
                 snapshot: ShippingSnapshot {
                     recipient: Some("张三".into()),
                     mobile: None,
@@ -1972,7 +2007,6 @@ mod tests {
             },
             AddressRow {
                 raw_id: "1".into(),
-                customer_id: Some(8),
                 snapshot: ShippingSnapshot {
                     recipient: None,
                     mobile: None,
@@ -1988,6 +2022,21 @@ mod tests {
     }
 
     fn contract_page(address_rows: Vec<Value>, timestamp: &str, uistate: &str) -> ContractPage {
+        // 测试用“未来可保存快照列”夹具：真实页目前只有 addressId/receiver/Areaid 的
+        // cansave=true；这里把全部列标成可保存，仅用于覆盖离线整单表单与回读状态机。
+        let expanded_rows: Vec<Value> = address_rows
+            .into_iter()
+            .map(|row| {
+                let mut cells = row.as_array().cloned().unwrap_or_default();
+                if cells.len() == 6 {
+                    // 旧 6 列夹具 [recipient,mobile,phone,address,zip,remark] → 真实 8 列
+                    cells.insert(0, json!("0"));
+                    cells.push(json!("0"));
+                    return json!(cells);
+                }
+                json!(cells)
+            })
+            .collect();
         let root = json!({
             "uistate": uistate,
             "uistatetext": "修改",
@@ -2003,14 +2052,16 @@ mod tests {
                 {
                     "id": "addresslist",
                     "headers": [
+                        {"dbname": "addressId", "title": "addressId", "display": "hidden", "cansave": true},
                         {"dbname": "receiver", "title": "收件人姓名", "cansave": true},
                         {"dbname": "mobile", "title": "收件人手机", "cansave": true},
-                        {"dbname": "tel", "title": "收件人电话", "cansave": true},
-                        {"dbname": "addr", "title": "收件人地址", "cansave": true},
+                        {"dbname": "phone", "title": "收件人电话", "cansave": true},
+                        {"dbname": "AllAddress", "title": "收件人地址", "cansave": true},
                         {"dbname": "zip", "title": "邮编", "cansave": true},
-                        {"dbname": "memo", "title": "备注", "cansave": true}
+                        {"dbname": "DeliveryRemark", "title": "备注", "cansave": true},
+                        {"dbname": "Areaid", "title": "Areaid", "display": "hidden", "cansave": true}
                     ],
-                    "rows": address_rows
+                    "rows": expanded_rows
                 },
                 {
                     "id": "contractlist",
@@ -2020,6 +2071,67 @@ mod tests {
             ]}]
         });
         contracts::parse_contract_page(&synthetic_page(root)).unwrap()
+    }
+
+    #[test]
+    fn real_shape_contract_blank_page_is_empty_and_refuses_snapshot_write() {
+        // 真实 ContractDetails/Add 页形态：Company 标题关联主客户；SpStatus 审批状态；
+        // addresslist 8 列但仅 addressId/receiver/Areaid 的 cansave=true；空白行有 0 哨兵。
+        let root = json!({
+            "uistate": "modify",
+            "uistatetext": "修改",
+            "savetimestamp": "TS-REAL",
+            "groups": [
+                {"fields": [
+                    {"dbname": "Company", "title": "关联主客户", "value": "5890"},
+                    {"dbname": "SpStatus", "title": "审批状态", "value": "无需审批"},
+                    {"dbname": "Complete1Name", "title": "合同状态", "value": "生效执行中"}
+                ]},
+                {"fields": [
+                    {"dbname": "addresslist", "uitype": "listview", "value": ""},
+                    {"dbname": "contractlist", "uitype": "listview", "value": ""}
+                ]}
+            ],
+            "layers": [{"children": [
+                {
+                    "id": "addresslist",
+                    "headers": [
+                        {"dbname": "addressId", "title": "addressId", "display": "hidden", "cansave": true},
+                        {"dbname": "receiver", "title": "收件人姓名", "display": "editable", "cansave": true, "uitype": "linkbox"},
+                        {"dbname": "mobile", "title": "收件人手机", "display": "editable"},
+                        {"dbname": "phone", "title": "收件人电话", "display": "editable"},
+                        {"dbname": "AllAddress", "title": "收件人地址", "display": "editable"},
+                        {"dbname": "zip", "title": "邮编", "display": "editable"},
+                        {"dbname": "DeliveryRemark", "title": "备注", "display": "editable"},
+                        {"dbname": "Areaid", "title": "Areaid", "display": "hidden", "cansave": true}
+                    ],
+                    "rows": [[
+                        0,
+                        "__json:{\"fieldvalue\":\"\",\"links\":[]}",
+                        "",
+                        "",
+                        " ",
+                        "",
+                        "",
+                        "0"
+                    ]]
+                },
+                {
+                    "id": "contractlist",
+                    "headers": [{"dbname": "id", "cansave": true}],
+                    "rows": [["64"]]
+                }
+            ]}]
+        });
+        let page = contracts::parse_contract_page(&synthetic_page(root)).unwrap();
+        let context = build_contract_context(page).unwrap();
+        assert_eq!(context.customer_id, 5890);
+        assert_eq!(context.approval, ApprovalState::Allowed);
+        assert!(matches!(context.address.state, TargetAddressState::Empty));
+        assert_eq!(snapshot_from_state(&context.address.state).unwrap(), None);
+        let err = writable_address_columns(&context.address.columns).unwrap_err();
+        assert_eq!(err.code, "state_conflict", "{err:?}");
+        assert!(err.message.contains("不可保存"), "{err:?}");
     }
 
     #[test]
@@ -2081,10 +2193,31 @@ mod tests {
         let (names, rows) = table.split_once(ROW_SEP).unwrap();
         let names: Vec<&str> = names.split(FIELD_SEP).collect();
         let cells: Vec<&str> = rows.split(FIELD_SEP).collect();
-        assert_eq!(names, ["receiver", "mobile", "tel", "addr", "zip", "memo"]);
+        assert_eq!(
+            names,
+            [
+                "addressId",
+                "receiver",
+                "mobile",
+                "phone",
+                "AllAddress",
+                "zip",
+                "DeliveryRemark",
+                "Areaid"
+            ]
+        );
         assert_eq!(
             cells,
-            ["张三", "13800000000", "", "示例路 1 号", "310000", ""]
+            [
+                "0",
+                "张三",
+                "13800000000",
+                "",
+                "示例路 1 号",
+                "310000",
+                "",
+                "0"
+            ]
         );
     }
 
@@ -2231,27 +2364,34 @@ mod tests {
 
     fn cells_for(snapshot: &ShippingSnapshot, remark: &str) -> Vec<String> {
         vec![
+            "0".to_string(),
             snapshot.recipient.clone().unwrap_or_default(),
             snapshot.mobile.clone().unwrap_or_default(),
             snapshot.phone.clone().unwrap_or_default(),
             snapshot.address.clone().unwrap_or_default(),
             snapshot.postal_code.clone().unwrap_or_default(),
             remark.to_string(),
+            "0".to_string(),
         ]
     }
 
     fn empty_cells() -> Vec<String> {
-        vec![String::new(); 6]
+        ["0", "", "", "", "", "", "", "0"]
+            .into_iter()
+            .map(str::to_string)
+            .collect()
     }
 
     fn contract_root(rows: Vec<Vec<String>>, approval: &str, uistate: &str, company: u64) -> Value {
+        // 测试用“快照列可保存”夹具；真实页只有 addressId/receiver/Areaid 可保存，
+        // 真实形态的拒绝路径由 real_shape_contract_blank_page_is_empty_and_refuses_snapshot_write 覆盖。
         json!({
             "uistate": uistate,
             "uistatetext": "修改",
             "savetimestamp": "TS1",
             "groups": [{"fields": [
-                {"dbname": "company", "title": "关联客户", "value": company.to_string()},
-                {"dbname": "approval", "title": "审批状态", "value": approval},
+                {"dbname": "Company", "title": "关联主客户", "value": company.to_string()},
+                {"dbname": "SpStatus", "title": "审批状态", "value": approval},
                 {"dbname": "remark", "title": "备注", "value": "保留的表头备注"},
                 {"dbname": "addresslist", "uitype": "listview"},
                 {"dbname": "contractlist", "uitype": "listview"}
@@ -2260,12 +2400,14 @@ mod tests {
                 {
                     "id": "addresslist",
                     "headers": [
+                        {"dbname": "addressId", "title": "addressId", "cansave": true},
                         {"dbname": "receiver", "title": "收件人姓名", "cansave": true},
                         {"dbname": "mobile", "title": "收件人手机", "cansave": true},
-                        {"dbname": "tel", "title": "收件人电话", "cansave": true},
-                        {"dbname": "addr", "title": "收件人地址", "cansave": true},
+                        {"dbname": "phone", "title": "收件人电话", "cansave": true},
+                        {"dbname": "AllAddress", "title": "收件人地址", "cansave": true},
                         {"dbname": "zip", "title": "邮编", "cansave": true},
-                        {"dbname": "memo", "title": "备注", "cansave": true}
+                        {"dbname": "DeliveryRemark", "title": "备注", "cansave": true},
+                        {"dbname": "Areaid", "title": "Areaid", "cansave": true}
                     ],
                     "rows": rows
                 },
@@ -2286,11 +2428,10 @@ mod tests {
         json!({
             "headers": address_headers(),
             "rows": [
-                ["row-1", "张三", "13800000000", null, "示例路 1 号", "310000", 7, null, "样例备注"],
-                ["row-2", "李四", "13900000000", "010-0", "示例路 2 号", "100000", 8, null, ""],
-                ["row-3", "供应商联系人", "13700000000", null, "示例路 3 号", null, null, 9, ""]
+                ["row-1", "张三", "13800000000", null, "示例路 1 号", "310000", "样例备注"],
+                ["row-2", "李四", "13900000000", "010-0", "示例路 2 号", "100000", ""]
             ],
-            "page": {"recordcount": 3, "pagesize": 500, "pageindex": 1, "pagecount": 1}
+            "page": {"recordcount": 2, "pagesize": 500, "pageindex": 1, "pagecount": 1}
         })
     }
 
@@ -2310,6 +2451,8 @@ mod tests {
         save_count: usize,
         contract_get_count: usize,
         list_post_count: usize,
+        list_get_uris: Vec<String>,
+        list_post_uris: Vec<String>,
         last_save_form: Option<String>,
     }
 
@@ -2328,6 +2471,8 @@ mod tests {
                 save_count: 0,
                 contract_get_count: 0,
                 list_post_count: 0,
+                list_get_uris: Vec::new(),
+                list_post_uris: Vec::new(),
                 last_save_form: None,
             }
         }
@@ -2401,19 +2546,32 @@ mod tests {
                 "登录成功",
             )
         }
-        async fn list_page() -> impl IntoResponse {
+        async fn list_page(
+            AxumState(state): AxumState<Shared>,
+            uri: axum::http::Uri,
+        ) -> impl IntoResponse {
+            state
+                .lock()
+                .expect("测试锁未中毒")
+                .list_get_uris
+                .push(uri.to_string());
             let page = json!({
                 "listview": {"id": "MainList", "viewstate": "GZ$mock-list", "headers": [], "rows": []}
             });
             format!("<html><script>window.PageInitParams[0]={page};</script></html>")
         }
-        async fn list_ajax(AxumState(state): AxumState<Shared>, body: String) -> Response {
+        async fn list_ajax(
+            AxumState(state): AxumState<Shared>,
+            uri: axum::http::Uri,
+            body: String,
+        ) -> Response {
             let pageindex = mock_form_field(&body, "__ListViewPageInfo")
                 .and_then(|value| serde_json::from_str::<Value>(&value).ok())
                 .and_then(|value| value.get("pageindex").and_then(Value::as_u64))
                 .unwrap_or(1) as usize;
             let mut state = state.lock().expect("测试锁未中毒");
             state.list_post_count += 1;
+            state.list_post_uris.push(uri.to_string());
             let index = pageindex
                 .saturating_sub(1)
                 .min(state.list_responses.len().saturating_sub(1));
@@ -2470,6 +2628,7 @@ mod tests {
                 "/SYSN/view/sales/contract/contract.ashx",
                 get(contract_get).post(contract_save),
             )
+            .route(CONTRACT_DETAILS_PATH, get(contract_get))
             .with_state(shared.clone());
         (serve_mock(app).await, shared)
     }
@@ -2710,7 +2869,7 @@ mod tests {
             );
         }
 
-        // 2) 跨客户地址：用客户 8 的地址设置客户 7 的合同 -> customer_mismatch。
+        // 2) 跨客户地址标识不能命中当前客户列表（来源已按 company 服务端过滤）-> 404，零提交。
         let other = request_for(8, "row-2", &sample_snapshot_other());
         let cross = SetShippingRequest {
             customer_id: 7,
@@ -2718,10 +2877,10 @@ mod tests {
         };
         let (result, shared) =
             run_set(MockState::new(vec![empty_contract_root()]), 48, cross).await;
-        expect_error(result, 409, "customer_mismatch");
+        expect_error(result, 404, "not_found");
         assert_eq!(shared.lock().unwrap().save_count, 0);
 
-        // 3) 供应商行不能当作客户地址：返回 404，零提交。
+        // 3) 不存在的行主键不能当作客户地址：返回 404，零提交。
         let supplier = request_for(7, "row-3", &desired);
         let (result, shared) =
             run_set(MockState::new(vec![empty_contract_root()]), 48, supplier).await;
@@ -2732,20 +2891,24 @@ mod tests {
         for cells in [
             cells_for(&sample_snapshot_other(), ""),
             vec![
+                "0".into(),
                 "张三".into(),
                 String::new(),
                 String::new(),
                 String::new(),
                 String::new(),
                 String::new(),
+                "0".into(),
             ],
             vec![
+                "0".into(),
                 String::new(),
                 String::new(),
                 String::new(),
                 String::new(),
                 String::new(),
                 "人工备注".into(),
+                "0".into(),
             ],
         ] {
             let root = contract_root(vec![cells], "未审核", "modify", 7);
@@ -2801,7 +2964,11 @@ mod tests {
                             if let Some(headers) =
                                 child.get_mut("headers").and_then(Value::as_array_mut)
                             {
-                                headers[0]["cansave"] = json!(false);
+                                for header in headers {
+                                    if header["dbname"] == "mobile" {
+                                        header["cansave"] = json!(false);
+                                    }
+                                }
                             }
                         }
                     }
@@ -2842,11 +3009,28 @@ mod tests {
 
     #[tokio::test]
     async fn mock_list_errors_never_become_empty_or_partial() {
+        // 先验证真实来源协议：GET 列表壳带 company，POST 回调带 company&jax=zb。
+        let ok_state = MockState::new(vec![]);
+        let (list_result, shared) = run_list(ok_state, 7).await;
+        let list = list_result.expect("正常列表应成功");
+        assert_eq!(list.addresses.len(), 2);
+        {
+            let shared = shared.lock().unwrap();
+            assert_eq!(
+                shared.list_get_uris,
+                vec![format!("{CUSTOMER_ADDRESSES_PATH}?company=7")]
+            );
+            assert_eq!(
+                shared.list_post_uris,
+                vec![format!("{CUSTOMER_ADDRESSES_PATH}?company=7&jax=zb")]
+            );
+        }
+
         // recordcount 与行数不符（分页不全）-> 502 upstream_error，而不是空数组。
         let mut incomplete = MockState::new(vec![]);
         incomplete.list_responses = vec![json!({
             "headers": address_headers(),
-            "rows": [["row-1", "张三", "13800000000", null, "示例路 1 号", "310000", 7, null, ""]],
+            "rows": [["row-1", "张三", "13800000000", null, "示例路 1 号", "310000", ""]],
             "page": {"recordcount": 5, "pagesize": 500, "pageindex": 1, "pagecount": 1}
         })];
         let (result, shared) = run_list(incomplete, 7).await;
@@ -2860,7 +3044,7 @@ mod tests {
         let mut duplicate = MockState::new(vec![]);
         let page = json!({
             "headers": address_headers(),
-            "rows": [["row-1", "张三", "13800000000", null, "示例路 1 号", "310000", 7, null, ""]],
+            "rows": [["row-1", "张三", "13800000000", null, "示例路 1 号", "310000", ""]],
             "page": {"recordcount": 2, "pagesize": 500, "pageindex": 1, "pagecount": 2}
         });
         duplicate.list_responses = vec![page.clone(), page];
@@ -2873,12 +3057,58 @@ mod tests {
         let mut missing_id = MockState::new(vec![]);
         missing_id.list_responses = vec![json!({
             "headers": address_headers(),
-            "rows": [["", "张三", "13800000000", null, "示例路 1 号", "310000", 7, null, ""]],
+            "rows": [["", "张三", "13800000000", null, "示例路 1 号", "310000", ""]],
             "page": {"recordcount": 1, "pagesize": 500, "pageindex": 1, "pagecount": 1}
         })];
         let (result, _) = run_list(missing_id, 7).await;
         let err = result.expect_err("缺失行主键必须报错");
         assert_eq!(err.status.as_u16(), 502, "{err:?}");
         assert!(err.message.contains("行主键"), "{err:?}");
+
+        // 列数变了（真实 7 列，响应给 8 列）也必须报错，不能静默忽略多列。
+        let mut extra_cell = MockState::new(vec![]);
+        extra_cell.list_responses = vec![json!({
+            "headers": address_headers(),
+            "rows": [["row-1", "张三", "13800000000", null, "示例路 1 号", "310000", "", "extra"]],
+            "page": {"recordcount": 1, "pagesize": 500, "pageindex": 1, "pagecount": 1}
+        })];
+        let (result, _) = run_list(extra_cell, 7).await;
+        let err = result.expect_err("列数变化必须报错");
+        assert_eq!(err.status.as_u16(), 502, "{err:?}");
+        assert!(err.message.contains("列数"), "{err:?}");
+
+        // 空列表：recordcount=0 且表头完整时才是合法空数组。
+        let mut empty = MockState::new(vec![]);
+        empty.list_responses = vec![json!({
+            "headers": address_headers(),
+            "rows": [],
+            "page": {"recordcount": 0, "pagesize": 500, "pageindex": 1, "pagecount": 0}
+        })];
+        let (result, _) = run_list(empty, 7).await;
+        assert!(result
+            .expect("结构完整的空列表应返回空地址列表")
+            .addresses
+            .is_empty());
+
+        // 跨页表头变化（第二页多出额外列）必须报错，不能静默按不同列定义继续拼接。
+        let mut changed_headers = MockState::new(vec![]);
+        let mut page2_headers = address_headers();
+        page2_headers.push(json!({"dbname": "Extra", "title": "额外列"}));
+        changed_headers.list_responses = vec![
+            json!({
+                "headers": address_headers(),
+                "rows": [["row-1", "张三", "13800000000", null, "示例路 1 号", "310000", ""]],
+                "page": {"recordcount": 2, "pagesize": 500, "pageindex": 1, "pagecount": 2}
+            }),
+            json!({
+                "headers": page2_headers,
+                "rows": [["row-2", "李四", "13900000000", null, "示例路 2 号", "100000", "", "x"]],
+                "page": {"recordcount": 2, "pagesize": 500, "pageindex": 2, "pagecount": 2}
+            }),
+        ];
+        let (result, _) = run_list(changed_headers, 7).await;
+        let err = result.expect_err("跨页表头变化必须报错");
+        assert_eq!(err.status.as_u16(), 502, "{err:?}");
+        assert!(err.message.contains("列定义不一致"), "{err:?}");
     }
 }

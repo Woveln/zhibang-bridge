@@ -1,4 +1,4 @@
-# 客户收货地址与合同收货地址：证据边界与隔离验收清单
+# 客户收货地址与合同收货地址：证据边界与验收清单
 
 本文件说明 `GET /v1/customers/{customer_id}/shipping-addresses`、
 `GET /v1/contracts/{ord}/shipping-address` 与 `PUT /v1/contracts/{ord}/shipping-address`
@@ -7,84 +7,267 @@
 
 ## 1. 当前状态（重要）
 
-- 代码已实现：页面解析、地址版本哈希、写前重读、冲突判定、整单表单重建（只改收货地址表）、
-  保存响应分类、回读对拍、提交超时/异常后的对账语义、路由、healthz 能力字段。
-- 已运行验证：仅离线单元测试 + 本地假上游 HTTP 路由测试（合成页面/合成行主键）。
-- **未运行验证**：没有访问真实智邦实例，没有打开过 `view=Modify`，没有做任何写入。
+- 2026-12-16 已通过现有生产网关做过**严格只读抽查**（单并发、未新增登录或重登、未写入、
+  未打开 `view=Modify`、未触发履约/财务动作，临时原始页面解析后已删除）：
+  - 客户收货地址来源已纠正为 `sendaddresslist.ashx?company={customer_id}`，不是
+    「收货信息管理」页 `ReceiveGoodsList.ashx`；
+  - 合同添加/详情页 `addresslist` 网格的真实列、空白行哨兵与 `cansave` 已核对；
+  - 只读 OpenAPI 合同详情与移动端合同列表已抽查：未提供可替代的客户收货地址列表，
+    且 OpenAPI 合同详情不返回客户 ID。
+- 已运行验证：离线单元测试 + 本地假上游 HTTP 路由测试（合成页面、合成行主键），
+  以及上述生产只读页面抽查。
+- **仍未验证**：`sendaddresslist.ashx` 的列表回调（`?jax=zb` POST）真实响应结构/分页/
+  默认标记/客户过滤；非空合同 `addresslist` 的单元格形态；合同详情页的加锁与释放语义；
+  任何真实写入、审批/通知/履约影响。
 - **真实进程的硬限制**：
   - `PUT /v1/contracts/{ord}/shipping-address` 只可能在测试专用离线模拟器里执行；生产二进制
     的模拟器标志恒为 `false`，即使同时打开两个环境开关，也会在访问上游前返回
     `500 config_error`，不打开可能锁单的 `view=Modify`，不提交整单保存。
-  - `GET /v1/contracts/{ord}/shipping-address` 依赖可能加锁的 `view=Modify`，未验证非锁单
-    只读路径前同样只允许离线模拟器；真实进程恒返回 `500 config_error`。
-  - `GET /v1/customers/{id}/shipping-addresses` 读取「收货信息管理」页，可由
-    `ZB_SHIPPING_ADDRESSES_ENABLED` 显式打开（默认关闭）；该页字段映射尚未经隔离实例验证，
-    解析失败会显式报错，不会返回空数组冒充成功。生产环境不应在未完成第 4 节验收前打开。
+  - `GET /v1/contracts/{ord}/shipping-address` 代码使用 `ContractDetails.ashx?ord=...`，但
+    真实页面仍返回 `uistate=modify` 且 `control.lockwatch=true`，加锁语义、释放方式与已填
+    地址快照结构均未证实；真实进程同样恒返回 `500 config_error`，只允许离线模拟器。
+  - `GET /v1/customers/{id}/shipping-addresses` 由 `ZB_SHIPPING_ADDRESSES_ENABLED` 显式打开
+    （默认关闭）。打开后只做只读页面 GET + 列表回调 POST；但回调结构与字段映射尚未在生产
+    实证，解析不符会返回 `502 upstream_error`，不会用空数组冒充成功。未完成第 5 节前不应
+    在生产打开。
 
-## 2. 已有证据（来自 `zhibang-erp` 只读手册与仓库既有页面模型）
+## 2. 真实只读证据（2026-12-16 抽查，脱敏记录）
 
 | 项目 | 证据 | 可信度边界 |
 | --- | --- | --- |
-| 「收货信息管理」页面路径 `/SYSN/uview/stock/Pages/Logistics/ReceiveGoodsList.ashx` | 功能手册「库存 › 物流管理 › 物流设置 › 收货信息管理」 | 路径存在 |
-| 列表列标题：收货人姓名、手机、电话、地址、关联客户、关联供应商、备注 | 同上 | 只有列标题；真实 `dbname`、列顺序、行主键未验证 |
-| 分页存在（1195 条 / 120 页） | 同上 | 实际回调协议（是否 `?jax=zb`）与分页字段未验证 |
-| 合同添加页收货字段 UI 名：收件人姓名、手机、电话、地址、邮编、备注 | 功能手册「销售合同」 | 现有合成样例的 `addresslist` 表格结构未在隔离实例核对 |
-| 合同修改页审批控制三档：修改后无需审批 / 修改后需要审批 / 审批通过后不允许修改 | 手册「合同修改」`set_ht.asp` | 页面里审批状态字段名与取值未验证；不能据此推断自动反审/重审行为 |
+| 客户地址真实来源 | 合同添加页 `contract.ashx?view=Add` 的 `addresslist` 内 `receiver` 列是 linkbox，其 autocomplete `url` 为 `../../../../SYSN/view/store/sent/sendaddresslist.ashx?company=@[company]`，`returndatacols` 映射 `addressId=id, receiver=receiver, mobile=mobile, phone=phone, AllAddress=AllAddress, zip=zip, DeliveryRemark=DeliveryRemark` | 证明销售开单合同页的客户地址选址来自该列表，不是「收货信息管理」 |
+| `GET /SYSN/view/store/sent/sendaddresslist.ashx?company={id}` 列表壳 | 200；页面标题「收货地址」；存在 `PageInitParams`；`listview`：`MainList`、`keyfield=id`、`loadstate=noload`、`rows=0`、`page{recordcount:0,pagesize:10,pageindex:1,pagecount:0}`；表头可见列 `receiver/手机/固定电话/收货地址/邮编/DeliveryRemark` 与隐藏 `id`；**无关联客户/供应商列**；检索键 `person`、`serchkey`、`serchkeyTxt`、`personadress`；按钮「添加收货地址」→ `SendAddress.ashx?fromtype=list&company={id}&dataType=0` | 列表壳证据；**`?jax=zb` 回调 JSON 尚未经现有网关执行验证** |
+| 地址添加页 `SendAddress.ashx?fromtype=list&company={id}&dataType=0` | 标题「收货地址添加」，`uistate=add`；字段含 `fromtype/person/company/wxUserId/fromWX/ShowOnPC`、`receiver`（含 changer 的 selectbox）、`phone`、`mobile`、`AreaIds`、`AreaSelect_0..3`、`Address2`、`Address`、`zip`、`istelDefault`（复选框「设为默认」）、`DeliveryRemark` | 默认标记在添加页存在；列表回调是否返回默认标记未验 |
+| 客户地址列表权限/操作 | 列表 `listview.ui`：`checkbox=true`、`canfilter=true`、`editmodel=false`、`caninsert=false`；内联 `SysConfig AppVersion 32.27` | 未见列表内默认标记列或专用“设为默认”操作 |
+| 合同添加/详情页 `addresslist` | 真实列（顺序）`addressId`、`receiver`（linkbox）、`mobile`、`phone`、`AllAddress`、`zip`、`DeliveryRemark`、`Areaid`；**仅 `addressId`、`receiver`、`Areaid` 的 `cansave=true`**，其余收件快照列为 editable 但无 `cansave` | 现有按快照列重建整单表单的写入方式在真实页会被拒；不能声称真实可写 |
+| 空白合同地址行形态 | `addressId=0`（数字）、`receiver="__json:{\"fieldvalue\":\"\",\"links\":[]}"`、`AllAddress=" "`（空格）、`Areaid="0"`，其余空 | 非空行的 `__json`/`addressId`/`Areaid` 形态仍未验；空白行现按 `Empty` 处理 |
+| 合同只读详情页 | 合同列表页 `detailsurl` 指向 `/SYSN/view/sales/contract/ContractDetails.ashx?ord={ord}`；页面标题「合同详情」；存在字段 `Company`（标题「关联主客户」）、`Company1`、`SpStatus`（标题「审批状态」）、`Complete1Name`（合同状态）、`mZt1`（出库状态）、`mZt2`（发货状态）、`PlanPreStatus` 等；`addresslist` 表同上；页面返回 `uistate=modify`、`control.lockwatch=true`，含 18 个操作按钮（「修改」→ `contract.ashx?view=Modify&ord=...`、删除、审核、预收款、换货、退货等） | `lockwatch=true` 是否导致 GET 加锁、如何释放未验；发现后已停止重复打开，不在真实流程使用 |
+| OpenAPI `POST /webapi/v3/sales/contract/detail` | 传 `{"ord":...}` 返回 200 JSON，顶层 `Data/Code/Msg`；`Data` 含 `Htid`、`SpStatus`、`Complete1Name`、`mZt1`、`mZt2`、`PlanPreStatus`、`contractlist`、`addresslist`、`paybacklist`、`paybackInvoicelist`、`execListview`、`sendlist`、`kuoutlist`、`Changelist` 等；两份被授权抽查的历史合同 `Data.addresslist` 均为 `[]`；**响应没有客户 ID 字段** | 可作为非锁只读合同信息/字段核对来源，但不能证明非空地址行结构，也不能单独证明合同归属客户 |
+| 移动端 `POST /sysa/mobilephone/salesmanage/contract/billlist.asp` | 按 `htbh` 精确查询可唯一命中并返回 `ord`、`htid`、`khmc`、金额/状态/日期等列；`ord` 是字符串；负例不存在返回 0 行。列里**没有收货地址**；`khmc` 仅显示散列化客户名（不能作为客户主键或归属校验依据） | 不是客户地址查询接口；只用于只读定位合同与交叉核对 |
+| 等价只读 OpenAPI / 移动端客户选址查询 | 仓库已有文档（[API.md](API.md)、[REVERSE-ENGINEERING.md](REVERSE-ENGINEERING.md)）与 `zhibang-erp` 功能手册中，未找到已文档化的只读 OpenAPI 或移动端客户收货地址列表接口；OpenAPI 230 个接口仅知没有价格方案端点，不能据此断言一定没有地址端点，但**没有证据就不猜测路由** | 需要通过官方接口文档/管理界面进一步确认；当前不调用任何猜测路径 |
+
+「收货信息管理」页 `/SYSN/uview/stock/Pages/Logistics/ReceiveGoodsList.ashx` 已确认是物流设置下
+的另一套页面（标题「收货信息管理」，列为收货人/手机/电话/地址/关联客户/关联供应商/备注），
+**不是**合同添加页 `addresslist` 的客户选址来源，代码已不使用该页。
 
 ## 3. 未验证项（不得当成已证实）
 
-1. 「收货信息管理」页的列表回调协议、`listview` 控件 ID、隐藏域协议、真实列 `dbname`；
-2. 地址行主键的真实列名与取值（测试里的 `row-1`/`row-2` 是合成值，**不是**已实证的客户地址主键）；
-3. 「关联客户」单元格的真实结构（数字 ID、JSON、下拉文本等）；关联供应商行如何与客户行区分；
-4. 是否存在默认地址标记、邮编列是否在所有实例存在、备注语义；
-5. **「收货信息管理」页的地址是否就是销售开单页的客户选址来源**（需单独验证，不能互相假设）；
-6. 合同修改页 `addresslist` 网格的真实 ID、列 `dbname`、表头 `cansave` 与行主键；
-7. 审批状态字段名/枚举、创建后是否自动审核、设置收货地址是否触发重审；网关不调用反审或重审；
-8. 是否存在专用设址入口；当前只验证了「整单保存表单里只重建 addresslist 并保留其它网格/表头」
-   的离线路径；
-9. 页面锁/条件更新语义（`savetimestamp` 是否构成可靠并发保护）、超时后上游是否可能仍执行；
-10. OpenAPI/移动端是否存在可用的地址接口。
+1. `sendaddresslist.ashx?company={id}&jax=zb` 列表回调的真实协议与结构：请求方法/POST 表单字段、
+   是否必须携带 ViewState、响应顶层字段、`headers[].dbname`/顺序/额外列、`rows[][]` 单元格
+   类型（普通字符串、数字、`__json` 包装等）、行主键 `id` 的真实类型与取值形态、分页
+   `page` 语义（`recordcount/pagesize/pageindex/pagecount`）以及末页/空列表形态。
+2. 默认标记：添加页有 `istelDefault` 复选框，但列表页头未见默认列，回调是否另有字段、取值
+   类型为何均未验；`is_default` 对外保持 `null`。
+3. 客户归属过滤：列表响应没有客户/供应商列；`company` 参数是否严格服务端过滤、跨客户是否
+   绝对隔离，尚未用两个客户样本交叉验证。不能凭客户名或本地哈希声称归属已证实；写入前仍
+   核对合同页 `Company` 与请求 `customer_id`。
+4. 合同 `addresslist` 非空快照：目前只观察到空白行与 OpenAPI 的 `[]`；非空时
+   `receiver` linkbox 的 `fieldvalue/links` 形态、`mobile/phone/AllAddress/zip` 是否带
+   `__json` 包装、`addressId` 是否引用客户地址 `id`、`Areaid` 非零含义均未验。
+5. 合同锁与客户主键来源：`ContractDetails.ashx` 仍返回 `uistate=modify` 且
+   `control.lockwatch=true`；GET 是否加锁、锁超时/释放方式未知。OpenAPI 合同详情无客户 ID；
+   移动合同列表只有散列化 `khmc`，不能当客户主键；`ContractDetails` 的 `Company` 字段因
+   可能加锁也不能算已证实的无锁客户主键来源。因此合同 GET/PUT 在真实进程继续禁用。
+6. 专用设址入口与真实可写性：现有整单路径会重建 `addresslist` 快照列，但真实页只有
+   `addressId/receiver/Areaid` 带 `cansave=true`；不存在已验证的专用、可编辑、不触发实际履约
+   的设址入口或测试合同。真实写入会触发何种审批/通知/履约/财务影响未验。
+7. 自动化审核/重审行为、保存后是否需要释放锁、保存响应分类（成功/拒绝/重复/不确定）在真实
+   页面的实际文案与状态码未验。
+8. 管理员在正常界面使用客户地址列表时的真实分页来源（每次翻页是否重发 POST、pagesize 是否
+   可调）与默认地址 UI 展示规则。
 
-在以上项目未通过隔离实例验收前，真实上游写入保持禁用，属于正式交付边界，不是待办开关。
+## 4. 管理员按正常界面选定客户后可采集的最小脱敏结构清单
 
-## 4. 隔离实例验收顺序（未执行；禁止在生产或旧手册地址上做）
+目的：在**不新增登录、不借用会话、不转发网页 POST、不输出真实个人信息**的前提下，由管理员在
+正常界面只读选定客户，仅回传列表回调的**结构与类型**，用于补齐第 3 节缺口。管理员只观察一次
+正常加载，不执行保存、修改、删除、设为默认、审核或任何写操作。
 
-前置：必须使用运维确认的**隔离账套/实例**与专用账号，禁止复用生产会话，禁止在 `192.168.2.49:2022`
-或任何指向生产的 8099 地址上执行；先确认不会触发登录失败锁定。每一步先只读抓取页面/回调，
-确认响应形态后再考虑任何写入。
+### 4.1 采集边界
 
-1. **核对来源一致性**：只读比较「收货信息管理」页与客户开单选址来源，确认地址集合、行主键、
-   关联客户结构一致；不一致则停止接入。
-2. **核对列表协议**：记录 `ReceiveGoodsList.ashx` 的分页请求参数、返回 `headers[].dbname` 与
-   `page` 字段；确认行主键唯一、空值形态、跨页表头一致、`association` 单元格结构；把真实
-   脱敏样本（不含客户名/电话/地址）补进回归夹具与 `REVERSE-ENGINEERING.md`。
-3. **核对合同修改页**：确认 `uistate=modify`、`addresslist` 网格 ID、各列 `dbname`/`cansave`、
-   审批状态字段名和「未审核/无需审批/已审核」等实际取值；确认打开修改页是否加锁以及解锁方式。
-4. **核对审批时序**：在隔离合同上确认创建后是否自动审核、未审核/已审核能否设址、保存是否触发
-   重审；网关只允许在明确「未审核/无需审批」时尝试，不自动反审/重审。
-5. **核对锁与并发**：确认 `savetimestamp` 是否是可靠的条件更新依据；否则真实写入继续禁用，
-   不能仅因「写前读了一次空地址」就放行整单保存。
-6. **再验证写入**：先用专用测试合同验证整单表单仅改变 `addresslist`，其它表头字段、明细、
-   财审、返利逐字节/逐字段回读不变；再验证拒绝文案、重复提交、超时回读、人工修改冲突。
-7. **回传证据**：把脱敏页面固件、字段映射与验收记录更新到仓库；不要把生产页面含客户名、电话、
-   地址贴进仓库或日志。
+允许采集并回传：
 
-## 5. 已覆盖的离线语义（合成夹具）
+- HTTP 方法、路径、查询参数**名称与类型**（例如 `company` 为整数占位 `<customer_id>`、
+  `jax` 为字符串 `"zb"`），响应状态码与 `Content-Type`；
+- JSON 顶层键名与类型；`headers[]` 的 `dbname`、`title` 与其它属性名/类型；
+- `page` 对象的字段名/类型与整数计数（计数不是个人信息，可给数值或写 `N`）；
+- 每列的 JSON 类型：`string` / `number` / `boolean` / `null` / `object` / `array`；
+  字符串是否以 `__json:` 开头及内部对象的键名/类型；是否为空值、是否为 `"0"` 哨兵；
+- 是否存在默认标记列/字段、是否存在客户/供应商列（字段名/类型；不存在就写不存在）；
+- 列表页按钮名称、是否有默认标记展示（只写结论，不截图含数据的页面）。
 
-- 客户列表：分页拼接、跨页表头一致、recordcount 与去重后行数一致；缺行主键、重复主键、缺列、
-  重复标题列、未知关联客户结构、分页不全一律报错，不返回空列表/残缺列表；供应商行不进入客户列表。
+禁止采集或回传：
+
+- 整页 HTML、HAR、原始响应全文、浏览器 Cookie/`Set-Cookie`、`session`/Token；
+- `__ViewState`/ViewState 值（只允许写“存在且以 `GZ$` 开头”）、任何防伪/签名值；
+- 真实行值：客户名、收货人、手机号、固定电话、详细地址、邮编、备注、真实行主键 `id`、
+  真实客户 ID 或合同编号；
+- 任何修改/保存/删除/设为默认/审核操作后的结果。
+
+### 4.2 最小结构清单（逐项核对并回传）
+
+**A. 请求侧**
+
+1. 触发动作：正常界面「合同添加」→ 选择客户 → 点击/展开收货人地址选择后的那一次列表加载
+   （只读选择，不点保存）。
+2. 列表壳：`method` + `path` + query 参数名/类型（`company=<customer_id 整数>`）；
+   页面标题/控件 id（如 `MainList`）与是否存在 `jax=zb` 回调。
+3. 列表回调（若有 POST）：
+   - 方法与 URL（query 参数名/类型，值用占位符/固定非敏感标志）；
+   - `Content-Type`；
+   - 表单字段名列表及每个字段的类型；隐藏字段只报“存在/前缀”，不报值；
+   - `__ListViewPageInfo`（或等价分页字段）的 JSON 键名与类型；
+   - 是否回填 `__ViewState`（只写：存在且以 `GZ$` 开头 / 存在但前缀不同 / 不存在）；
+   - `__ListViewID` 的控件 ID、`__ajaxsign`、`__sys_msgid` 等字段名与值类型（如果值只是
+     固定常量/控件名可写常量本身，不写会话相关值）。
+
+**B. 响应侧（只给结构与类型，不给行值）**
+
+4. 顶层：HTTP 状态码、`Content-Type`、顶层键名及 JSON 类型（数组注明元素类型）。
+5. `headers`：按顺序给出每个表头的 `dbname`（必填，字符串）、`title`（字符串）、
+   其它属性名/类型（如 `display`、`cansave`、`width`）；并注明是否有重复 `dbname` 或
+   额外列（特别是默认标记、客户、供应商、操作列）。
+6. `rows`：
+   - 行是否是数组、单元格数是否等于表头数；
+   - 对每一列分别给出：JSON 类型；是否可为 `null`；字符串是否为空串/空白；是否 `__json:`
+     包装；`__json:` 内部对象键名与类型（如 `fieldvalue:string`、`links:array<object>`，
+     以及 `links[].*` 的键名/类型；**只给空/非空标记与键名，不给文本**）；
+   - 主键列 `id`：真实 JSON 类型（`string` 还是 `number`）、是否空、是否非零正整数形态
+     （只写是/否，**真实值打码为 `<id>`**）；多次加载同一客户时同一行 `id` 是否稳定
+     （只写“稳定/不稳定”，不报值）；
+   - 默认标记：任一表头或行字段是否表示“默认地址”（写 `dbname/title/类型`；没有就写
+     `absent`）；若有，UI 如何标识（字段值类型/图标文字，不写具体地址）。
+   - 客户/供应商列：是否存在；有则给 `(dbname,title)` 与类型，不给值。
+7. `page`（或等价分页对象）：`recordcount`、`pagesize`、`pageindex`、`pagecount` 的
+   字段名与类型；单页/多页时的关系（如 `recordcount` 是否等于返回行数、`pagesize`
+   是否为请求值、`pageindex` 是否从 1 起）；只给数字/布尔关系，不给地址内容。
+8. 空值/特殊形态：记录空单元格的 JSON 表示（`null`/`""`/空白/`__json` 空对象）、
+   空行哨兵，以及非空行是否与上述类型模式一致即可，不必给第二条真实行。
+
+**C. 界面行为（只写结论）**
+
+9. 该客户是否正常显示多条地址、是否显示默认标记列、是否有编辑/删除/设为默认入口
+   （只写入口名称/存在性，不点击）。
+10. 添加页 `istelDefault` 复选框保存后，列表界面是否展示默认标记（只写观察结论）。
+
+### 4.3 可直接回传的最小脱敏结构模板（占位符可改）
+
+```json
+{
+  "request": {
+    "method": "GET|POST",
+    "path": "/SYSN/view/store/sent/sendaddresslist.ashx",
+    "query": {"company": "integer <customer_id>", "jax": "string? \"zb\""},
+    "content_type": "application/json?",
+    "form_fields": [
+      "__Command:string(empty)",
+      "__ViewState:string(present,prefix=GZ$)",
+      "__ListViewID:string(MainList)",
+      "__HeadersConfig:array",
+      "__ListViewPageInfo:object{selpos:number,isdbsize:bool,recordcount:number,pagesize:number,pageindex:number,pagecount:number,IsApplyFormuled:number,NullDataNeedFormuled:number,endpos:number}",
+      "__ListViewSubtotal:string",
+      "__ListViewUiInfo:object",
+      "__ajaxsign:number",
+      "__sys_msgid:string"
+    ]
+  },
+  "response": {
+    "status": 200,
+    "content_type": "application/json",
+    "top_keys": {"headers": "array<object>", "rows": "array<array>", "page": "object"}
+  },
+  "headers": [
+    {"dbname": "id", "title": "id", "extra_props": {"display": "string"}},
+    {"dbname": "receiver", "title": "收货人"},
+    {"dbname": "mobile", "title": "手机"},
+    {"dbname": "phone", "title": "固定电话"},
+    {"dbname": "AllAddress", "title": "收货地址"},
+    {"dbname": "zip", "title": "邮编"},
+    {"dbname": "DeliveryRemark", "title": "备注"}
+  ],
+  "row_schema": {
+    "cell_count_equals_headers": true,
+    "id": {"json_type": "number|string", "empty": false, "zero": false, "stable_across_loads": true},
+    "receiver": {"json_type": "string|object", "wrapper": "plain|__json", "__json_keys": {"fieldvalue": "string", "links": "array<object>"}},
+    "mobile": {"json_type": "null|string", "wrapper": "plain|__json"},
+    "phone": {"json_type": "null|string", "wrapper": "plain|__json"},
+    "AllAddress": {"json_type": "null|string", "wrapper": "plain|__json"},
+    "zip": {"json_type": "null|string", "wrapper": "plain|__json"},
+    "DeliveryRemark": {"json_type": "null|string", "wrapper": "plain|__json"},
+    "extra_columns": [],
+    "default_marker": {"present": false, "dbname": null, "title": null, "value_type": null},
+    "customer_or_supplier_columns": []
+  },
+  "page_schema": {
+    "recordcount": "number",
+    "pagesize": "number",
+    "pageindex": "number",
+    "pagecount": "number",
+    "single_page_rows_equals_recordcount": true
+  },
+  "ui_notes": "只写按钮/字段/是否展示默认标记，不含真实行值"
+}
+```
+
+说明：若真实回调不是这个结构，按实际字段名/类型照实填写（保留未知字段名与类型），不要为了
+匹配模板而改字段名；`row_schema` 只需描述一行的类型模式，不要贴任何真实行值。上表中的固定
+常量（如 `MainList`、`jax=zb`）来自已观测页面/合同页线索，回调是否一致仍需以管理员实测为准。
+
+## 5. 后续最小验证顺序（未执行；只读且需协调者/运维确认）
+
+前置：任何真实上游调用必须遵守单并发、使用现有授权通道、不得挤掉生产会话、不得另起登录、
+不得输出凭据或真实个人信息、临时原始页面解析后立即删除；禁止对生产历史合同打开 Modify、保存、
+审核或触发履约/通知。
+
+1. **管理员回传最小结构**：按第 4 节只采集结构与类型；比对当前解析器期望的 7 列
+   （`id/receiver/mobile/phone/AllAddress/zip/DeliveryRemark`）与 `headers/rows/page`；
+   不一致时只按实测结构改代码与合成夹具，保持失败显式报错。
+2. **受控只读回调执行**：若运维提供可串行执行 `sendaddresslist.ashx?company={id}&jax=zb` 的
+   受控只读方式（不另登录、不写、不锁），先以 `pagesize` 较小、`pageindex=1` 串行试一次，
+   核对响应是否为 JSON、`headers/rows/page`、行主键类型、`__json`/空值形态与分页；
+   确认登录计数/重登计数不变，不保留原文，只把脱敏结构写入文档与合成测试夹具。
+3. **空/分页/默认标记**：核对 `recordcount=0` 空列表形态、多页表头一致与行主键去重；
+   若回调存在默认标记字段，再决定 `is_default` 是否从 `null` 升级并补测试；否则继续 `null`。
+4. **客户过滤与归属**：在管理员正常界面或隔离只读样本上确认 `company` 参数的服务端过滤；
+   不以客户名或哈希做归属证明。若无法确认隔离性，文档和接口继续注明归属依赖合同页 `Company`
+   与请求 `customer_id` 的比对，不扩大写入。
+5. **非空合同快照**：由协调者提供已生效、允许只读的合同样本，优先走无锁的 OpenAPI
+   `sales/contract/detail` 或经确认不会加锁的只读通道；确认非空 `addresslist` 的单元格形态、
+   `addressId` 与客户地址的关联以及空白哨兵。禁止为了取样本打开生产合同 Modify。
+6. **锁/审批/履约与写入口**：确认 `ContractDetails.ashx` 的 `lockwatch` 是否加锁及锁释放方式、
+   是否存在专用且不触发履约/通知的设址入口、实际 `cansave` 列与保存响应；只有以上证据齐全且
+   协调者给出专用非履约测试合同，才评估最小真实 E2E（写前读、回读、逐字段/明细对比、
+   锁释放检查、超时对账、禁止盲重发）。在此之前真实 PUT 保持硬禁用。
+7. **回传记录**：把脱敏页面固件、字段映射与未验结论更新到仓库；不要把生产页面含客户名、
+   电话、地址贴进仓库或日志。
+
+## 6. 已覆盖的离线语义（合成夹具）
+
+- 客户列表协议：先 GET `sendaddresslist.ashx?company={id}` 取列表状态，再 POST 同路径
+  `?company={id}&jax=zb` 取 JSON；表头按 `dbname` 精确查找
+  `id/receiver/mobile/phone/AllAddress/zip/DeliveryRemark`，缺列/重复列/未知结构报错；
+  逐页校验列数与完整表头顺序一致、行主键非空且非 `"0"`、主键不重复、解析行数等于
+  `recordcount`、`pagesize` 在 1..=500；结构完整的 `recordcount=0` 才返回空列表；空
+  `__json` linkbox 归一为 `null`，损坏的 `__json` 报错。`is_default` 恒 `null`。
+  列表响应不提供客户/供应商列，也不做本地客户筛选（归属依赖上游 `company` 查询，待实证）。
+- 合同地址解析：真实 8 列 `addressId/receiver/mobile/phone/AllAddress/zip/DeliveryRemark/Areaid`；
+  空白行哨兵 `addressId=0`、`Areaid="0"`、空 linkbox `__json` 视为 `Empty`；备注、部分字段、
+  未知非空列、多行内容分别按 `Occupied`/`UnknownContent`/`Ambiguous` 处理，不冒充空地址。
 - 地址标识：`address_id` 为不透明稳定哈希（绑定客户 + 上游行主键）；`address_version` 绑定
-  客户、地址 ID、全部收件字段与默认标记，同 ID 修改任一字段都会变化；`is_default` 恒 `null`。
-- 写入前置：来源地址写前重读；同 ID 改值 -> `409 address_changed`；跨客户 -> `409 customer_mismatch`；
-  供应商行/不存在 -> `404 not_found`；目标已有不同/部分/仅备注人工信息 -> `409 address_conflict`；
-  读后人工修改（两次 GET 之间） -> `409 address_conflict`；非 `modify`、多行空白行、列不可保存、
-  已审批或审批未知 -> `409 state_conflict`；以上全部零提交。
+  客户、地址 ID、全部收件字段与默认标记，同 ID 修改任一字段都会变化。
+- 写入前置（仅离线模拟器）：来源地址写前重读；同 ID 改值 -> `409 address_changed`；
+  `address_id` 不在当前客户列表（含其他客户 ID 或不存在）-> `404 not_found`；
+  合同 `Company` 与请求 `customer_id` 不符 -> `409 customer_mismatch`；目标已有不同/部分/
+  仅备注人工信息 -> `409 address_conflict`；读后人工修改（两次 GET 之间） ->
+  `409 address_conflict`；非 `modify`、多行空白行、快照列 `cansave=false`、已审批或审批未知 ->
+  `409 state_conflict`；以上全部零提交。真实页形态夹具（仅 `addressId/receiver/Areaid`
+  可保存）会在写前被 `state_conflict` 拒绝。
 - 幂等：目标已与来源快照完全一致且无备注/未知非空列 -> `200`，零提交。
-- 提交后语义：回读确认目标快照 -> `200`（包含提交超时但上游实际已生效的情况）；保存成功但回读
-  不符 -> `502 readback_mismatch`；上游明确拒绝 -> `409 upstream_rejected`；重复提交提示 ->
-  `409 upstream_duplicate`；临时错误/未知响应 -> `502 upstream_uncertain`；超时且未确认 ->
-  `504 upstream_timeout`。提交后的错误都提示先 GET 对账、不要自动重发，不称为「零提交」。
-- 表单保护：离线样本验证只更新 `addresslist` 中目标收件列，其它表头字段、明细网格与返利等无关
-  字段原样重建；真实页面仍需隔离验收。
+- 提交后语义（仅离线模拟器）：回读确认目标快照 -> `200`（包含提交超时但上游实际已生效的
+  情况）；保存成功但回读不符 -> `502 readback_mismatch`；上游明确拒绝 -> `409 upstream_rejected`；
+  重复提交提示 -> `409 upstream_duplicate`；临时错误/未知响应 -> `502 upstream_uncertain`；
+  超时且未确认 -> `504 upstream_timeout`。提交后的错误都提示先 GET 对账、不要自动重发，
+  不称为「零提交」。
+- 表单保护（离线合成页）：只重建 `addresslist` 目标列，保留其它表头字段、明细网格与返利等
+  无关字段；真实页面仍需专用入口与完整验收。
 - 日志/错误脱敏：不记录地址内容、请求表单或上游原始响应体；上游文案中的 6 位以上连续数字
   打码并截断。
