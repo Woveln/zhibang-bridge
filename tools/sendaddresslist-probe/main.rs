@@ -153,7 +153,7 @@ struct Probe {
     base_url: String,
     user: String,
     client: Client,
-    cookie: String,
+    cookies: Cookies,
     deadline: Instant,
     requests: Requests,
 }
@@ -165,16 +165,21 @@ struct HttpResult {
     body: Vec<u8>,
 }
 
+#[derive(Clone)]
+struct CookieValue {
+    value: String,
+    expires_at: Option<SystemTime>,
+}
+
 #[derive(Clone, Default)]
 struct Cookies {
-    jar: BTreeMap<String, String>,
+    jar: BTreeMap<String, CookieValue>,
 }
 
 impl Cookies {
     fn absorb(&mut self, set_cookies: &[String]) -> Result<(), ()> {
         for text in set_cookies {
             let (name, value, expires_at) = parse_set_cookie(text)?;
-            let expired = expires_at.is_some_and(|when| when <= SystemTime::now());
             let existing = self
                 .jar
                 .keys()
@@ -183,23 +188,37 @@ impl Cookies {
             if let Some(key) = existing {
                 self.jar.remove(&key);
             }
-            if !value.is_empty() && !expired {
-                self.jar.insert(name, value);
+            if !value.is_empty() && expires_at.is_none_or(|when| when > SystemTime::now()) {
+                self.jar.insert(name, CookieValue { value, expires_at });
             }
         }
         Ok(())
     }
 
-    fn has_nonempty_ci(&self, target: &str) -> bool {
+    fn remove_expired(&mut self) {
+        let now = SystemTime::now();
         self.jar
-            .iter()
-            .any(|(name, value)| name.eq_ignore_ascii_case(target) && !value.is_empty())
+            .retain(|_, cookie| cookie.expires_at.is_none_or(|when| when > now));
+    }
+
+    fn has_nonempty_ci(&mut self, target: &str) -> bool {
+        self.remove_expired();
+        self.jar.iter().any(|(name, cookie)| {
+            name.eq_ignore_ascii_case(target) && !cookie.value.trim().is_empty()
+        })
+    }
+
+    fn valid_header(&mut self, target: &str) -> Result<String, ()> {
+        if !self.has_nonempty_ci(target) {
+            return Err(());
+        }
+        Ok(self.header())
     }
 
     fn header(&self) -> String {
         self.jar
             .iter()
-            .map(|(k, v)| format!("{k}={v}"))
+            .map(|(k, cookie)| format!("{k}={}", cookie.value))
             .collect::<Vec<_>>()
             .join("; ")
     }
@@ -281,7 +300,7 @@ async fn run() -> (Value, u8) {
         base_url: cfg.base_url,
         user: cfg.user,
         client,
-        cookie: String::new(),
+        cookies: Cookies::default(),
         deadline,
         requests: Requests::default(),
     };
@@ -618,16 +637,20 @@ async fn login(probe: &mut Probe, password: &str) -> Result<(), ProbeError> {
     if !merged.has_nonempty_ci(SESSION_COOKIE_NAME) {
         return Err(ProbeError::response("login_checkin", "no_session_cookie"));
     }
-    probe.cookie = merged.header();
+    probe.cookies = merged;
     Ok(())
 }
 
 async fn fetch_shell(probe: &mut Probe) -> Result<ListState, ProbeError> {
+    let cookie = probe
+        .cookies
+        .valid_header(SESSION_COOKIE_NAME)
+        .map_err(|_| ProbeError::response("shell_get", "session_invalid"))?;
     let url = format!("{}{}?company={}", probe.base_url, LIST_PATH, CUSTOMER_ID);
     let request = probe
         .client
         .get(url)
-        .header(COOKIE, &probe.cookie)
+        .header(COOKIE, cookie)
         .header(USER_AGENT, USER_AGENT_VALUE);
     let response = http_request(
         probe,
@@ -644,6 +667,13 @@ async fn fetch_shell(probe: &mut Probe) -> Result<ListState, ProbeError> {
             response.status,
         ));
     }
+    probe
+        .cookies
+        .absorb(&response.set_cookies)
+        .map_err(|_| ProbeError::response("shell_get", "cookie_invalid"))?;
+    if !probe.cookies.has_nonempty_ci(SESSION_COOKIE_NAME) {
+        return Err(ProbeError::response("shell_get", "session_invalid"));
+    }
     let html = std::str::from_utf8(&response.body)
         .map_err(|_| ProbeError::response("shell_get", "response_invalid"))?;
     parse_address_list_state(html)
@@ -651,6 +681,10 @@ async fn fetch_shell(probe: &mut Probe) -> Result<ListState, ProbeError> {
 }
 
 async fn fetch_callback(probe: &mut Probe, state: &ListState) -> Result<Value, ProbeError> {
+    let cookie = probe
+        .cookies
+        .valid_header(SESSION_COOKIE_NAME)
+        .map_err(|_| ProbeError::response("callback_post", "session_invalid"))?;
     let form = build_list_form(state);
     let payload = encode_form(&form);
     let url = format!(
@@ -660,7 +694,7 @@ async fn fetch_callback(probe: &mut Probe, state: &ListState) -> Result<Value, P
     let request = probe
         .client
         .post(url)
-        .header(COOKIE, &probe.cookie)
+        .header(COOKIE, cookie)
         .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
         .header(USER_AGENT, USER_AGENT_VALUE)
         .body(payload);
@@ -678,6 +712,13 @@ async fn fetch_callback(probe: &mut Probe, state: &ListState) -> Result<Value, P
             "unexpected_http_status",
             response.status,
         ));
+    }
+    probe
+        .cookies
+        .absorb(&response.set_cookies)
+        .map_err(|_| ProbeError::response("callback_post", "cookie_invalid"))?;
+    if !probe.cookies.has_nonempty_ci(SESSION_COOKIE_NAME) {
+        return Err(ProbeError::response("callback_post", "session_invalid"));
     }
     serde_json::from_slice::<Value>(&response.body)
         .map_err(|_| ProbeError::response("callback_post", "response_not_json"))
@@ -802,7 +843,15 @@ fn parse_set_cookie(text: &str) -> Result<(String, String, Option<SystemTime>), 
     let mut expires = None;
     for attribute in parts {
         let attribute = attribute.trim();
+        if attribute.is_empty() {
+            continue;
+        }
         let Some((raw_key, raw_value)) = attribute.split_once('=') else {
+            if attribute.eq_ignore_ascii_case("max-age")
+                || attribute.eq_ignore_ascii_case("expires")
+            {
+                return Err(());
+            }
             continue;
         };
         let key = raw_key.trim();
@@ -829,10 +878,10 @@ fn parse_cookie_value(raw: &str) -> Result<String, ()> {
             return Err(());
         }
         let inner = &raw[1..raw.len() - 1];
-        if inner.is_empty()
+        if inner.trim().is_empty()
             || inner.contains('"')
             || inner.contains(';')
-            || inner.bytes().any(|byte| byte < 0x20)
+            || inner.bytes().any(|byte| byte < 0x20 || byte == 0x7f)
         {
             return Err(());
         }
@@ -1882,11 +1931,27 @@ mod tests {
             .2;
         assert!(past.is_some_and(|when| when <= SystemTime::now()));
         assert!(parse_set_cookie("ZBCCSN=\"\"; Path=/").is_err());
+        assert!(parse_set_cookie("ZBCCSN=\"   \"; Path=/").is_err());
         assert!(parse_set_cookie("ZBCCSN=\"unterminated; Path=/").is_err());
         assert!(parse_set_cookie("ZBCCSN=mock; Expires=not-a-date; Path=/").is_err());
         assert!(
             parse_set_cookie("ZBCCSN=mock; Expires=Wed, 31 Feb 2099 10:18:14 GMT; Path=/").is_err()
         );
+        assert!(parse_set_cookie("ZBCCSN=mock; Max-Age").is_err());
+        assert!(parse_set_cookie("ZBCCSN=mock; Expires").is_err());
+
+        let mut ttl = Cookies::default();
+        ttl.absorb(&[
+            "ZBCCSN=OK; Expires=Wed, 09 Jun 2021 10:18:14 GMT; Max-Age=120; Path=/".to_string(),
+        ])
+        .expect("max-age overrides past expires");
+        assert!(ttl.has_nonempty_ci(SESSION_COOKIE_NAME));
+        ttl.absorb(&[
+            "ZBCCSN=DEAD; Expires=Wed, 09 Jun 2099 10:18:14 GMT; Max-Age=0; Path=/".to_string(),
+        ])
+        .expect("max-age=0 overrides future expires");
+        assert!(!ttl.has_nonempty_ci(SESSION_COOKIE_NAME));
+        assert!(ttl.valid_header(SESSION_COOKIE_NAME).is_err());
     }
 
     #[test]

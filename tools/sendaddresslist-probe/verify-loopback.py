@@ -206,6 +206,7 @@ ALLOWED_JSON_STRINGS = {
     "login_not_confirmed",
     "no_session_cookie",
     "cookie_invalid",
+    "session_invalid",
     "page_state_invalid",
     "response_not_json",
     "shape_invalid",
@@ -663,6 +664,21 @@ from pathlib import Path
 
 recipe_template = Path("/recipe.sh").read_text(encoding="utf-8")
 
+def read_positive_pid(marker, *, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    last = ""
+    while time.monotonic() < deadline:
+        try:
+            raw = marker.read_text(encoding="utf-8").strip()
+            last = raw
+            pid = int(raw)
+            if pid > 0:
+                return pid
+        except (FileNotFoundError, ValueError):
+            pass
+        time.sleep(0.02)
+    raise AssertionError(f"marker did not contain a positive PID: {marker}={last!r}")
+
 def render(src, digest, recipe=recipe_template):
     r = recipe
     r = r.replace("/approved/private/path/sendaddresslist-probe", str(src))
@@ -1060,6 +1076,45 @@ def main():
             "cookie_invalid",
         ),
         (
+            "checkin_quoted_whitespace_cookie_no_query",
+            None,
+            (200, '{"result":0,"message":"SYSA端登录成功"}', [("Set-Cookie", 'ZBCCSN="   "; Path=/')]),
+            "cookie_invalid",
+        ),
+        (
+            "checkin_max_age_overrides_past_expires_ok",
+            None,
+            (
+                200,
+                '{"result":0,"message":"SYSA端登录成功"}',
+                [("Set-Cookie", "ZBCCSN=FRESH_MAXAGE; Expires=Wed, 09 Jun 2021 10:18:14 GMT; Max-Age=120; Path=/")],
+            ),
+            None,
+        ),
+        (
+            "checkin_max_age_zero_overrides_future_expires_no_query",
+            None,
+            (
+                200,
+                '{"result":0,"message":"SYSA端登录成功"}',
+                [("Set-Cookie", "ZBCCSN=DEAD_MAXAGE; Expires=Wed, 09 Jun 2099 10:18:14 GMT; Max-Age=0; Path=/")],
+            ),
+            "no_session_cookie",
+        ),
+        (
+            "checkin_conflicting_same_response_delete_no_query",
+            None,
+            (
+                200,
+                '{"result":0,"message":"SYSA端登录成功"}',
+                [
+                    ("Set-Cookie", "ZBCCSN=TEMP; Path=/"),
+                    ("Set-Cookie", "ZBCCSN=; Max-Age=0; Path=/"),
+                ],
+            ),
+            "no_session_cookie",
+        ),
+        (
             "checkin_future_cookie_valid_query",
             None,
             (200, '{"result":0,"message":"SYSA端登录成功"}', [("Set-Cookie", "ZBCCSN=FRESH_FUTURE; Expires=Wed, 09 Jun 2099 10:18:14 GMT; Path=/")]),
@@ -1113,11 +1168,36 @@ def main():
         if expected_code is None:
             assert proc.returncode == 0, (name, proc.returncode, report)
             assert len(records) == 4 and report["requests"]["shell_gets"] == 1, (name, len(records), report)
-            assert records[2]["headers"].get("cookie", "").endswith("ZBCCSN=FRESH_FUTURE"), records[2]
+            assert "ZBCCSN=" in records[2]["headers"].get("cookie", ""), records[2]
         else:
             assert proc.returncode == 7, (name, proc.returncode, report)
             assert len(records) == 2 and report["requests"]["shell_gets"] == 0, (name, len(records), report)
             assert report["error"] == {"stage": "login_checkin", "code": expected_code}, (name, report)
+        scenarios.append(name)
+
+    # Session state is revalidated before every request and after every response.
+    for name, scenario in [
+        (
+            "shell_short_cookie_expiry_no_callback",
+            {
+                "callback_payload": success_payload,
+                "login_checkin": (200, '{"result":0,"message":"SYSA端登录成功"}', [("Set-Cookie", "ZBCCSN=mock; Max-Age=1")]),
+                "shell_get_delay": 2,
+            },
+        ),
+        (
+            "shell_session_deletion_no_callback",
+            {
+                "callback_payload": success_payload,
+                "shell_get": (200, shell_html(), [("Set-Cookie", "ZBCCSN=; Max-Age=0; Path=/")]),
+            },
+        ),
+    ]:
+        proc, report, records, _ = run_probe(binary, scenario, docker_mode=docker_mode)
+        assert proc.returncode == 7, (name, proc.returncode, report)
+        assert len(records) == 3 and report["requests"]["callback_posts"] == 0, (name, len(records), report)
+        assert report["error"]["stage"] == "shell_get", (name, report)
+        assert report["error"]["code"] == "session_invalid", (name, report)
         scenarios.append(name)
 
     # 7. P1-2: Fixed-whitelist redaction on success, anomaly, and config-error paths.
