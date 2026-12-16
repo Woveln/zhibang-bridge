@@ -1,17 +1,23 @@
 //! One-shot, read-only probe for the Zhibang customer shipping-address list callback.
 //!
 //! Frozen scope (do not generalize):
-//! - target customer id is fixed to 5890;
+//! - target customer id is fixed to 5890 (never emitted in output);
 //! - exactly one Web login sequence (2 POSTs), one shell GET, one callback POST;
+//! - strict two-step authentication verification (fails closed on rejection,
+//!   ambiguity, malformed structure, or missing step-2 session cookie);
 //! - no redirect following, no retries, no automatic re-login, no pagination;
 //! - stops on any anomaly or empty result;
-//! - outputs only a redacted structural report (never row values, credentials,
-//!   cookies, raw pages, or raw server error bodies);
-//! - reads only ZB_BASE_URL, ZB_WEB_USER, and ZB_WEB_PASSWORD_FILE;
+//! - outputs only a fixed-whitelist redacted structural report (never customer id,
+//!   dynamic keys/values, row values, credentials, cookies, raw pages, or raw
+//!   server error bodies);
+//! - reads only ZB_BASE_URL, ZB_WEB_USER, and ZB_WEB_PASSWORD_FILE (readable
+//!   regular file only);
 //! - does not listen, does not persist files, and does not read the full env or
 //!   any save/api identity.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::OpenOptions;
+use std::io::Read;
 use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -33,17 +39,46 @@ const LOGIN_RESULT_PATH: &str = "/sysn/view/init/login.ashx";
 const CHECKIN_PATH: &str = "/SYSA/checkin2.asp";
 const LIST_PATH: &str = "/SYSN/view/store/sent/sendaddresslist.ashx";
 const PAGE_PARAMS_MARKER: &str = "PageInitParams[0]=";
+const EXPECTED_LIST_VIEW_ID: &str = "MainList";
+const EXPECTED_LIST_KEYFIELD: &str = "id";
+const EXPECTED_CHECKIN_MESSAGE: &str = "SYSA端登录成功";
+const SESSION_COOKIE_NAME: &str = "ZBCCSN";
 const LIST_PAGE_SIZE: u32 = 500;
 const LIST_PAGE_INDEX: u32 = 1;
 
 const TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const PASSWORD_FILE_MAX_BYTES: u64 = 4096;
 const LOGIN_BODY_LIMIT: usize = 64 * 1024;
 const SHELL_BODY_LIMIT: usize = 2 * 1024 * 1024;
 const CALLBACK_BODY_LIMIT: usize = 4 * 1024 * 1024;
 const USER_AGENT_VALUE: &str = "zhibang-bridge/0.1";
 
 const LOGIN_URL_VALUE: &str = "%u767B%20%20%u5F55";
+
+const KNOWN_TOP_LEVEL_KEYS: [&str; 3] = ["headers", "page", "rows"];
+const KNOWN_PAGE_KEYS: [&str; 8] = [
+    "recordcount",
+    "pagesize",
+    "pageindex",
+    "pagecount",
+    "selpos",
+    "isdb",
+    "isdbsize",
+    "endpos",
+];
+const REQUIRED_HEADER_DBNAMES: [&str; 7] = [
+    "id",
+    "receiver",
+    "mobile",
+    "phone",
+    "AllAddress",
+    "zip",
+    "DeliveryRemark",
+];
+const KNOWN_HEADER_ATTR_KEYS: [&str; 7] = [
+    "dbname", "title", "type", "hidden", "display", "cansave", "width",
+];
 
 #[derive(Clone, Copy, Debug, Default)]
 struct Requests {
@@ -53,7 +88,7 @@ struct Requests {
     callback_posts: u8,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 struct ProbeError {
     stage: &'static str,
     code: &'static str,
@@ -130,7 +165,7 @@ struct HttpResult {
     body: Vec<u8>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Cookies {
     jar: BTreeMap<String, String>,
 }
@@ -138,23 +173,66 @@ struct Cookies {
 impl Cookies {
     fn absorb(&mut self, set_cookies: &[String]) {
         for text in set_cookies {
-            let pair = text.split(';').next().unwrap_or_default().trim();
-            let Some((name, value)) = pair.split_once('=') else {
+            let mut parts = text.split(';');
+            let pair = parts.next().unwrap_or_default().trim();
+            let Some((raw_name, raw_value)) = pair.split_once('=') else {
                 continue;
             };
-            let name = name.trim();
+            let name = raw_name.trim();
             if name.is_empty()
                 || name.eq_ignore_ascii_case("expires")
                 || name.eq_ignore_ascii_case("path")
+                || name.eq_ignore_ascii_case("domain")
+                || name.eq_ignore_ascii_case("max-age")
+                || name.eq_ignore_ascii_case("samesite")
+                || name.eq_ignore_ascii_case("secure")
+                || name.eq_ignore_ascii_case("httponly")
             {
                 continue;
             }
-            self.jar.insert(name.to_string(), value.trim().to_string());
+            let value = raw_value.trim();
+            let expired = parts.any(|attr| {
+                let attr = attr.trim();
+                let Some((k, v)) = attr.split_once('=') else {
+                    return false;
+                };
+                let k = k.trim();
+                let v = v.trim();
+                if k.eq_ignore_ascii_case("max-age") {
+                    return v.parse::<i64>().is_ok_and(|seconds| seconds <= 0);
+                }
+                if k.eq_ignore_ascii_case("expires") {
+                    return v.contains("1970") || v.contains("1969") || v == "0";
+                }
+                false
+            });
+            if value.is_empty() || expired {
+                let existing = self
+                    .jar
+                    .keys()
+                    .find(|k| k.eq_ignore_ascii_case(name))
+                    .cloned();
+                if let Some(key) = existing {
+                    self.jar.remove(&key);
+                }
+            } else {
+                let existing = self
+                    .jar
+                    .keys()
+                    .find(|k| k.eq_ignore_ascii_case(name))
+                    .cloned();
+                if let Some(key) = existing {
+                    self.jar.remove(&key);
+                }
+                self.jar.insert(name.to_string(), value.to_string());
+            }
         }
     }
 
-    fn is_empty(&self) -> bool {
-        self.jar.is_empty()
+    fn has_nonempty_ci(&self, target: &str) -> bool {
+        self.jar
+            .iter()
+            .any(|(name, value)| name.eq_ignore_ascii_case(target) && !value.is_empty())
     }
 
     fn header(&self) -> String {
@@ -166,6 +244,7 @@ impl Cookies {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
 struct ListState {
     view_state: String,
     list_view_id: String,
@@ -184,7 +263,7 @@ async fn main() -> ExitCode {
     let rendered = match serde_json::to_string_pretty(&report) {
         Ok(text) => text,
         Err(_) => format!(
-            "{{\"tool\":\"{TOOL}\",\"version\":\"{VERSION}\",\"customer_id\":{CUSTOMER_ID},\"result\":\"error\",\"error\":{{\"stage\":\"output\",\"code\":\"serialize_failed\"}}}}"
+            "{{\"tool\":\"{TOOL}\",\"version\":\"{VERSION}\",\"result\":\"error\",\"error\":{{\"stage\":\"output\",\"code\":\"serialize_failed\"}}}}"
         ),
     };
     println!("{rendered}");
@@ -195,7 +274,6 @@ fn base_report(requests: &Requests, result: &str) -> Value {
     json!({
         "tool": TOOL,
         "version": VERSION,
-        "customer_id": CUSTOMER_ID,
         "result": result,
         "requests": {
             "login_submit_posts": requests.login_submit_posts,
@@ -210,15 +288,19 @@ fn base_report(requests: &Requests, result: &str) -> Value {
 }
 
 async fn run() -> (Value, u8) {
+    let deadline = Instant::now() + TOTAL_TIMEOUT;
     if std::env::args_os().len() != 1 {
         let err = ProbeError::config("unexpected_args");
         return error_report(Requests::default(), err);
     }
 
-    let cfg = match load_config() {
+    let cfg = match load_config(deadline) {
         Ok(cfg) => cfg,
         Err(err) => return error_report(Requests::default(), err),
     };
+    if Instant::now() >= deadline {
+        return error_report(Requests::default(), ProbeError::timeout("config"));
+    }
     let client = match Client::builder()
         .redirect(Policy::none())
         .no_proxy()
@@ -239,7 +321,7 @@ async fn run() -> (Value, u8) {
         user: cfg.user,
         client,
         cookie: String::new(),
-        deadline: Instant::now() + TOTAL_TIMEOUT,
+        deadline,
         requests: Requests::default(),
     };
     let password = cfg.password;
@@ -276,7 +358,7 @@ fn error_report(requests: Requests, err: ProbeError) -> (Value, u8) {
     (report, err.exit_code)
 }
 
-fn load_config() -> Result<Config, ProbeError> {
+fn load_config(deadline: Instant) -> Result<Config, ProbeError> {
     let raw_base = std::env::var("ZB_BASE_URL").map_err(|_| ProbeError::config("env_missing"))?;
     let base_url = raw_base.trim().trim_end_matches('/').to_string();
     if base_url.is_empty() {
@@ -310,12 +392,12 @@ fn load_config() -> Result<Config, ProbeError> {
     if password_path.is_empty() {
         return Err(ProbeError::config("env_missing"));
     }
-    let password = std::fs::read_to_string(&password_path)
-        .map_err(|_| ProbeError::config("password_file_unreadable"))?
-        .trim()
-        .to_string();
-    if password.is_empty() {
-        return Err(ProbeError::config("password_empty"));
+    if Instant::now() >= deadline {
+        return Err(ProbeError::timeout("config"));
+    }
+    let password = read_password_file(&password_path)?;
+    if Instant::now() >= deadline {
+        return Err(ProbeError::timeout("config"));
     }
 
     Ok(Config {
@@ -325,10 +407,90 @@ fn load_config() -> Result<Config, ProbeError> {
     })
 }
 
+fn open_regular_readonly(path: &str) -> Result<std::fs::File, ProbeError> {
+    // stat(2) does not block on FIFOs without a writer.
+    let stat_meta =
+        std::fs::metadata(path).map_err(|_| ProbeError::config("password_file_unreadable"))?;
+    if !stat_meta.file_type().is_file() {
+        return Err(ProbeError::config("password_file_not_regular"));
+    }
+    if stat_meta.len() > PASSWORD_FILE_MAX_BYTES {
+        return Err(ProbeError::config("password_file_too_large"));
+    }
+
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "aarch64",
+                target_arch = "riscv64"
+            )
+        ))]
+        const O_NONBLOCK: i32 = 0o4000;
+        #[cfg(target_os = "macos")]
+        const O_NONBLOCK: i32 = 0x4;
+        #[cfg(any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(
+                    target_arch = "x86_64",
+                    target_arch = "x86",
+                    target_arch = "aarch64",
+                    target_arch = "riscv64"
+                )
+            )
+        ))]
+        options.custom_flags(O_NONBLOCK);
+    }
+
+    let file = options
+        .open(path)
+        .map_err(|_| ProbeError::config("password_file_unreadable"))?;
+    // Re-check opened descriptor with fstat(2) to avoid TOCTOU replacement with FIFO/device.
+    let fmeta = file
+        .metadata()
+        .map_err(|_| ProbeError::config("password_file_unreadable"))?;
+    if !fmeta.file_type().is_file() {
+        return Err(ProbeError::config("password_file_not_regular"));
+    }
+    if fmeta.len() > PASSWORD_FILE_MAX_BYTES {
+        return Err(ProbeError::config("password_file_too_large"));
+    }
+    Ok(file)
+}
+
+fn read_password_file(path: &str) -> Result<String, ProbeError> {
+    let file = open_regular_readonly(path)?;
+    let mut bytes = Vec::new();
+    file.take(PASSWORD_FILE_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| ProbeError::config("password_file_unreadable"))?;
+    if bytes.len() as u64 > PASSWORD_FILE_MAX_BYTES {
+        return Err(ProbeError::config("password_file_too_large"));
+    }
+    let text =
+        String::from_utf8(bytes).map_err(|_| ProbeError::config("password_file_unreadable"))?;
+    let password = text.trim().to_string();
+    if password.is_empty() {
+        return Err(ProbeError::config("password_empty"));
+    }
+    Ok(password)
+}
+
 async fn run_probe(probe: &mut Probe, password: &str) -> Result<RunOutcome, ProbeError> {
     login(probe, password).await?;
     let state = fetch_shell(probe).await?;
     let callback = fetch_callback(probe, &state).await?;
+    if Instant::now() >= probe.deadline {
+        return Err(ProbeError::timeout("callback_post"));
+    }
     inspect_callback(&callback)
 }
 
@@ -426,14 +588,17 @@ async fn login(probe: &mut Probe, password: &str) -> Result<(), ProbeError> {
             response.status,
         ));
     }
-    let mut cookies = Cookies::default();
-    cookies.absorb(&response.set_cookies);
+    let mut step1_cookies = Cookies::default();
+    step1_cookies.absorb(&response.set_cookies);
     let text = std::str::from_utf8(&response.body)
         .map_err(|_| ProbeError::response("login_submit", "response_invalid"))?;
-    let (code, message) = parse_result(text)
+    let (code, sign) = parse_auth_response(text)
         .ok_or_else(|| ProbeError::response("login_submit", "response_invalid"))?;
-    if code != 0 || message.len() < 16 {
+    if code != 0 {
         return Err(ProbeError::response("login_submit", "login_rejected"));
+    }
+    if !is_valid_sign(&sign) {
+        return Err(ProbeError::response("login_submit", "sign_invalid"));
     }
     drop(response);
 
@@ -441,10 +606,10 @@ async fn login(probe: &mut Probe, password: &str) -> Result<(), ProbeError> {
     let login_url = format!("{}{}", probe.base_url, LOGIN_RESULT_PATH);
     let body = format!(
         "sign={}&loginUrl={}&systemType=1&__ajaxsign=1",
-        percent_encode(&message),
+        percent_encode(&sign),
         percent_encode(&login_url)
     );
-    drop(message);
+    drop(sign);
     let request = probe
         .client
         .post(format!("{}{}?dvn={}", probe.base_url, CHECKIN_PATH, dvn))
@@ -465,17 +630,28 @@ async fn login(probe: &mut Probe, password: &str) -> Result<(), ProbeError> {
             response.status,
         ));
     }
-    cookies.absorb(&response.set_cookies);
     let text = std::str::from_utf8(&response.body)
         .map_err(|_| ProbeError::response("login_checkin", "response_invalid"))?;
-    let ok = text.contains("登录成功") || parse_result(text).is_some_and(|(code, _)| code == 0);
-    if !ok {
+    let (code, message) = parse_auth_response(text)
+        .ok_or_else(|| ProbeError::response("login_checkin", "response_invalid"))?;
+    if code != 0 || message != EXPECTED_CHECKIN_MESSAGE {
         return Err(ProbeError::response("login_checkin", "login_not_confirmed"));
     }
-    if cookies.is_empty() {
-        return Err(ProbeError::response("login_checkin", "no_cookie"));
+
+    // Step 2 must establish the authenticated session cookie on its own;
+    // any cookie set during step 1 alone cannot satisfy this check.
+    let mut step2_cookies = Cookies::default();
+    step2_cookies.absorb(&response.set_cookies);
+    if !step2_cookies.has_nonempty_ci(SESSION_COOKIE_NAME) {
+        return Err(ProbeError::response("login_checkin", "no_session_cookie"));
     }
-    probe.cookie = cookies.header();
+
+    let mut merged = step1_cookies;
+    merged.absorb(&response.set_cookies);
+    if !merged.has_nonempty_ci(SESSION_COOKIE_NAME) {
+        return Err(ProbeError::response("login_checkin", "no_session_cookie"));
+    }
+    probe.cookie = merged.header();
     Ok(())
 }
 
@@ -642,35 +818,136 @@ fn percent_encode(input: &str) -> String {
     utf8_percent_encode(input, NON_ALPHANUMERIC).to_string()
 }
 
-fn parse_result(text: &str) -> Option<(i64, String)> {
-    if let Ok(value) = serde_json::from_str::<Value>(text) {
-        if let Some(result) = value.get("result") {
-            let code = result
-                .as_i64()
-                .or_else(|| result.as_str().and_then(|s| s.trim().parse().ok()));
-            if let Some(code) = code {
-                let message = value
-                    .get("message")
-                    .and_then(|m| m.as_str())
-                    .unwrap_or_default()
-                    .to_string();
-                return Some((code, message));
+/// Strictly parses a complete Zhibang auth object in either of the two known
+/// complete formats:
+/// - strict JSON object: `{"result": 0, "message": "..."}`
+/// - complete unquoted-key object literal: `{result: 0, message: "..."}`
+///
+/// Rejects truncated strings/braces, trailing data, duplicate keys, unknown
+/// extra fields, non-integer `result`, and non-string `message`.
+fn parse_auth_response(text: &str) -> Option<(i64, String)> {
+    let mut rest = text.trim();
+    rest = rest.strip_prefix('{')?;
+
+    let mut result_code: Option<i64> = None;
+    let mut message: Option<String> = None;
+
+    for pair_index in 0..2 {
+        rest = rest.trim_start();
+        let (key, after_key) = parse_auth_key(rest)?;
+        rest = after_key.trim_start().strip_prefix(':')?.trim_start();
+        match key {
+            "result" => {
+                if result_code.is_some() {
+                    return None;
+                }
+                let (code, after_num) = parse_strict_i64(rest)?;
+                result_code = Some(code);
+                rest = after_num;
+            }
+            "message" => {
+                if message.is_some() {
+                    return None;
+                }
+                let (msg, after_str) = parse_json_string_prefix(rest)?;
+                message = Some(msg);
+                rest = after_str;
+            }
+            _ => return None,
+        }
+        rest = rest.trim_start();
+        if pair_index == 0 {
+            rest = rest.strip_prefix(',')?;
+        } else {
+            rest = rest.strip_prefix('}')?;
+        }
+    }
+
+    if !rest.trim().is_empty() {
+        return None;
+    }
+
+    Some((result_code?, message?))
+}
+
+fn parse_auth_key(input: &str) -> Option<(&'static str, &str)> {
+    if let Some(after_quote) = input.strip_prefix('"') {
+        if let Some(rest) = after_quote.strip_prefix("result\"") {
+            return Some(("result", rest));
+        }
+        if let Some(rest) = after_quote.strip_prefix("message\"") {
+            return Some(("message", rest));
+        }
+        return None;
+    }
+    for key in ["result", "message"] {
+        if let Some(rest) = input.strip_prefix(key) {
+            if rest.starts_with(':') || rest.starts_with(char::is_whitespace) {
+                return Some((key, rest));
             }
         }
     }
-    let idx = text.find("result")?;
-    let rest = text[idx + "result".len()..].trim_start();
-    let rest = rest.strip_prefix(':')?.trim_start();
-    let end = rest
-        .find(|c: char| !(c.is_ascii_digit() || c == '-'))
-        .unwrap_or(rest.len());
-    let code: i64 = rest[..end].parse().ok()?;
-    let msg_idx = text.find("message")?;
-    let rest = text[msg_idx + "message".len()..].trim_start();
-    let rest = rest.strip_prefix(':')?.trim_start();
-    let rest = rest.strip_prefix('"')?;
-    let end = rest.find('"').unwrap_or(rest.len());
-    Some((code, rest[..end].to_string()))
+    None
+}
+
+fn parse_strict_i64(input: &str) -> Option<(i64, &str)> {
+    let bytes = input.as_bytes();
+    let mut pos = 0;
+    if bytes.first() == Some(&b'-') {
+        pos += 1;
+    }
+    let digits_start = pos;
+    while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+        pos += 1;
+    }
+    if pos == digits_start {
+        return None;
+    }
+    // Reject leading zeros like 00 or -01, floats like 0.0, exponents like 1e2, etc.
+    let digits = &input[digits_start..pos];
+    if digits.len() > 1 && digits.starts_with('0') {
+        return None;
+    }
+    let next = bytes.get(pos).copied();
+    if let Some(b) = next {
+        if !matches!(b, b',' | b'}' | b' ' | b'\t' | b'\r' | b'\n') {
+            return None;
+        }
+    }
+    let code = input[..pos].parse::<i64>().ok()?;
+    Some((code, &input[pos..]))
+}
+
+fn parse_json_string_prefix(input: &str) -> Option<(String, &str)> {
+    if !input.starts_with('"') {
+        return None;
+    }
+    let bytes = input.as_bytes();
+    let mut pos = 1;
+    let mut escaped = false;
+    while pos < bytes.len() {
+        let b = bytes[pos];
+        if escaped {
+            escaped = false;
+        } else if b == b'\\' {
+            escaped = true;
+        } else if b == b'"' {
+            let literal = &input[..=pos];
+            let parsed = serde_json::from_str::<String>(literal).ok()?;
+            return Some((parsed, &input[pos + 1..]));
+        } else if b < 0x20 {
+            return None;
+        }
+        pos += 1;
+    }
+    None
+}
+
+fn is_valid_sign(sign: &str) -> bool {
+    (16..=256).contains(&sign.len())
+        && sign
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'+' | b'/' | b'='))
 }
 
 fn unix_millis() -> u128 {
@@ -698,7 +975,7 @@ fn encode_form(form: &[(String, String)]) -> String {
         .join("&")
 }
 
-// ---------- Shell page parsing (frozen copy of audited shipping parser) ----------
+// ---------- Shell page parsing (strict MainList identity) ----------
 
 fn parse_page_root(html: &str) -> Option<Value> {
     let index = html.find(PAGE_PARAMS_MARKER)?;
@@ -710,18 +987,9 @@ fn parse_page_root(html: &str) -> Option<Value> {
     root.is_object().then_some(root)
 }
 
-fn normalize_text(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_string())
-}
-
-fn scalar_trim(value: Option<&Value>) -> Option<String> {
-    match value? {
-        Value::String(text) => normalize_text(text),
-        Value::Number(number) => Some(number.to_string()),
-        Value::Bool(flag) => Some(flag.to_string()),
-        _ => None,
-    }
+fn strict_string_trim(value: Option<&Value>) -> Option<String> {
+    let text = value?.as_str()?.trim();
+    (!text.is_empty()).then(|| text.to_string())
 }
 
 fn usable_view_state(value: &str) -> bool {
@@ -750,7 +1018,7 @@ fn attr_value(tag: &str, name: &str) -> Option<String> {
     None
 }
 
-fn hidden_viewstate(html: &str, expected_id: Option<&str>) -> Option<(String, String)> {
+fn hidden_viewstate(html: &str, expected_id: &str) -> Option<String> {
     for chunk in html.split("<input").skip(1) {
         let Some(end) = chunk.find('>') else {
             continue;
@@ -763,16 +1031,14 @@ fn hidden_viewstate(html: &str, expected_id: Option<&str>) -> Option<(String, St
         let Some(list_id) = name.strip_prefix("__viewstate_lvw_") else {
             continue;
         };
-        if let Some(expected) = expected_id {
-            if list_id != expected {
-                continue;
-            }
+        if list_id != expected_id {
+            continue;
         }
         let Some(value) = attr_value(tag, "value") else {
             continue;
         };
         if usable_view_state(&value) {
-            return Some((list_id.to_string(), value.trim().to_string()));
+            return Some(value.trim().to_string());
         }
     }
     None
@@ -780,14 +1046,15 @@ fn hidden_viewstate(html: &str, expected_id: Option<&str>) -> Option<(String, St
 
 fn parse_address_list_state(html: &str) -> Option<ListState> {
     let root = parse_page_root(html)?;
-    let listview = root.get("listview").and_then(Value::as_object);
-    let list_view_id = listview
-        .and_then(|lv| scalar_trim(lv.get("id")))
-        .or_else(|| hidden_viewstate(html, None).map(|(id, _)| id))?;
-    let hidden = hidden_viewstate(html, Some(&list_view_id)).map(|(_, value)| value);
-    let model_viewstate = listview
-        .and_then(|lv| scalar_trim(lv.get("viewstate")))
-        .filter(|value| usable_view_state(value));
+    let listview = root.get("listview").and_then(Value::as_object)?;
+    let list_view_id = strict_string_trim(listview.get("id"))?;
+    let keyfield = strict_string_trim(listview.get("keyfield"))?;
+    if list_view_id != EXPECTED_LIST_VIEW_ID || keyfield != EXPECTED_LIST_KEYFIELD {
+        return None;
+    }
+    let hidden = hidden_viewstate(html, EXPECTED_LIST_VIEW_ID);
+    let model_viewstate =
+        strict_string_trim(listview.get("viewstate")).filter(|value| usable_view_state(value));
     let view_state = hidden.or(model_viewstate)?;
     Some(ListState {
         view_state,
@@ -824,7 +1091,45 @@ fn build_list_form(state: &ListState) -> Vec<(String, String)> {
     .collect()
 }
 
-// ---------- Redacted structural inspection ----------
+// ---------- Fixed-whitelist redacted structural inspection ----------
+
+#[derive(Default)]
+struct TypeCounts {
+    null: usize,
+    bool_count: usize,
+    number: usize,
+    string: usize,
+    array: usize,
+    object: usize,
+}
+
+impl TypeCounts {
+    fn record(&mut self, value: &Value) {
+        match value {
+            Value::Null => self.null += 1,
+            Value::Bool(_) => self.bool_count += 1,
+            Value::Number(_) => self.number += 1,
+            Value::String(_) => self.string += 1,
+            Value::Array(_) => self.array += 1,
+            Value::Object(_) => self.object += 1,
+        }
+    }
+
+    fn total(&self) -> usize {
+        self.null + self.bool_count + self.number + self.string + self.array + self.object
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "null": self.null,
+            "bool": self.bool_count,
+            "number": self.number,
+            "string": self.string,
+            "array": self.array,
+            "object": self.object,
+        })
+    }
+}
 
 fn json_type(value: &Value) -> &'static str {
     match value {
@@ -837,175 +1142,216 @@ fn json_type(value: &Value) -> &'static str {
     }
 }
 
-fn safe_key(text: &str) -> String {
-    let cleaned: String = text
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-        .take(64)
-        .collect();
-    if cleaned.is_empty() {
-        "<key>".to_string()
-    } else {
-        cleaned
-    }
-}
-
-fn scalar_shape(value: &Value) -> String {
-    match value {
-        Value::Null => "null".into(),
-        Value::Bool(_) => "bool".into(),
-        Value::Number(number) => {
-            if number.as_f64() == Some(0.0) {
-                "number:zero".into()
-            } else {
-                "number".into()
-            }
-        }
-        Value::String(text) => {
-            if text.is_empty() {
-                "string:empty".into()
-            } else if text.trim().is_empty() {
-                "string:blank".into()
-            } else if text.trim() == "0" {
-                "string:zero".into()
-            } else {
-                "string:nonempty".into()
-            }
-        }
-        Value::Array(array) => {
-            if array.is_empty() {
-                "array:empty".into()
-            } else {
-                "array:nonempty".into()
-            }
-        }
-        Value::Object(_) => "object".into(),
-    }
-}
-
-fn __json_shape(value: &Value) -> String {
-    match value {
-        Value::Object(object) => {
-            let mut fields = object
-                .iter()
-                .map(|(key, val)| {
-                    let label = safe_key(key);
-                    format!("{label}:{}", scalar_shape(val))
-                })
-                .collect::<Vec<_>>();
-            fields.sort();
-            format!("object{{{}}}", fields.join(","))
-        }
-        other => scalar_shape(other),
-    }
-}
-
-fn cell_schema(value: &Value) -> String {
+fn cell_schema(value: &Value) -> &'static str {
     match value {
         Value::String(text) => {
             if let Some(rest) = text.strip_prefix("__json:") {
                 match serde_json::from_str::<Value>(rest) {
-                    Ok(parsed) => format!("string:__json:{}", __json_shape(&parsed)),
-                    Err(_) => "string:__json:unparsed".into(),
+                    Ok(Value::Object(map))
+                        if map.len() == 2
+                            && map.contains_key("fieldvalue")
+                            && map.contains_key("links") =>
+                    {
+                        "string_json_linkbox"
+                    }
+                    Ok(Value::Object(_)) => "string_json_object",
+                    Ok(_) => "string_json_other",
+                    Err(_) => "string_json_invalid",
                 }
             } else if text.is_empty() {
-                "string:empty".into()
+                "string_empty"
             } else if text.trim().is_empty() {
-                "string:blank".into()
+                "string_blank"
             } else if text.trim() == "0" {
-                "string:zero".into()
+                "string_zero"
             } else {
-                "string:nonempty".into()
+                "string_nonempty"
             }
         }
         Value::Number(number) => {
             if number.as_u64() == Some(0) {
-                "number:zero".into()
+                "number_zero"
+            } else if number.as_i64().is_some() || number.as_u64().is_some() {
+                "number_int"
             } else {
-                "number".into()
+                "number_float"
             }
         }
-        Value::Null => "null".into(),
-        Value::Bool(_) => "bool".into(),
-        Value::Array(_) => "array".into(),
-        Value::Object(_) => "object".into(),
+        Value::Null => "null",
+        Value::Bool(_) => "bool",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
     }
 }
 
-fn safe_label(text: &str) -> String {
-    let cleaned: String = text
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-        .take(64)
-        .collect();
-    if cleaned.is_empty() {
-        "<empty>".to_string()
-    } else {
-        cleaned
-    }
+fn fixed_cell_shape_counts(counts: &BTreeMap<&'static str, usize>) -> Value {
+    let count = |name: &'static str| counts.get(name).copied().unwrap_or(0);
+    json!({
+        "null": count("null"),
+        "bool": count("bool"),
+        "number_int": count("number_int"),
+        "number_float": count("number_float"),
+        "number_zero": count("number_zero"),
+        "string_empty": count("string_empty"),
+        "string_blank": count("string_blank"),
+        "string_zero": count("string_zero"),
+        "string_nonempty": count("string_nonempty"),
+        "string_json_linkbox": count("string_json_linkbox"),
+        "string_json_object": count("string_json_object"),
+        "string_json_other": count("string_json_other"),
+        "string_json_invalid": count("string_json_invalid"),
+        "array": count("array"),
+        "object": count("object"),
+    })
 }
 
-fn text_shape(value: Option<&Value>) -> Value {
-    match value.and_then(Value::as_str) {
-        Some(text) if !text.trim().is_empty() => json!({
-            "present": true,
-            "length": text.chars().count(),
-        }),
-        _ => json!({"present": false}),
-    }
+fn whitelist_dbname(raw: &str) -> Option<&'static str> {
+    REQUIRED_HEADER_DBNAMES
+        .iter()
+        .copied()
+        .find(|&known| known == raw)
 }
 
-fn header_shape(header: &Value) -> (Value, bool) {
-    let Some(object) = header.as_object() else {
-        return (json!({"object": false}), false);
-    };
-    let dbname = object
-        .get("dbname")
-        .and_then(Value::as_str)
-        .map(safe_label)
-        .unwrap_or_else(|| "<missing>".to_string());
-    let title = text_shape(object.get("title"));
-    let mut field_types = BTreeMap::new();
-    for (key, value) in object {
-        field_types.insert(safe_key(key), json_type(value));
-    }
-    let valid = !dbname.is_empty() && dbname != "<missing>";
-    (
-        json!({
-            "dbname": dbname,
-            "title": title,
-            "field_types": field_types,
-        }),
-        valid,
-    )
-}
-
-fn header_candidate(header: &Value, needles: &[&str]) -> bool {
-    let Some(object) = header.as_object() else {
-        return false;
-    };
-    let dbname = object
-        .get("dbname")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_lowercase();
-    let title = object
-        .get("title")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_lowercase();
+fn header_matches_needles(
+    raw_dbname: Option<&str>,
+    raw_title: Option<&str>,
+    needles: &[&str],
+) -> bool {
+    let dbname = raw_dbname.unwrap_or_default().to_lowercase();
+    let title = raw_title.unwrap_or_default().to_lowercase();
     needles
         .iter()
         .any(|needle| dbname.contains(needle) || title.contains(needle))
+}
+
+struct HeaderInspection {
+    output: Value,
+    raw_dbname: Option<String>,
+    redacted_dbname: &'static str,
+    shape_valid: bool,
+    unknown_dbname: bool,
+    default_candidate: bool,
+    customer_candidate: bool,
+}
+
+fn inspect_header(header: &Value, index: usize) -> HeaderInspection {
+    let Some(object) = header.as_object() else {
+        return HeaderInspection {
+            output: json!({
+                "index": index,
+                "is_object": false,
+                "dbname": "<missing>",
+                "title_present": false,
+                "title_length": 0,
+                "attr_count": 0,
+                "unknown_attr_count": 0,
+                "unknown_attr_type_counts": TypeCounts::default().to_json(),
+            }),
+            raw_dbname: None,
+            redacted_dbname: "<missing>",
+            shape_valid: false,
+            unknown_dbname: false,
+            default_candidate: false,
+            customer_candidate: false,
+        };
+    };
+
+    let mut shape_valid = true;
+    let mut unknown_dbname = false;
+    let mut raw_dbname: Option<String> = None;
+    let redacted_dbname = match object.get("dbname") {
+        Some(Value::String(raw)) => {
+            if raw.is_empty() || raw.trim().is_empty() {
+                shape_valid = false;
+                "<empty>"
+            } else if raw != raw.trim() {
+                shape_valid = false;
+                unknown_dbname = true;
+                "<unknown>"
+            } else {
+                raw_dbname = Some(raw.clone());
+                match whitelist_dbname(raw) {
+                    Some(known) => known,
+                    None => {
+                        unknown_dbname = true;
+                        "<unknown>"
+                    }
+                }
+            }
+        }
+        _ => {
+            shape_valid = false;
+            "<missing>"
+        }
+    };
+
+    let (raw_title, title_present, title_length) = match object.get("title") {
+        None | Some(Value::Null) => (None, false, 0),
+        Some(Value::String(text)) => (
+            Some(text.as_str()),
+            !text.trim().is_empty(),
+            text.chars().count(),
+        ),
+        Some(_) => {
+            shape_valid = false;
+            (None, false, 0)
+        }
+    };
+
+    let mut unknown_attrs = TypeCounts::default();
+    for (key, value) in object {
+        if !KNOWN_HEADER_ATTR_KEYS.contains(&key.as_str()) {
+            unknown_attrs.record(value);
+        }
+    }
+
+    let default_candidate = header_matches_needles(
+        raw_dbname.as_deref(),
+        raw_title,
+        &["default", "istel", "默认"],
+    );
+    let customer_candidate = header_matches_needles(
+        raw_dbname.as_deref(),
+        raw_title,
+        &["company", "customer", "客户", "supplier", "供应商"],
+    );
+
+    HeaderInspection {
+        output: json!({
+            "index": index,
+            "is_object": true,
+            "dbname": redacted_dbname,
+            "title_present": title_present,
+            "title_length": title_length,
+            "attr_count": object.len(),
+            "unknown_attr_count": unknown_attrs.total(),
+            "unknown_attr_type_counts": unknown_attrs.to_json(),
+        }),
+        raw_dbname,
+        redacted_dbname,
+        shape_valid,
+        unknown_dbname,
+        default_candidate,
+        customer_candidate,
+    }
+}
+
+fn push_anomaly(anomalies: &mut Vec<&'static str>, code: &'static str) {
+    if !anomalies.contains(&code) {
+        anomalies.push(code);
+    }
 }
 
 fn inspect_callback(value: &Value) -> Result<RunOutcome, ProbeError> {
     let root = value
         .as_object()
         .ok_or_else(|| ProbeError::response("callback_post", "shape_invalid"))?;
-    let mut top_types = BTreeMap::new();
+
+    let mut top_unknown = TypeCounts::default();
     for (key, val) in root {
-        top_types.insert(safe_key(key), json_type(val));
+        if !KNOWN_TOP_LEVEL_KEYS.contains(&key.as_str()) {
+            top_unknown.record(val);
+        }
     }
 
     let headers = root
@@ -1020,6 +1366,7 @@ fn inspect_callback(value: &Value) -> Result<RunOutcome, ProbeError> {
         .get("page")
         .and_then(Value::as_object)
         .ok_or_else(|| ProbeError::response("callback_post", "shape_invalid"))?;
+
     let page_u64 = |name: &str| -> Result<u64, ProbeError> {
         page.get(name)
             .and_then(Value::as_u64)
@@ -1030,158 +1377,149 @@ fn inspect_callback(value: &Value) -> Result<RunOutcome, ProbeError> {
     let pageindex = page_u64("pageindex")?;
     let pagecount = page_u64("pagecount")?;
 
-    let mut page_key_types = BTreeMap::new();
+    let mut page_unknown = TypeCounts::default();
     for (key, val) in page {
-        page_key_types.insert(safe_key(key), json_type(val));
+        if !KNOWN_PAGE_KEYS.contains(&key.as_str()) {
+            page_unknown.record(val);
+        }
     }
 
     let mut anomalies: Vec<&'static str> = Vec::new();
     if headers.is_empty() {
-        anomalies.push("empty_headers");
+        push_anomaly(&mut anomalies, "empty_headers");
     }
-    if pagecount != 1 {
-        anomalies.push("multi_page_response");
-    }
-    if pageindex != LIST_PAGE_INDEX as u64 {
-        anomalies.push("pageindex_echo_mismatch");
+    if pageindex != u64::from(LIST_PAGE_INDEX) {
+        push_anomaly(&mut anomalies, "pageindex_echo_mismatch");
     }
     if pagesize == 0 || pagesize > u64::from(LIST_PAGE_SIZE) {
-        anomalies.push("pagesize_out_of_range");
+        push_anomaly(&mut anomalies, "pagesize_out_of_range");
+    }
+    if rows.is_empty() && recordcount == 0 {
+        if pagecount > 1 {
+            push_anomaly(&mut anomalies, "multi_page_response");
+        }
+    } else if pagecount == 0 {
+        push_anomaly(&mut anomalies, "pagecount_invalid");
+    } else if pagecount > 1 {
+        push_anomaly(&mut anomalies, "multi_page_response");
+    }
+    if (rows.len() as u64) > pagesize {
+        push_anomaly(&mut anomalies, "row_count_exceeds_pagesize");
+    }
+    if rows.len() > LIST_PAGE_SIZE as usize {
+        push_anomaly(&mut anomalies, "row_count_exceeds_requested_page_size");
+    }
+    if pagecount <= 1 && recordcount > pagesize {
+        push_anomaly(&mut anomalies, "recordcount_exceeds_pagesize");
     }
 
     let mut headers_out = Vec::with_capacity(headers.len());
-    let mut header_shapes_valid = true;
-    let mut seen_dbnames = BTreeSet::new();
-    let mut dbnames: Vec<String> = Vec::with_capacity(headers.len());
-    let mut default_candidates = Vec::new();
-    let mut customer_candidates = Vec::new();
+    let mut redacted_dbnames: Vec<&'static str> = Vec::with_capacity(headers.len());
+    let mut seen_raw_dbnames: BTreeSet<String> = BTreeSet::new();
+    let mut id_indices: Vec<usize> = Vec::new();
+    let mut default_candidate_count = 0usize;
+    let mut customer_candidate_count = 0usize;
+
     for (index, header) in headers.iter().enumerate() {
-        let (shape, valid) = header_shape(header);
-        if !valid {
-            header_shapes_valid = false;
+        let inspected = inspect_header(header, index);
+        if !inspected.shape_valid {
+            push_anomaly(&mut anomalies, "header_shape_invalid");
         }
-        if let Some(dbname) = shape.get("dbname").and_then(Value::as_str) {
-            if !seen_dbnames.insert(dbname.to_string()) {
-                header_shapes_valid = false;
+        if inspected.unknown_dbname {
+            push_anomaly(&mut anomalies, "unknown_header_dbname");
+        }
+        if inspected.default_candidate {
+            default_candidate_count += 1;
+        }
+        if inspected.customer_candidate {
+            customer_candidate_count += 1;
+        }
+        if let Some(raw_name) = inspected.raw_dbname {
+            if raw_name == "id" {
+                id_indices.push(index);
             }
-            if !dbname.is_empty() && dbname != "<missing>" {
-                dbnames.push(dbname.to_string());
+            if !seen_raw_dbnames.insert(raw_name) {
+                push_anomaly(&mut anomalies, "duplicate_header_dbname");
+            }
+        }
+        redacted_dbnames.push(inspected.redacted_dbname);
+        headers_out.push(inspected.output);
+    }
+
+    for &required in &REQUIRED_HEADER_DBNAMES {
+        if !seen_raw_dbnames.contains(required) {
+            if required == "id" {
+                push_anomaly(&mut anomalies, "missing_id_header");
             } else {
-                dbnames.push(format!("<missing:{index}>"));
+                push_anomaly(&mut anomalies, "missing_required_header");
             }
-        } else {
-            dbnames.push(format!("<missing:{index}>"));
         }
-        if header_candidate(header, &["default", "istel", "默认"]) {
-            default_candidates.push(format!(
-                "{}:{}",
-                index,
-                shape
-                    .get("dbname")
-                    .and_then(Value::as_str)
-                    .unwrap_or("<missing>")
-            ));
-        }
-        if header_candidate(
-            header,
-            &["company", "customer", "客户", "supplier", "供应商"],
-        ) {
-            customer_candidates.push(format!(
-                "{}:{}",
-                index,
-                shape
-                    .get("dbname")
-                    .and_then(Value::as_str)
-                    .unwrap_or("<missing>")
-            ));
-        }
-        headers_out.push(shape);
-    }
-    if !header_shapes_valid {
-        anomalies.push("header_shape_invalid");
     }
 
-    let id_index = dbnames
-        .iter()
-        .position(|name| name == "id")
-        .filter(|index| *index < headers.len());
-    if id_index.is_none() {
-        anomalies.push("missing_id_header");
-    }
+    let id_index = if id_indices.len() == 1 {
+        Some(id_indices[0])
+    } else {
+        None
+    };
 
-    let mut column_schema_counts: Vec<BTreeMap<String, usize>> =
+    let mut column_schema_counts: Vec<BTreeMap<&'static str, usize>> =
         vec![BTreeMap::new(); headers.len()];
-    let mut row_lengths: BTreeMap<String, usize> = BTreeMap::new();
-    let mut first_row_shapes: Vec<Value> = Vec::new();
-    let mut id_cell_types: BTreeSet<String> = BTreeSet::new();
+    let mut row_length_expected_count = 0usize;
+    let mut row_length_other_count = 0usize;
     let mut id_empty_count = 0usize;
     let mut id_zero_count = 0usize;
     let mut id_nonzero_number_count = 0usize;
     let mut id_nonzero_text_numeric_count = 0usize;
     let mut id_other_count = 0usize;
-    let mut id_seen: BTreeSet<String> = BTreeSet::new();
+    let mut id_seen: BTreeSet<u64> = BTreeSet::new();
     let mut duplicate_id_count = 0usize;
 
-    for (row_index, row) in rows.iter().enumerate() {
+    for row in rows {
         let cells = row
             .as_array()
             .ok_or_else(|| ProbeError::response("callback_post", "shape_invalid"))?;
-        *row_lengths.entry(cells.len().to_string()).or_default() += 1;
-        if cells.len() != headers.len() && !anomalies.contains(&"row_column_count_mismatch") {
-            anomalies.push("row_column_count_mismatch");
-        }
-        if row_index == 0 {
-            for (index, header) in headers.iter().enumerate() {
-                let dbname = header
-                    .get("dbname")
-                    .and_then(Value::as_str)
-                    .map(safe_label)
-                    .unwrap_or_else(|| "<missing>".to_string());
-                let shape = cells
-                    .get(index)
-                    .map(cell_schema)
-                    .unwrap_or_else(|| "<missing-cell>".to_string());
-                first_row_shapes.push(json!({
-                    "index": index,
-                    "dbname": dbname,
-                    "shape": shape,
-                }));
-            }
+        if cells.len() == headers.len() {
+            row_length_expected_count += 1;
+        } else {
+            row_length_other_count += 1;
+            push_anomaly(&mut anomalies, "row_column_count_mismatch");
         }
         for (index, cell) in cells.iter().enumerate().take(headers.len()) {
             let schema = cell_schema(cell);
-            *column_schema_counts[index]
-                .entry(schema.clone())
-                .or_default() += 1;
+            *column_schema_counts[index].entry(schema).or_default() += 1;
             if id_index == Some(index) {
-                id_cell_types.insert(schema);
                 match cell {
                     Value::Null => id_empty_count += 1,
-                    Value::Number(number) => {
-                        if number.as_u64() == Some(0) {
-                            id_zero_count += 1;
-                        } else {
+                    Value::Number(number) => match number.as_u64() {
+                        Some(0) => id_zero_count += 1,
+                        Some(positive) => {
                             id_nonzero_number_count += 1;
-                        }
-                        let key = number.to_string();
-                        if !id_seen.insert(key) {
-                            duplicate_id_count += 1;
-                        }
-                    }
-                    Value::String(text) => {
-                        let trimmed = text.trim();
-                        if trimmed.is_empty() {
-                            id_empty_count += 1;
-                        } else if trimmed == "0" {
-                            id_zero_count += 1;
-                        } else {
-                            if trimmed.parse::<u64>().is_ok() {
-                                id_nonzero_text_numeric_count += 1;
-                            }
-                            let key = trimmed.to_string();
-                            if !id_seen.insert(key) {
+                            if !id_seen.insert(positive) {
                                 duplicate_id_count += 1;
                             }
+                        }
+                        None => id_other_count += 1,
+                    },
+                    Value::String(text) => {
+                        if text.trim().is_empty() {
+                            id_empty_count += 1;
+                        } else if text == "0" {
+                            id_zero_count += 1;
+                        } else if text == text.trim()
+                            && !text.starts_with('0')
+                            && text.bytes().all(|b| b.is_ascii_digit())
+                        {
+                            match text.parse::<u64>() {
+                                Ok(positive) if positive > 0 => {
+                                    id_nonzero_text_numeric_count += 1;
+                                    if !id_seen.insert(positive) {
+                                        duplicate_id_count += 1;
+                                    }
+                                }
+                                _ => id_other_count += 1,
+                            }
+                        } else {
+                            id_other_count += 1;
                         }
                     }
                     _ => id_other_count += 1,
@@ -1191,36 +1529,27 @@ fn inspect_callback(value: &Value) -> Result<RunOutcome, ProbeError> {
     }
 
     if recordcount != rows.len() as u64 {
-        anomalies.push("recordcount_mismatch");
+        push_anomaly(&mut anomalies, "recordcount_mismatch");
     }
     if duplicate_id_count > 0 {
-        anomalies.push("duplicate_id");
+        push_anomaly(&mut anomalies, "duplicate_id");
     }
     if id_empty_count > 0 || id_zero_count > 0 {
-        anomalies.push("blank_id_rows");
+        push_anomaly(&mut anomalies, "blank_id_rows");
     }
-    if id_index.is_some() && rows.is_empty() && recordcount == 0 {
-        // Empty lists are valid; there are simply no primary-key cells to inspect.
-    } else if id_index.is_none() {
-        anomalies.push("id_column_unavailable");
+    if id_index.is_none() {
+        push_anomaly(&mut anomalies, "id_column_unavailable");
     }
     if id_other_count > 0 {
-        anomalies.push("id_cell_type_invalid");
-    }
-    if rows.len() > LIST_PAGE_SIZE as usize {
-        anomalies.push("row_count_exceeds_page_size");
+        push_anomaly(&mut anomalies, "id_cell_type_invalid");
     }
 
-    let mut column_schemas_out = Vec::new();
+    let mut column_schemas_out = Vec::with_capacity(headers.len());
     for (index, counts) in column_schema_counts.into_iter().enumerate() {
-        let dbname = dbnames
-            .get(index)
-            .cloned()
-            .unwrap_or_else(|| format!("<missing:{index}>"));
         column_schemas_out.push(json!({
             "index": index,
-            "dbname": dbname,
-            "schema_counts": counts,
+            "dbname": redacted_dbnames[index],
+            "shape_counts": fixed_cell_shape_counts(&counts),
         }));
     }
 
@@ -1228,8 +1557,6 @@ fn inspect_callback(value: &Value) -> Result<RunOutcome, ProbeError> {
         Some(index) => json!({
             "present": true,
             "index": index,
-            "dbname": dbnames.get(index).cloned().unwrap_or_else(|| "id".into()),
-            "cell_types": id_cell_types,
             "empty_count": id_empty_count,
             "zero_count": id_zero_count,
             "nonzero_number_count": id_nonzero_number_count,
@@ -1240,7 +1567,6 @@ fn inspect_callback(value: &Value) -> Result<RunOutcome, ProbeError> {
         }),
         None => json!({
             "present": false,
-            "cell_types": id_cell_types,
             "empty_count": id_empty_count,
             "zero_count": id_zero_count,
             "nonzero_number_count": id_nonzero_number_count,
@@ -1252,23 +1578,34 @@ fn inspect_callback(value: &Value) -> Result<RunOutcome, ProbeError> {
     };
 
     let structure = json!({
-        "top_level_key_types": top_types,
+        "top_level": {
+            "key_count": root.len(),
+            "known_keys": {
+                "headers": json_type(root.get("headers").unwrap_or(&Value::Null)),
+                "page": json_type(root.get("page").unwrap_or(&Value::Null)),
+                "rows": json_type(root.get("rows").unwrap_or(&Value::Null)),
+            },
+            "unknown_key_count": top_unknown.total(),
+            "unknown_key_type_counts": top_unknown.to_json(),
+        },
         "page": {
-            "key_types": page_key_types,
+            "key_count": page.len(),
             "recordcount": recordcount,
             "pagesize": pagesize,
             "pageindex": pageindex,
             "pagecount": pagecount,
+            "unknown_key_count": page_unknown.total(),
+            "unknown_key_type_counts": page_unknown.to_json(),
         },
         "headers": headers_out,
         "header_count": headers.len(),
         "row_count": rows.len(),
-        "row_lengths": row_lengths,
+        "row_length_expected_count": row_length_expected_count,
+        "row_length_other_count": row_length_other_count,
         "row_cell_schemas": column_schemas_out,
-        "first_row_shapes": first_row_shapes,
         "id_column": id_column,
-        "default_candidate_columns": default_candidates,
-        "customer_supplier_candidate_columns": customer_candidates,
+        "default_candidate_count": default_candidate_count,
+        "customer_supplier_candidate_count": customer_candidate_count,
     });
 
     let (result, exit_code) = if !anomalies.is_empty() {
@@ -1285,4 +1622,378 @@ fn inspect_callback(value: &Value) -> Result<RunOutcome, ProbeError> {
         anomalies,
         exit_code,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    const VALID_SIGN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    fn sample_callback(rows: Value, recordcount: u64, pagesize: u64, pagecount: u64) -> Value {
+        json!({
+            "headers": [
+                {"dbname": "id", "title": "编号", "type": "int", "hidden": true},
+                {"dbname": "receiver", "title": "收货人", "type": "string", "cansave": true},
+                {"dbname": "mobile", "title": "手机", "type": "string"},
+                {"dbname": "phone", "title": "固定电话", "type": "string"},
+                {"dbname": "AllAddress", "title": "收货地址", "type": "string"},
+                {"dbname": "zip", "title": "邮编", "type": "string"},
+                {"dbname": "DeliveryRemark", "title": "备注", "type": "string"},
+            ],
+            "page": {
+                "recordcount": recordcount,
+                "pagesize": pagesize,
+                "pageindex": 1,
+                "pagecount": pagecount,
+                "selpos": 0,
+                "isdb": true,
+            },
+            "rows": rows,
+        })
+    }
+
+    fn collect_strings_and_keys(
+        value: &Value,
+        keys: &mut BTreeSet<String>,
+        strings: &mut BTreeSet<String>,
+    ) {
+        match value {
+            Value::Object(map) => {
+                for (k, v) in map {
+                    keys.insert(k.clone());
+                    collect_strings_and_keys(v, keys, strings);
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    collect_strings_and_keys(item, keys, strings);
+                }
+            }
+            Value::String(s) => {
+                strings.insert(s.clone());
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn auth_parser_accepts_complete_known_formats_only() {
+        assert_eq!(
+            parse_auth_response(&format!(r#"{{"result":0,"message":"{VALID_SIGN}"}}"#)),
+            Some((0, VALID_SIGN.to_string()))
+        );
+        assert_eq!(
+            parse_auth_response(&format!(r#"{{result:0,message:"{VALID_SIGN}"}}"#)),
+            Some((0, VALID_SIGN.to_string()))
+        );
+        assert_eq!(
+            parse_auth_response(r#" { "message" : "SYSA端登录成功" , "result" : 0 } "#),
+            Some((0, "SYSA端登录成功".to_string()))
+        );
+        assert_eq!(
+            parse_auth_response(r#"{"result":-1,"message":"未登录成功"}"#),
+            Some((-1, "未登录成功".to_string()))
+        );
+
+        let rejected = [
+            // Truncated string and missing closing brace
+            &format!(r#"{{result:0,message:"{VALID_SIGN}"#),
+            // Missing closing brace
+            &format!(r#"{{result:0,message:"{VALID_SIGN}""#),
+            // Trailing content
+            &format!(r#"{{"result":0,"message":"{VALID_SIGN}"}} extra"#),
+            // Extra field
+            &format!(r#"{{"result":0,"message":"{VALID_SIGN}","extra":1}}"#),
+            // Duplicate key
+            &format!(r#"{{"result":0,"result":-1,"message":"{VALID_SIGN}"}}"#),
+            // Non-integer result
+            &format!(r#"{{"result":"0","message":"{VALID_SIGN}"}}"#),
+            &format!(r#"{{"result":0.0,"message":"{VALID_SIGN}"}}"#),
+            &format!(r#"{{"result":00,"message":"{VALID_SIGN}"}}"#),
+            // Plaintext / HTML / empty
+            "SYSA端登录成功",
+            "登录成功",
+            "<html>login</html>",
+            "{}",
+            "",
+        ];
+        for raw in rejected {
+            assert!(
+                parse_auth_response(raw).is_none(),
+                "expected auth parser to reject: {raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn sign_validation_rejects_short_whitespace_and_text_messages() {
+        assert!(is_valid_sign(VALID_SIGN));
+        assert!(is_valid_sign("AbCdEf0123456789-_+/=="));
+        assert!(!is_valid_sign("short"));
+        assert!(!is_valid_sign("未登录成功未登录成功未登录成功未登录成功"));
+        assert!(!is_valid_sign("0123456789abcdef login failed"));
+        assert!(!is_valid_sign(""));
+    }
+
+    #[test]
+    fn cookies_require_step2_zbccsn_and_handle_deletion() {
+        let mut step1 = Cookies::default();
+        step1.absorb(&[
+            "ASP.NET_SessionId=FAKE1; Path=/; HttpOnly".to_string(),
+            "ZBCCSN=STALE; Path=/".to_string(),
+        ]);
+
+        let mut step2_empty = Cookies::default();
+        step2_empty.absorb(&[]);
+        assert!(!step2_empty.has_nonempty_ci(SESSION_COOKIE_NAME));
+
+        let mut step2_cleared = Cookies::default();
+        step2_cleared.absorb(&["ZBCCSN=; Path=/; Max-Age=0".to_string()]);
+        assert!(!step2_cleared.has_nonempty_ci(SESSION_COOKIE_NAME));
+
+        let mut step2_expired = Cookies::default();
+        step2_expired
+            .absorb(&["ZBCCSN=GONE; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/".to_string()]);
+        assert!(!step2_expired.has_nonempty_ci(SESSION_COOKIE_NAME));
+
+        let mut step2_other = Cookies::default();
+        step2_other.absorb(&["ASP.NET_SessionId=NEW; Path=/".to_string()]);
+        assert!(!step2_other.has_nonempty_ci(SESSION_COOKIE_NAME));
+
+        let mut step2_ok = Cookies::default();
+        let step2_headers = vec!["ZBCCSN=FRESH; Path=/; HttpOnly".to_string()];
+        step2_ok.absorb(&step2_headers);
+        assert!(step2_ok.has_nonempty_ci(SESSION_COOKIE_NAME));
+
+        let mut merged = step1;
+        merged.absorb(&step2_headers);
+        assert_eq!(merged.header(), "ASP.NET_SessionId=FAKE1; ZBCCSN=FRESH");
+    }
+
+    #[test]
+    fn shell_parser_requires_mainlist_and_id_keyfield() {
+        let good = r#"<html><script>PageInitParams[0]={"listview":{"id":"MainList","keyfield":"id","viewstate":"GZ$model"}};</script><input name="__viewstate_lvw_MainList" value="GZ$hidden" /></html>"#;
+        let state = parse_address_list_state(good).expect("valid MainList");
+        assert_eq!(state.list_view_id, "MainList");
+        assert_eq!(state.view_state, "GZ$hidden");
+
+        let wrong_list = r#"PageInitParams[0]={"listview":{"id":"OtherList","keyfield":"id","viewstate":"GZ$mock"}};"#;
+        assert!(parse_address_list_state(wrong_list).is_none());
+
+        let missing_id_with_hidden_other = r#"PageInitParams[0]={"listview":{"keyfield":"id"}};<input name="__viewstate_lvw_OtherList" value="GZ$hidden" />"#;
+        assert!(parse_address_list_state(missing_id_with_hidden_other).is_none());
+
+        let wrong_keyfield = r#"PageInitParams[0]={"listview":{"id":"MainList","keyfield":"ord","viewstate":"GZ$mock"}};"#;
+        assert!(parse_address_list_state(wrong_keyfield).is_none());
+
+        let missing_keyfield =
+            r#"PageInitParams[0]={"listview":{"id":"MainList","viewstate":"GZ$mock"}};"#;
+        assert!(parse_address_list_state(missing_keyfield).is_none());
+    }
+
+    #[test]
+    fn callback_redaction_strips_customer_id_and_all_dynamic_keys_and_values() {
+        let mut payload = sample_callback(
+            json!([[
+                101,
+                r#"__json:{"MOCK_ROW_KEY_13800000000":"MOCK_VALUE"}"#,
+                "13800000000",
+                "",
+                "ADDR_SECRET",
+                "100000",
+                "REMARK_SECRET",
+            ]]),
+            1,
+            500,
+            1,
+        );
+        payload["MOCK_TOP_KEY"] = json!(1);
+        payload["page"]["MOCK_PAGE_KEY"] = json!(2);
+        payload["headers"][1]["MOCK_HEADER_KEY"] = json!("SECRET");
+        payload["headers"][2]["dbname"] = json!("MOCK_DBNAME");
+
+        let outcome = inspect_callback(&payload).expect("inspectable");
+        assert_eq!(outcome.exit_code, 3);
+        assert!(outcome.anomalies.contains(&"unknown_header_dbname"));
+        assert!(outcome.anomalies.contains(&"missing_required_header"));
+
+        let mut report = base_report(&Requests::default(), outcome.result);
+        report["anomalies"] = json!(outcome.anomalies);
+        report["structure"] = outcome.structure;
+        let rendered = serde_json::to_string(&report).expect("json");
+        for forbidden in [
+            "customer_id",
+            "5890",
+            "MOCK_TOP_KEY",
+            "MOCK_PAGE_KEY",
+            "MOCK_HEADER_KEY",
+            "MOCK_DBNAME",
+            "MOCK_ROW_KEY_13800000000",
+            "MOCK_VALUE",
+            "ADDR_SECRET",
+            "REMARK_SECRET",
+        ] {
+            assert!(!rendered.contains(forbidden), "leaked {forbidden}");
+        }
+
+        let (cfg_err, code) = error_report(Requests::default(), ProbeError::config("env_missing"));
+        assert_eq!(code, 5);
+        let cfg_text = serde_json::to_string(&cfg_err).expect("json");
+        assert!(!cfg_text.contains("customer_id"));
+        assert!(!cfg_text.contains("5890"));
+
+        let mut keys = BTreeSet::new();
+        let mut strings = BTreeSet::new();
+        collect_strings_and_keys(&report, &mut keys, &mut strings);
+        assert!(strings.contains("<unknown>"));
+        assert!(keys.contains("string_json_object"));
+        assert_eq!(
+            report["structure"]["row_cell_schemas"][1]["shape_counts"]["string_json_object"],
+            1
+        );
+        assert_eq!(report["structure"]["top_level"]["unknown_key_count"], 1);
+        assert_eq!(report["structure"]["page"]["unknown_key_count"], 1);
+        assert_eq!(report["structure"]["headers"][1]["unknown_attr_count"], 1);
+        assert_eq!(report["structure"]["headers"][2]["dbname"], "<unknown>");
+    }
+
+    #[test]
+    fn callback_validates_headers_pagesize_and_primary_key_strictly() {
+        // Empty dbname -> anomaly
+        let mut empty_dbname = sample_callback(json!([[1, "a", "", "", "", "", ""]]), 1, 500, 1);
+        empty_dbname["headers"][2]["dbname"] = json!("");
+        let out = inspect_callback(&empty_dbname).expect("inspect");
+        assert_eq!(out.exit_code, 3);
+        assert!(out.anomalies.contains(&"header_shape_invalid"));
+
+        // Oversize page: pagesize=1 but 2 rows -> anomaly
+        let oversize = sample_callback(
+            json!([[1, "a", "", "", "", "", ""], [2, "b", "", "", "", "", ""],]),
+            2,
+            1,
+            1,
+        );
+        let out = inspect_callback(&oversize).expect("inspect");
+        assert_eq!(out.exit_code, 3);
+        assert!(out.anomalies.contains(&"row_count_exceeds_pagesize"));
+
+        // Empty list with pagecount=0 -> valid empty (exit 2)
+        let empty_zero_pages = sample_callback(json!([]), 0, 500, 0);
+        let out = inspect_callback(&empty_zero_pages).expect("inspect");
+        assert_eq!(out.exit_code, 2);
+        assert!(out.anomalies.is_empty());
+
+        // Invalid primary keys must all fail with exit 3 and never count as positive
+        for invalid_id in [
+            json!(-1),
+            json!(0),
+            json!(0.0),
+            json!(1.0),
+            json!(1.5),
+            json!("0"),
+            json!("00"),
+            json!("01"),
+            json!(" 1 "),
+            json!("foo"),
+            json!(null),
+            json!(""),
+            json!(true),
+        ] {
+            let payload =
+                sample_callback(json!([[invalid_id, "a", "", "", "", "", ""]]), 1, 500, 1);
+            let out = inspect_callback(&payload).expect("inspect");
+            assert_eq!(out.exit_code, 3, "expected exit 3 for id={invalid_id}");
+            assert_eq!(out.structure["id_column"]["nonzero_number_count"], 0);
+            assert_eq!(out.structure["id_column"]["nonzero_text_numeric_count"], 0);
+        }
+
+        // Duplicate across number and string representations (101 vs "101")
+        let dup = sample_callback(
+            json!([
+                [101, "a", "", "", "", "", ""],
+                ["101", "b", "", "", "", "", ""],
+            ]),
+            2,
+            500,
+            1,
+        );
+        let out = inspect_callback(&dup).expect("inspect");
+        assert_eq!(out.exit_code, 3);
+        assert!(out.anomalies.contains(&"duplicate_id"));
+        assert_eq!(out.structure["id_column"]["duplicate_id_count"], 1);
+    }
+
+    #[test]
+    fn password_file_requires_readable_regular_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "zb-probe-test-{}-{}",
+            std::process::id(),
+            unix_millis()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        // Regular file with surrounding whitespace & CRLF
+        let good: PathBuf = dir.join("pw.txt");
+        std::fs::write(&good, b"  MOCK_pw  \r\n").expect("write");
+        assert_eq!(
+            read_password_file(good.to_str().unwrap()).expect("read"),
+            "MOCK_pw"
+        );
+
+        // Directory rejected
+        assert_eq!(
+            read_password_file(dir.to_str().unwrap()),
+            Err(ProbeError::config("password_file_not_regular"))
+        );
+
+        // Too large rejected
+        let big = dir.join("big.txt");
+        std::fs::write(&big, vec![b'a'; (PASSWORD_FILE_MAX_BYTES + 10) as usize]).expect("write");
+        assert_eq!(
+            read_password_file(big.to_str().unwrap()),
+            Err(ProbeError::config("password_file_too_large"))
+        );
+
+        // Missing rejected
+        let missing = dir.join("missing.txt");
+        assert_eq!(
+            read_password_file(missing.to_str().unwrap()),
+            Err(ProbeError::config("password_file_unreadable"))
+        );
+
+        // Invalid UTF-8 rejected
+        let bad_utf8 = dir.join("bad.bin");
+        std::fs::write(&bad_utf8, [0xff, 0xfe]).expect("write");
+        assert_eq!(
+            read_password_file(bad_utf8.to_str().unwrap()),
+            Err(ProbeError::config("password_file_unreadable"))
+        );
+
+        // Empty / whitespace rejected
+        let blank = dir.join("blank.txt");
+        std::fs::write(&blank, b" \r\n ").expect("write");
+        assert_eq!(
+            read_password_file(blank.to_str().unwrap()),
+            Err(ProbeError::config("password_empty"))
+        );
+
+        // FIFO rejected immediately without blocking
+        #[cfg(unix)]
+        {
+            let fifo = dir.join("pw.fifo");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .expect("mkfifo");
+            assert!(status.success());
+            let started = Instant::now();
+            let err = read_password_file(fifo.to_str().unwrap());
+            assert_eq!(err, Err(ProbeError::config("password_file_not_regular")));
+            assert!(started.elapsed() < Duration::from_secs(2));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
