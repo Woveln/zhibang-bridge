@@ -1,0 +1,15 @@
+FROM rust:1.99-bookworm AS builder
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends musl-tools ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+
+RUN rustup target add x86_64-unknown-linux-musl
+
+WORKDIR /build
+COPY tools/sendaddresslist-probe/Cargo.toml tools/sendaddresslist-probe/Cargo.lock ./
+COPY tools/sendaddresslist-probe/main.rs ./main.rs
+RUN cargo build --release --locked --target x86_64-unknown-linux-musl
+
+FROM scratch
+COPY --from=builder /build/target/x86_64-unknown-linux-musl/release/sendaddresslist-probe /sendaddresslist-probe

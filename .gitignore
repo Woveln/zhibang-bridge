@@ -6,3 +6,5 @@
 **/.DS_Store
 # 本地代理技能与配置，不随仓库分发
 .agents/
+
+tools/sendaddresslist-probe/target/
