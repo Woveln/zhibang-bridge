@@ -46,7 +46,7 @@
 | `address_changed` | 409 | 写前重读来源地址发现版本变化（含同 ID 修改任一收件字段） | 重新拉取地址列表并让用户重新选择，禁止自动刷新覆盖 |
 | `address_conflict` | 409 | 目标合同已有不同/部分/仅备注人工收货信息，或读后出现人工修改 | 不覆盖；先 GET 核对，由人工决定 |
 | `customer_mismatch` | 409 | 合同归属客户（合同页关联客户/主客户）与请求 `customer_id` 不一致 | 核对合同与请求客户，禁止写入 |
-| `state_conflict` | 409 | 合同不可编辑、已审批/审批状态未知、多行空白行、列不可安全保存等写前状态冲突 | 未提交写入；转人工处理，不自动反审/重审 |
+| `state_conflict` | 409 | 合同不可编辑、已审批/审批状态未知、多行空白行、列不可安全保存、同一合同已有写入执行中等写前状态冲突 | 未提交写入（并发冲突的等待方不得额外调用上游）；转人工处理，不自动反审/重审 |
 | `upstream_rejected` | 409 | 保存请求**已提交**后上游明确拒绝（`PopMessage` 文案脱敏） | 不能视为零提交；先 GET 对账，不要自动重发 |
 | `upstream_duplicate` | 409 | 保存请求**已提交**后上游提示重复提交，目标快照未确认 | 先 GET 对账，不要自动重发 |
 | `readback_mismatch` | 502 | 上游保存响应成功，但回读与目标快照不符 | 先 GET 对账，不要自动重发 |
@@ -128,7 +128,12 @@ curl -s localhost:8099/healthz | jq
   "contract_save": { "configured": true },
   "forward_cache": { "enabled": false, "ttl_s": 0, "hits": 0, "misses": 0, "entries": 0 },
   "features": {
-    "shipping_addresses": { "read_enabled": false, "write_enabled": false }
+    "shipping_addresses": {
+      "contract_version": "shipping-addresses/v1",
+      "simulator": false,
+      "read_enabled": false,
+      "write_enabled": false
+    }
   }
 }
 ```
@@ -137,11 +142,19 @@ curl -s localhost:8099/healthz | jq
 
 | 字段 | 语义 |
 | --- | --- |
+| `contract_version` | 收货地址能力契约版本，当前固定为 `shipping-addresses/v1`；后续只增字段不改语义 |
+| `simulator` | 仅在隔离回环联调二进制（`--features shipping-simulator` 构建 + `--shipping-simulator` 启动且 `ZB_BASE_URL` 为回环地址）中为 `true`；默认/生产构建与真实进程恒为 `false` |
 | `read_enabled` | 仅测试专用离线模拟器同时打开读取开关时为 `true`；真实进程恒为 `false`。真实列表响应无客户列、`company` 归属过滤尚未验证，即使设置 `ZB_SHIPPING_ADDRESSES_ENABLED=1`，真实进程的列表 GET 与合同 GET 仍返回 `500 config_error` |
 | `write_enabled` | 仅测试专用离线模拟器同时打开读取与写入开关时为 `true`；真实进程恒为 `false`，即使设置 `ZB_SHIPPING_ADDRESS_WRITE_ENABLED=1` 也不会变成 `true` |
 
-未包含 `features.shipping_addresses` 的旧版网关对收货地址接口返回 `500 config_error`；调用方应据此降级，
-不要把能力不可用当作「没有地址」。
+能力探测以 `healthz.features.shipping_addresses` 为准，调用方需区分三种不可用形态：
+
+- **默认/生产进程或真实模式**：`features.shipping_addresses` 存在但 `read_enabled/write_enabled=false`；三条收货地址路由在访问上游前返回 `500 config_error`。
+- **隔离回环模拟器**：`contract_version="shipping-addresses/v1"`、`simulator=true`，且按环境开关得到 `read_enabled/write_enabled`；仅能连接本机回环 mock，不能指向真实智邦。
+- **旧版网关（未包含本能力）**：`/healthz` 没有 `features` 字段，三条收货地址路由返回 `404` 且响应体为空（不是 `500 config_error`）。调用方必须把缺 `features`、`404` 空体与 `500 config_error` 都视为能力不可用并降级，不要把能力不可用当作「没有地址」，也不要反复调用新接口。
+
+不要把 `simulator=true` 的联调结果当成真实智邦证据；真实进程的读取/写入边界见下文与
+[SHIPPING-ADDRESSES.md](SHIPPING-ADDRESSES.md)。
 
 `session.phase` 取值：
 
@@ -480,6 +493,9 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
 [SHIPPING-ADDRESSES.md](SHIPPING-ADDRESSES.md)（含管理员最小脱敏结构采集清单）。
 不猜造字段、不用档案地址兜底、不整单覆盖无关字段、不自动反审/重审、不自动重发写请求。
 
+**契约版本**：`shipping-addresses/v1`（`GET /healthz` 的
+`features.shipping_addresses.contract_version`）；后续版本只做只增字段，不改变既有字段含义。
+
 配置与能力：
 
 | 环境变量 | 默认 | 作用 |
@@ -487,10 +503,22 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
 | `ZB_SHIPPING_ADDRESSES_ENABLED` | 关 | 仅测试专用离线模拟器有效；真实进程硬禁用（客户列表响应无客户列，`company` 归属过滤与回调结构未验；合同页 `lockwatch` 未验） |
 | `ZB_SHIPPING_ADDRESS_WRITE_ENABLED` | 关 | 仅测试专用离线模拟器有效；真实进程因未验证可靠锁/条件更新、且真实页快照列 `cansave` 不足而硬拒绝 |
 
-- `GET /healthz` 的 `features.shipping_addresses.read_enabled` / `write_enabled` 表示能力状态，
-  默认均为 `false`；真实进程两项**恒为 `false`**。真实进程的列表 `GET`、合同 `GET`/`PUT`
-  都会在访问上游前返回 `500 config_error`：不会返回归属未确认的客户地址，不会打开可能锁单的
+- `GET /healthz` 的 `features.shipping_addresses.{contract_version,simulator,read_enabled,write_enabled}`
+  表示能力状态；默认与真实进程 `read_enabled/write_enabled` 两项**恒为 `false`**，三条收货地址路径
+  在访问上游前返回 `500 config_error`：不会返回归属未确认的客户地址，不会打开可能锁单的
   `view=Modify`，不会提交整单保存。
+- **隔离可执行回环入口**（仅离线联调，不连真实智邦）：默认构建不含模拟器入口；隔离二进制需显式
+  开启 Cargo 特性，且启动时 `--shipping-simulator` 会硬校验 `ZB_BASE_URL` 必须为
+  `127.0.0.1`/`localhost`/`::1`，否则拒绝启动。正式发布二进制不带该特性，仍恒硬禁用。
+  ```bash
+  cargo build --features shipping-simulator --locked
+  # 自测：启动本机假智邦 + 隔离 bridge，覆盖正常/冲突/错误/创建回执/并发/出站账本
+  python3 tools/shipping-loopback/loopback.py --bridge target/debug/zhibang-bridge
+  # 常驻：打印一行 JSON manifest（bridge/mock/token/features）供本机联调，SIGINT/SIGTERM 退出
+  python3 tools/shipping-loopback/loopback.py --bridge target/debug/zhibang-bridge --serve
+  ```
+  该假上游使用**合成页面夹具**与全列 `cansave=true`，仅用于验证契约、错误语义与回环流程，
+  不证明真实页面结构、可保存列或真实写入安全。
 - 所有路径的 `{customer_id}` / `{ord}` 必须是规范十进制正整数路径段：`0` 返回 `422 invalid`，
   非数字或带前导零（如 `001`）返回 `400 bad_request`，不会被解释成 `1`。
 - 请求/响应 JSON 中 `ord`、`customer_id` 都是 `u64` **数字**（不是字符串）；`PUT` 请求体
@@ -606,25 +634,47 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
 
 语义与顺序：
 
+0. **创建回执依赖（调用方必须保证）**：`ord` 必须来自可信创建回执/唯一回查，而不是猜测。
+   开单侧应先通过 OpenAPI 创建合同，再用唯一外部编号回查合同列表并确认**恰好一条**、客户与详情
+   校验一致，才把该 `ord` 用于本接口；创建响应丢失或编号多条/客户不符/结果不完整时只能只读回查，
+   不得重发创建、不得拿其它编号/本地自增数字猜 `ord`。客户 `customer_id` 必须取开单时冻结的
+   订单客户；OpenAPI 合同详情没有客户 ID，不能当归属证明。本接口在写前核对合同页
+   `Company`（关联主客户）与请求 `customer_id`，不符返回 `409 customer_mismatch`。
+   用户未选地址时**完全跳过** `PUT`（不填默认、不清空、不回退档案地址）；合同保持空白，GET 返回
+   `shipping_address: null`。
 1. 写前重新读取来源客户地址列表：`address_id` 不在当前客户列表（含不存在的行主键；标识绑定
    客户与行主键，其他客户的 ID 也匹配不到）返回 `404 not_found`；`expected_address_version` 与
    当前不一致（包括同 ID 改任一字段）返回 `409 address_changed`；来源地址全空返回
-   `422 invalid`。此阶段不打开合同修改页。
+   `422 invalid`。此阶段不打开合同修改页。提交前还会做一次最终来源版本复查，防止合同读取期间
+   来源被改后写入旧快照（仍是 `409 address_changed`，零提交）。
 2. 读取/复读目标合同并做写前检查：目标已有**完全相同**快照且无备注/未知非空列时，零提交幂等返回
-   `200`；不同/部分人工收货信息或仅备注 -> `409 address_conflict`；合同页关联客户/主客户与请求
-   `customer_id` 不符 -> `409 customer_mismatch`；不可编辑、多行空白行、收货快照列
+   `200`（只读确认，即使合同已审批也不会提交保存，不改变审批）；不同/部分人工收货信息或仅备注 ->
+   `409 address_conflict`；合同页关联客户/主客户与请求 `customer_id` 不符 -> `409 customer_mismatch`；
+   归属字段缺失/多值/非数字/无法唯一解析 -> `502 upstream_error`（显式解析失败，不猜客户）；
+   不可编辑、多行空白行、收货快照列
    `cansave=false`、已审批（`通过`/`审批通过`/`已审核`/`已审批`）或审批状态无法唯一解析为
-   `未审核`/`无需审批` -> `409 state_conflict`；未知/多行内容 -> `502 upstream_error`。
-   这些均发生在提交前，不写任何数据；不调用反审/重审。真实页目前只有 `addressId/receiver/Areaid`
-   可保存，因此快照列写前检查会在真实结构上返回 `state_conflict`；只有测试离线模拟器可继续写入。
-3. 提交时只重建表单里的收货地址网格目标列，保留其它表头字段、明细网格与无关字段；不触碰财审/返利。
-4. 提交后：回读确认目标快照 -> `200`（包含提交超时但上游实际已生效的情形）；保存成功但回读不符 ->
-   `502 readback_mismatch`；上游明确拒绝 -> `409 upstream_rejected`；重复提交提示 ->
-   `409 upstream_duplicate`；临时错误/未知响应 -> `502 upstream_uncertain`；超时且回读未确认 ->
+   `未审核`/`无需审批` -> `409 state_conflict`；未知/多行内容/合同不存在分别显式报错
+   （`502 upstream_error` / `404 not_found`）。这些均发生在提交前，不写任何数据；不调用反审/重审。
+   真实页目前只有 `addressId/receiver/Areaid` 可保存，因此快照列写前检查会在真实结构上返回
+   `state_conflict`；只有测试离线模拟器可继续写入。
+3. 同一 `ord` 的进程内并发保护：网关在整段「来源预检 → 合同读/复读 → 提交 → 回读」窗口持有
+   按 `ord` 的在途标记；同进程第二个并发 `PUT` 直接返回 `409 state_conflict`，不访问任何上游，
+   即使发的是相同快照也不会并发重复写。**范围限制**：该标记只覆盖单个 bridge 进程内，不跨进程、
+   不能替代上游原子条件更新/锁；真实上游因缺少可靠锁/条件更新证据仍硬禁用，真实进程不会打开
+   `view=Modify` 或提交保存。
+4. 提交时只重建表单里的收货地址网格目标列，保留其它表头字段、明细网格与无关字段；不触碰财审/返利。
+   写请求只发送**一次**；即使响应是登录页/会话失效也只会标记会话失效并回读对账，绝不自动重发
+   保存 POST。
+5. 提交后：回读确认目标快照（客户归属一致且五个字段 `recipient/mobile/phone/address/postal_code`
+   全等，且无备注/未知非空列）-> `200`（包含提交超时但上游实际已生效、或上游提示重复但回读已
+   生效的情形）；保存成功但回读不符 -> `502 readback_mismatch`；上游明确拒绝 ->
+   `409 upstream_rejected`；重复提交提示且回读未确认 -> `409 upstream_duplicate`；临时错误/
+   无法识别响应/非超时连接异常 -> `502 upstream_uncertain`；超时且回读未确认 ->
    `504 upstream_timeout`。提交后的异常/否定不代表零提交，`error.hint` 提示先 GET 对账、
-   禁止自动重发；网关自身也不会盲重发写请求。
-5. 操作时序：销售端先用 OpenAPI 创建合同；未选地址时完全跳过本接口（不填默认、不清空、不回退档案
-   地址）；用户选了地址才对新建合同调用 PUT，超时后只 GET 对账。
+   禁止自动重发；网关自身也不会盲重发写请求，不会在错误里泄漏上游原始响应或 PII。
+6. 操作时序：销售端先按第 0 步拿到可信 `ord` 并冻结 `customer_id`；未选地址时完全跳过本接口；
+   用户选了地址才对新建合同调用 PUT，响应成功时核对返回的五个字段；超时/提交后错误只调用
+   `GET /v1/contracts/{ord}/shipping-address` 对账，禁止自动重试 PUT。
 
 ### GET /v1/fields/{dbname}/options
 

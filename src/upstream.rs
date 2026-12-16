@@ -1,6 +1,7 @@
 //! 与智邦实例通信：Web 页面（逆向接口）与 OpenAPI（转发）。
 
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -55,6 +56,8 @@ pub struct Upstream {
     /// 锁内还保存最近一次失败，冷却期内让等待者共享同一个错误。
     token_login: Mutex<Option<LoginFailure>>,
     cache: Mutex<TtlCache<ForwardResponse>>,
+    /// 同一合同的收货地址写入进行中标记：拒绝并发重复提交（只保护同一网关进程内）。
+    shipping_inflight: StdMutex<HashSet<u64>>,
 }
 
 impl Upstream {
@@ -66,6 +69,7 @@ impl Upstream {
             token: Mutex::new(None),
             token_login: Mutex::new(None),
             cache: Mutex::new(TtlCache::new(256)),
+            shipping_inflight: StdMutex::new(HashSet::new()),
         }
     }
 
@@ -99,16 +103,39 @@ impl Upstream {
     /// 用指定会话提交 WebForms 表单（application/x-www-form-urlencoded）。
     ///
     /// 智邦老版单据保存只认表单 POST + 页面 Cookie；响应可能是 ajaxscript 片段。
+    /// 此方法会在提交后遇到登录页时重登并再提交一次，只供既有明细补写路径使用；
+    /// 收货地址写单必须用 `web_post_form_once_with`，绝不盲重发写请求。
     pub async fn web_post_form_with(
         &self,
         session: &SessionManager,
         path: &str,
         form: &[(String, String)],
     ) -> Result<WebPage> {
+        self.web_post_form_impl(session, path, form, true).await
+    }
+
+    /// 只提交一次 WebForms 表单：响应是登录页也只标记会话失效并报错，绝不重发写请求。
+    pub async fn web_post_form_once_with(
+        &self,
+        session: &SessionManager,
+        path: &str,
+        form: &[(String, String)],
+    ) -> Result<WebPage> {
+        self.web_post_form_impl(session, path, form, false).await
+    }
+
+    async fn web_post_form_impl(
+        &self,
+        session: &SessionManager,
+        path: &str,
+        form: &[(String, String)],
+        retry_on_login: bool,
+    ) -> Result<WebPage> {
         let url = self.web_url(path)?;
         let payload = encode_form(form);
+        let attempts = if retry_on_login { 2 } else { 1 };
         let mut last_error = None;
-        for attempt in 0..2 {
+        for attempt in 0..attempts {
             let cookie = session.cookie(attempt > 0).await?;
             let started = Instant::now();
             let response = self
@@ -145,6 +172,24 @@ impl Upstream {
             return Ok(page);
         }
         Err(last_error.unwrap_or_else(|| anyhow!("请求 {url} 失败")))
+    }
+
+    /// 尝试占用某合同的收货地址写入槽位；已有写入进行中时返回 false。
+    pub(crate) fn try_begin_shipping_write(&self, ord: u64) -> bool {
+        let mut guard = self
+            .shipping_inflight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.insert(ord)
+    }
+
+    /// 释放某合同的收货地址写入槽位。
+    pub(crate) fn end_shipping_write(&self, ord: u64) {
+        let mut guard = self
+            .shipping_inflight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.remove(&ord);
     }
 
     async fn web_get_session(

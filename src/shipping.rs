@@ -34,6 +34,9 @@ use crate::upstream::Upstream;
 /// 合同添加页 receiver linkbox 的实际自动完成来源（按客户过滤的收货地址列表）。
 /// 实测 GET `?company={id}` 返回列表壳，数据由同路径 `?company={id}&jax=zb` 列表回调返回；
 /// 真实回调行结构仍待逐项核验（当前只允许离线模拟器/显式只读开关下使用）。
+/// 收货地址能力契约版本；healthz 暴露，新增字段只增不改。
+pub const CONTRACT_VERSION: &str = "shipping-addresses/v1";
+
 pub const CUSTOMER_ADDRESSES_PATH: &str = "/SYSN/view/store/sent/sendaddresslist.ashx";
 /// 合同列表页 `detailsurl` 指向的只读详情页。
 pub const CONTRACT_DETAILS_PATH: &str = "/SYSN/view/sales/contract/ContractDetails.ashx";
@@ -915,7 +918,8 @@ async fn resolve_source_address(
         return Err(conflict(
             "address_changed",
             "来源收货地址内容已变化（含同 ID 修改），请重新读取列表并让用户重新选择",
-        ));
+        )
+        .with_hint("未提交任何合同写入；请重新读取列表并让用户重新选择"));
     }
     let snapshot = ShippingSnapshot {
         recipient: source.recipient,
@@ -1531,10 +1535,22 @@ fn target_matches_desired(state: &TargetAddressState, desired: &ShippingSnapshot
         state,
         TargetAddressState::Occupied {
             snapshot,
+            remark: None,
             unknown_extra: false,
             ..
         } if snapshot == desired
     )
+}
+
+struct ShippingWriteGuard<'a> {
+    upstream: &'a Upstream,
+    ord: u64,
+}
+
+impl Drop for ShippingWriteGuard<'_> {
+    fn drop(&mut self) {
+        self.upstream.end_shipping_write(self.ord);
+    }
 }
 
 fn reply_from_context(ord: u64, context: &ContractContext) -> ApiResult<ContractShippingReply> {
@@ -1593,6 +1609,14 @@ pub async fn set_contract_shipping_address(
             "设置 ZB_SAVE_USER / ZB_SAVE_PASSWORD（账号需具备智邦「合同修改」权限）后重启网关",
         ));
     };
+    if !upstream.try_begin_shipping_write(ord) {
+        return Err(conflict(
+            "state_conflict",
+            "同一合同已有收货地址写入正在执行，拒绝并发重复写入",
+        )
+        .with_hint("等待进行中的请求结束并 GET 对账后再决定；不要并发重试"));
+    }
+    let _write_guard = ShippingWriteGuard { upstream, ord };
     let customer_id = request.customer_id;
     let address_id = request.address_id.trim();
     let expected_version = request.expected_address_version.trim();
@@ -1623,23 +1647,16 @@ pub async fn set_contract_shipping_address(
         ));
     }
 
-    // 目标已一致：幂等成功、零提交（不触碰审批/反审）。
+    // 目标已一致（含无备注、无未知列内容）：幂等成功、零提交（不触碰审批/反审）。
     if target_matches_desired(&first_page.address.state, &desired) {
-        if let TargetAddressState::Occupied {
-            remark: None,
-            unknown_extra: false,
-            ..
-        } = &first_page.address.state
-        {
-            tracing::info!(
-                target: "shipping",
-                ord,
-                customer_id,
-                submitted = false,
-                "合同收货地址已与目标快照一致，幂等返回"
-            );
-            return reply_from_context(ord, &first_page);
-        }
+        tracing::info!(
+            target: "shipping",
+            ord,
+            customer_id,
+            submitted = false,
+            "合同收货地址已与目标快照一致，幂等返回"
+        );
+        return reply_from_context(ord, &first_page);
     }
 
     match &first_page.address.state {
@@ -1681,14 +1698,7 @@ pub async fn set_contract_shipping_address(
         ));
     }
     if target_matches_desired(&second_page.address.state, &desired) {
-        if let TargetAddressState::Occupied {
-            remark: None,
-            unknown_extra: false,
-            ..
-        } = &second_page.address.state
-        {
-            return reply_from_context(ord, &second_page);
-        }
+        return reply_from_context(ord, &second_page);
     }
     match &second_page.address.state {
         TargetAddressState::Occupied { .. } => {
@@ -1714,6 +1724,15 @@ pub async fn set_contract_shipping_address(
         ));
     }
     writable_address_columns(&second_page.address.columns)?;
+    // 最终提交前再次确认来源地址仍是冻结版本，避免合同读取期间来源被改后写入旧快照。
+    let final_desired =
+        resolve_source_address(upstream, customer_id, address_id, expected_version).await?;
+    if final_desired != desired {
+        return Err(conflict(
+            "address_changed",
+            "提交前复查发现来源收货地址已变化，拒绝写入旧快照；未提交",
+        ));
+    }
     let form = build_shipping_form(&second_page.page, &second_page.address, &desired)?;
 
     // 提交前确认会话可用（登录失败属于提交前错误）。
@@ -1722,7 +1741,10 @@ pub async fn set_contract_shipping_address(
         .await
         .map_err(|err| ApiError::upstream(format!("获取合同写入会话失败，未提交：{err:#}")))?;
 
-    let response = upstream.web_post_form_with(session, &path, &form).await;
+    // 写请求只发送一次；响应异常/登录页也不能自动重发，只能回读对账。
+    let response = upstream
+        .web_post_form_once_with(session, &path, &form)
+        .await;
     let submit_result = match response {
         Ok(response) => {
             let outcome = classify_shipping_save(&response.body);
@@ -2445,6 +2467,8 @@ mod tests {
 
     struct MockState {
         list_responses: Vec<Value>,
+        list_responses_by_customer: BTreeMap<u64, Vec<Value>>,
+        list_calls_by_customer: BTreeMap<u64, usize>,
         contract_responses: Vec<Value>,
         save: MockSave,
         saved_snapshot: Option<Vec<String>>,
@@ -2454,12 +2478,19 @@ mod tests {
         list_get_uris: Vec<String>,
         list_post_uris: Vec<String>,
         last_save_form: Option<String>,
+        list_delay_ms: u64,
+        contract_get_delay_ms: u64,
+        readback_delay_ms: u64,
+        contract_not_found: bool,
+        requests: Vec<String>,
     }
 
     impl MockState {
         fn new(contract_responses: Vec<Value>) -> Self {
             Self {
                 list_responses: vec![default_list_response()],
+                list_responses_by_customer: BTreeMap::new(),
+                list_calls_by_customer: BTreeMap::new(),
                 contract_responses,
                 save: MockSave {
                     status: 200,
@@ -2474,8 +2505,21 @@ mod tests {
                 list_get_uris: Vec::new(),
                 list_post_uris: Vec::new(),
                 last_save_form: None,
+                list_delay_ms: 0,
+                contract_get_delay_ms: 0,
+                readback_delay_ms: 0,
+                contract_not_found: false,
+                requests: Vec::new(),
             }
         }
+    }
+
+    fn count_requests(state: &MockState, entry: &str) -> usize {
+        state
+            .requests
+            .iter()
+            .filter(|line| line.as_str() == entry)
+            .count()
     }
 
     fn replace_address_rows(value: &mut Value, cells: &[String]) -> bool {
@@ -2537,10 +2581,30 @@ mod tests {
 
         type Shared = Arc<Mutex<MockState>>;
 
-        async fn login() -> impl IntoResponse {
+        fn query_u64(uri: &axum::http::Uri, name: &str) -> Option<u64> {
+            uri.query()?.split('&').find_map(|pair| {
+                let (key, value) = pair.split_once('=')?;
+                if key == name {
+                    value.parse::<u64>().ok()
+                } else {
+                    None
+                }
+            })
+        }
+        async fn login(AxumState(state): AxumState<Shared>) -> impl IntoResponse {
+            state
+                .lock()
+                .expect("测试锁未中毒")
+                .requests
+                .push("POST /sysn/view/init/login.ashx".into());
             r#"{"result":0,"message":"0123456789abcdef"}"#
         }
-        async fn checkin() -> impl IntoResponse {
+        async fn checkin(AxumState(state): AxumState<Shared>) -> impl IntoResponse {
+            state
+                .lock()
+                .expect("测试锁未中毒")
+                .requests
+                .push("POST /SYSA/checkin2.asp".into());
             (
                 [(axum::http::header::SET_COOKIE, "ZBCCSN=test-cookie; Path=/")],
                 "登录成功",
@@ -2550,11 +2614,9 @@ mod tests {
             AxumState(state): AxumState<Shared>,
             uri: axum::http::Uri,
         ) -> impl IntoResponse {
-            state
-                .lock()
-                .expect("测试锁未中毒")
-                .list_get_uris
-                .push(uri.to_string());
+            let mut state = state.lock().expect("测试锁未中毒");
+            state.list_get_uris.push(uri.to_string());
+            state.requests.push(format!("GET {}", uri.path()));
             let page = json!({
                 "listview": {"id": "MainList", "viewstate": "GZ$mock-list", "headers": [], "rows": []}
             });
@@ -2563,46 +2625,84 @@ mod tests {
         async fn list_ajax(
             AxumState(state): AxumState<Shared>,
             uri: axum::http::Uri,
-            body: String,
+            _body: String,
         ) -> Response {
-            let pageindex = mock_form_field(&body, "__ListViewPageInfo")
-                .and_then(|value| serde_json::from_str::<Value>(&value).ok())
-                .and_then(|value| value.get("pageindex").and_then(Value::as_u64))
-                .unwrap_or(1) as usize;
-            let mut state = state.lock().expect("测试锁未中毒");
-            state.list_post_count += 1;
-            state.list_post_uris.push(uri.to_string());
-            let index = pageindex
-                .saturating_sub(1)
-                .min(state.list_responses.len().saturating_sub(1));
-            axum::Json(state.list_responses[index].clone()).into_response()
-        }
-        async fn contract_get(AxumState(state): AxumState<Shared>) -> Response {
-            let mut state = state.lock().expect("测试锁未中毒");
-            let index = state
-                .contract_get_count
-                .min(state.contract_responses.len().saturating_sub(1));
-            let mut root = state
-                .contract_responses
-                .get(index)
-                .cloned()
-                .unwrap_or_else(empty_contract_root);
-            if state.save.apply {
-                if let Some(cells) = state.saved_snapshot.clone() {
-                    replace_address_rows(&mut root, &cells);
-                }
+            let (response, delay_ms) = {
+                let mut state = state.lock().expect("测试锁未中毒");
+                state.list_post_count += 1;
+                state.list_post_uris.push(uri.to_string());
+                state.requests.push(format!("POST {}", uri.path()));
+                let company = query_u64(&uri, "company").unwrap_or(0);
+                let response = if state.list_responses_by_customer.contains_key(&company) {
+                    let responses = state
+                        .list_responses_by_customer
+                        .get(&company)
+                        .expect("刚确认存在")
+                        .clone();
+                    let calls = state.list_calls_by_customer.entry(company).or_insert(0);
+                    let index = (*calls).min(responses.len() - 1);
+                    *calls += 1;
+                    responses[index].clone()
+                } else {
+                    // 按调用次序取响应：正常分页按页取；单响应 fixtures 始终取第 0 个。
+                    let index = (state.list_post_count - 1).min(state.list_responses.len() - 1);
+                    state.list_responses[index].clone()
+                };
+                (response, state.list_delay_ms)
+            };
+            if delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             }
-            state.contract_get_count += 1;
-            drop(state);
+            axum::Json(response).into_response()
+        }
+        async fn contract_get(
+            AxumState(state): AxumState<Shared>,
+            uri: axum::http::Uri,
+        ) -> Response {
+            let (root, delay_ms) = {
+                let mut state = state.lock().expect("测试锁未中毒");
+                state.requests.push(format!("GET {}", uri.path()));
+                if state.contract_not_found {
+                    return (StatusCode::NOT_FOUND, "not found").into_response();
+                }
+                let delay_ms = if state.contract_get_count >= 2 {
+                    state.readback_delay_ms
+                } else {
+                    state.contract_get_delay_ms
+                };
+                let index = state
+                    .contract_get_count
+                    .min(state.contract_responses.len().saturating_sub(1));
+                let mut root = state
+                    .contract_responses
+                    .get(index)
+                    .cloned()
+                    .unwrap_or_else(empty_contract_root);
+                if state.save.apply {
+                    if let Some(cells) = state.saved_snapshot.clone() {
+                        replace_address_rows(&mut root, &cells);
+                    }
+                }
+                state.contract_get_count += 1;
+                (root, delay_ms)
+            };
+            if delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
             (
                 [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
                 format!("<html><script>window.PageInitParams[0]={root};</script></html>"),
             )
                 .into_response()
         }
-        async fn contract_save(AxumState(state): AxumState<Shared>, body: String) -> Response {
+        async fn contract_save(
+            AxumState(state): AxumState<Shared>,
+            uri: axum::http::Uri,
+            body: String,
+        ) -> Response {
             let save = {
                 let mut state = state.lock().expect("测试锁未中毒");
+                state.requests.push(format!("POST {}", uri.path()));
                 state.save_count += 1;
                 state.last_save_form = Some(body.clone());
                 if state.save.apply {
@@ -2634,13 +2734,20 @@ mod tests {
     }
 
     fn mock_runtime(base_url: &str) -> (Arc<Config>, Arc<SessionManager>, Upstream) {
+        mock_runtime_with_timeout(base_url, 120)
+    }
+
+    fn mock_runtime_with_timeout(
+        base_url: &str,
+        timeout_ms: u64,
+    ) -> (Arc<Config>, Arc<SessionManager>, Upstream) {
         use std::time::Duration;
         let mut cfg = Config::for_test(base_url);
         cfg.enable_shipping_simulator();
         cfg.shipping_write_enabled = true;
         let cfg = Arc::new(cfg);
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_millis(120))
+            .timeout(Duration::from_millis(timeout_ms))
             .build()
             .unwrap();
         let session = Arc::new(SessionManager::with_credentials(
@@ -2917,6 +3024,17 @@ mod tests {
             expect_error(result, 409, "address_conflict");
             assert_eq!(shared.lock().unwrap().save_count, 0);
         }
+        // 五字段相同但带备注也不能视为幂等成功（备注属于人工内容，不得被覆盖）。
+        let same_with_remark =
+            contract_root(vec![cells_for(&desired, "人工备注")], "未审核", "modify", 7);
+        let (result, shared) = run_set(
+            MockState::new(vec![same_with_remark]),
+            48,
+            base_request.clone(),
+        )
+        .await;
+        expect_error(result, 409, "address_conflict");
+        assert_eq!(shared.lock().unwrap().save_count, 0);
 
         // 5) 读后（两次 GET 之间）出现人工修改 -> 第二次复读返回 address_conflict，零提交。
         let manual = contract_root(
@@ -2988,6 +3106,81 @@ mod tests {
             expect_error(result, 409, "state_conflict");
             assert_eq!(shared.lock().unwrap().save_count, 0);
         }
+    }
+
+    #[tokio::test]
+    async fn mock_source_change_after_final_contract_read_never_submits() {
+        let desired = sample_snapshot();
+        let mut changed = default_list_response();
+        changed["rows"][0][1] = json!("张三改");
+        let mut state = MockState::new(vec![empty_contract_root()]);
+        state.list_responses = vec![default_list_response(), changed];
+        let (result, shared) = run_set(state, 48, request_for(7, "row-1", &desired)).await;
+        let err = expect_error(result, 409, "address_changed");
+        assert!(err.message.contains("重新"), "{err:?}");
+        assert!(
+            err.hint.as_deref().unwrap_or_default().contains("未提交"),
+            "{err:?}"
+        );
+        let shared = shared.lock().unwrap();
+        assert_eq!(shared.save_count, 0);
+        assert_eq!(shared.contract_get_count, 2);
+        assert_eq!(shared.list_post_count, 2, "写前冻结 + 最终提交前复查");
+    }
+
+    #[tokio::test]
+    async fn mock_post_submit_login_page_does_not_resend_write() {
+        let desired = sample_snapshot();
+        let mut state = MockState::new(vec![empty_contract_root()]);
+        state.save.status = 302;
+        state.save.body = "<html>login</html>".into();
+        state.save.apply = false;
+        let (result, shared) = run_set(state, 48, request_for(7, "row-1", &desired)).await;
+        let err = expect_error(result, 502, "upstream_uncertain");
+        let hint = err.hint.clone().unwrap_or_default();
+        assert!(hint.contains("禁止重复提交"), "{hint}");
+        assert!(hint.contains("GET"), "{hint}");
+        let shared = shared.lock().unwrap();
+        assert_eq!(shared.save_count, 1, "提交后返回登录页不得自动重登后再次写");
+        assert_eq!(shared.contract_get_count, 3, "两次预读 + 一次回读对账");
+    }
+
+    #[tokio::test]
+    async fn mock_concurrent_write_same_contract_is_rejected_before_upstream() {
+        let desired = sample_snapshot();
+        let request = request_for(7, "row-1", &desired);
+        let mut state = MockState::new(vec![empty_contract_root()]);
+        state.save.delay_ms = 300;
+        let (base, shared) = shipping_mock(state).await;
+        let (cfg, session, upstream) = mock_runtime(&base);
+        let upstream = Arc::new(upstream);
+        let first = {
+            let cfg = cfg.clone();
+            let session = session.clone();
+            let upstream = upstream.clone();
+            let request = request.clone();
+            tokio::spawn(async move {
+                set_contract_shipping_address(&cfg, &upstream, Some(&session), 48, request).await
+            })
+        };
+        for _ in 0..100 {
+            if shared.lock().unwrap().save_count > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(shared.lock().unwrap().save_count, 1, "首个请求已进入提交");
+        let second =
+            set_contract_shipping_address(&cfg, &upstream, Some(&session), 48, request).await;
+        let err = expect_error(second, 409, "state_conflict");
+        assert!(err.message.contains("正在执行"), "{err:?}");
+        let first_reply = first.await.unwrap().expect("首个请求应成功或回读确认");
+        assert_eq!(first_reply.shipping_address.as_ref(), Some(&desired));
+        assert_eq!(
+            shared.lock().unwrap().save_count,
+            1,
+            "并发请求必须在网关内被阻止，不触发第二次提交"
+        );
     }
 
     #[tokio::test]
@@ -3110,5 +3303,514 @@ mod tests {
         let err = result.expect_err("跨页表头变化必须报错");
         assert_eq!(err.status.as_u16(), 502, "{err:?}");
         assert!(err.message.contains("列定义不一致"), "{err:?}");
+    }
+
+    fn list_page_fixture(rows: Value, pageindex: u64, pagecount: u64) -> Value {
+        json!({
+            "headers": address_headers(),
+            "rows": rows,
+            "page": {
+                "recordcount": 2,
+                "pagesize": 500,
+                "pageindex": pageindex,
+                "pagecount": pagecount
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn mock_multi_customer_multipage_positive_isolation() {
+        let mut state = MockState::new(vec![]);
+        state.list_responses_by_customer.insert(
+            7,
+            vec![
+                list_page_fixture(
+                    json!([[
+                        "c7-r1",
+                        "张三",
+                        "13800000000",
+                        null,
+                        "客户七地址一",
+                        "310000",
+                        ""
+                    ]]),
+                    1,
+                    2,
+                ),
+                list_page_fixture(
+                    json!([[
+                        "c7-r2",
+                        "李四",
+                        "13900000000",
+                        null,
+                        "客户七地址二",
+                        "310001",
+                        ""
+                    ]]),
+                    2,
+                    2,
+                ),
+            ],
+        );
+        state.list_responses_by_customer.insert(
+            8,
+            vec![
+                list_page_fixture(
+                    json!([[
+                        "c8-r1",
+                        "王五",
+                        "13700000000",
+                        null,
+                        "客户八地址一",
+                        "200000",
+                        ""
+                    ]]),
+                    1,
+                    2,
+                ),
+                list_page_fixture(
+                    json!([[
+                        "c8-r2",
+                        "赵六",
+                        "13600000000",
+                        null,
+                        "客户八地址二",
+                        "200001",
+                        ""
+                    ]]),
+                    2,
+                    2,
+                ),
+            ],
+        );
+        let (base, shared) = shipping_mock(state).await;
+        let (cfg, _session, upstream) = mock_runtime(&base);
+        let seven = list_customer_addresses(&cfg, &upstream, 7)
+            .await
+            .expect("客户 7 两页正例");
+        let eight = list_customer_addresses(&cfg, &upstream, 8)
+            .await
+            .expect("客户 8 两页正例");
+        assert_eq!(seven.customer_id, 7);
+        assert_eq!(
+            seven
+                .addresses
+                .iter()
+                .map(|a| a.recipient.as_deref())
+                .collect::<Vec<_>>(),
+            vec![Some("张三"), Some("李四")]
+        );
+        assert_eq!(eight.customer_id, 8);
+        assert_eq!(
+            eight
+                .addresses
+                .iter()
+                .map(|a| a.recipient.as_deref())
+                .collect::<Vec<_>>(),
+            vec![Some("王五"), Some("赵六")]
+        );
+        // 同一地址 ID 不能跨客户复用（行主键相同也必须换客户 ID）。
+        let shared = shared.lock().unwrap();
+        assert_eq!(shared.list_post_count, 4, "每个客户两页各一次回调");
+        assert_eq!(
+            shared.list_get_uris,
+            vec![
+                format!("{CUSTOMER_ADDRESSES_PATH}?company=7"),
+                format!("{CUSTOMER_ADDRESSES_PATH}?company=8"),
+            ]
+        );
+        assert_eq!(
+            shared.list_post_uris,
+            vec![
+                format!("{CUSTOMER_ADDRESSES_PATH}?company=7&jax=zb"),
+                format!("{CUSTOMER_ADDRESSES_PATH}?company=7&jax=zb"),
+                format!("{CUSTOMER_ADDRESSES_PATH}?company=8&jax=zb"),
+                format!("{CUSTOMER_ADDRESSES_PATH}?company=8&jax=zb"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn mock_source_address_all_blank_is_422_without_contract_read() {
+        let mut state = MockState::new(vec![empty_contract_root()]);
+        state.list_responses = vec![json!({
+            "headers": address_headers(),
+            "rows": [["row-empty", "", "", "", "", "", ""]],
+            "page": {"recordcount": 1, "pagesize": 500, "pageindex": 1, "pagecount": 1}
+        })];
+        let empty = ShippingSnapshot {
+            recipient: None,
+            mobile: None,
+            phone: None,
+            address: None,
+            postal_code: None,
+        };
+        let request = request_for(7, "row-empty", &empty);
+        let (result, shared) = run_set(state, 48, request).await;
+        let err = expect_error(result, 422, "invalid");
+        assert!(err.message.contains("没有任何收件内容"), "{err:?}");
+        let shared = shared.lock().unwrap();
+        assert_eq!(shared.save_count, 0);
+        assert_eq!(shared.contract_get_count, 0, "来源全空应在打开合同前拒绝");
+    }
+
+    fn contract_with_company_fields(fields: Vec<Value>) -> Value {
+        let mut root = empty_contract_root();
+        let target = root["groups"][0]["fields"]
+            .as_array_mut()
+            .expect("fields 数组");
+        target.retain(|field| field["dbname"] != "Company");
+        target.extend(fields);
+        root
+    }
+
+    #[tokio::test]
+    async fn mock_contract_ownership_missing_duplicate_non_numeric_or_404_fails_closed() {
+        let desired = sample_snapshot();
+        let request = request_for(7, "row-1", &desired);
+        let company_field =
+            |value: Value| json!({"dbname": "Company", "title": "关联主客户", "value": value});
+        let invalid_cases = vec![
+            contract_with_company_fields(vec![]),
+            contract_with_company_fields(vec![
+                company_field(json!("7")),
+                company_field(json!("8")),
+            ]),
+            contract_with_company_fields(vec![company_field(json!("abc"))]),
+        ];
+        for root in invalid_cases {
+            let (result, shared) = run_set(MockState::new(vec![root]), 48, request.clone()).await;
+            let err = expect_error(result, 502, "upstream_error");
+            assert!(
+                err.message.contains("合同客户归属")
+                    || err.message.contains("关联客户")
+                    || err.message.contains("唯一")
+                    || err.message.contains("数字"),
+                "{err:?}"
+            );
+            let shared = shared.lock().unwrap();
+            assert_eq!(shared.save_count, 0);
+            assert_eq!(shared.contract_get_count, 1);
+        }
+
+        // 真实 linkbox 包装形态：__json fieldvalue 可正确解析为同一客户。
+        let wrapped = contract_with_company_fields(vec![company_field(json!(
+            "__json:{\"fieldvalue\":\"7\",\"links\":[]}"
+        ))]);
+        let (result, shared) = run_set(MockState::new(vec![wrapped]), 48, request.clone()).await;
+        let reply = result.expect("__json 包装的 Company 应正常写入");
+        assert_eq!(reply.customer_id, 7);
+        assert_eq!(shared.lock().unwrap().save_count, 1);
+
+        // 合同不存在 -> 404 not_found，不提交。
+        let mut not_found = MockState::new(vec![empty_contract_root()]);
+        not_found.contract_not_found = true;
+        let (result, shared) = run_set(not_found, 999, request).await;
+        expect_error(result, 404, "not_found");
+        assert_eq!(shared.lock().unwrap().save_count, 0);
+    }
+
+    #[test]
+    fn approval_missing_duplicate_and_json_wrapper_values() {
+        let root_with = |fields: Value| json!({"groups": [{"fields": fields}]});
+        assert_eq!(
+            parse_approval_state(&root_with(json!([
+                {"dbname": "SpStatus", "title": "审批状态", "value": "__json:{\"fieldvalue\":\"未审核\",\"links\":[]}"}
+            ]))),
+            ApprovalState::Allowed
+        );
+        assert_eq!(
+            parse_approval_state(&root_with(json!([]))),
+            ApprovalState::Unknown
+        );
+        assert_eq!(
+            parse_approval_state(&root_with(json!([
+                {"dbname": "SpStatus", "title": "审批状态", "value": "未审核"},
+                {"dbname": "SpStatus", "title": "审批状态", "value": "审批通过"}
+            ]))),
+            ApprovalState::Unknown
+        );
+        assert_eq!(
+            parse_approval_state(&root_with(json!([
+                {"dbname": "SpStatus", "title": "审批状态", "value": "__json:{\"fieldvalue\":\"审批通过\",\"links\":[]}"}
+            ]))),
+            ApprovalState::Approved
+        );
+    }
+
+    #[tokio::test]
+    async fn mock_idempotent_same_snapshot_on_approved_is_read_only_success() {
+        let desired = sample_snapshot();
+        let root = contract_root(vec![cells_for(&desired, "")], "审批通过", "modify", 7);
+        let (result, shared) = run_set(
+            MockState::new(vec![root]),
+            48,
+            request_for(7, "row-1", &desired),
+        )
+        .await;
+        let reply = result.expect("已一致时只读幂等返回 200，不提交、不改变审批");
+        assert_eq!(reply.shipping_address.as_ref(), Some(&desired));
+        let shared = shared.lock().unwrap();
+        assert_eq!(shared.save_count, 0);
+        assert_eq!(shared.contract_get_count, 1);
+    }
+
+    #[tokio::test]
+    async fn mock_second_read_approval_change_and_duplicate_response_confirmed() {
+        let desired = sample_snapshot();
+        let request = request_for(7, "row-1", &desired);
+        // 第一次读未审核、第二次复读变成审批通过 -> state_conflict，零提交。
+        let approved = contract_root(vec![empty_cells()], "审批通过", "modify", 7);
+        let (result, shared) = run_set(
+            MockState::new(vec![empty_contract_root(), approved]),
+            48,
+            request.clone(),
+        )
+        .await;
+        expect_error(result, 409, "state_conflict");
+        {
+            let shared = shared.lock().unwrap();
+            assert_eq!(shared.save_count, 0);
+            assert_eq!(shared.contract_get_count, 2);
+        }
+
+        // 上游明确回「重复提交」但回读已见目标快照 -> 200，不把已生效当失败。
+        let mut duplicate = MockState::new(vec![empty_contract_root()]);
+        duplicate.save.body = "重复提交".into();
+        duplicate.save.apply = true;
+        let (result, shared) = run_set(duplicate, 48, request).await;
+        let reply = result.expect("重复响应 + 回读已确认应返回 200");
+        assert_eq!(reply.shipping_address.as_ref(), Some(&desired));
+        assert_eq!(shared.lock().unwrap().save_count, 1);
+    }
+
+    fn mutate_snapshot_field(snapshot: &ShippingSnapshot, role: &str) -> ShippingSnapshot {
+        let mut changed = snapshot.clone();
+        match role {
+            "recipient" => changed.recipient = Some("张三改".into()),
+            "mobile" => changed.mobile = Some("13800000001".into()),
+            "phone" => changed.phone = Some("010-0".into()),
+            "address" => changed.address = Some("示例路 1 号改".into()),
+            "postal_code" => changed.postal_code = Some("310001".into()),
+            _ => unreachable!(),
+        }
+        changed
+    }
+
+    #[tokio::test]
+    async fn mock_readback_requires_each_of_five_fields() {
+        let desired = sample_snapshot();
+        let request = request_for(7, "row-1", &desired);
+        for role in ["recipient", "mobile", "phone", "address", "postal_code"] {
+            let changed = mutate_snapshot_field(&desired, role);
+            let readback_root = contract_root(vec![cells_for(&changed, "")], "未审核", "modify", 7);
+            let mut state = MockState::new(vec![
+                empty_contract_root(),
+                empty_contract_root(),
+                readback_root,
+            ]);
+            state.save.apply = false;
+            state.save.body = "保存成功".into();
+            let (result, shared) = run_set(state, 48, request.clone()).await;
+            let err = expect_error(result, 502, "readback_mismatch");
+            assert!(
+                err.hint.as_deref().unwrap_or_default().contains("对账"),
+                "{role}: {err:?}"
+            );
+            let shared = shared.lock().unwrap();
+            assert_eq!(shared.save_count, 1, "{role}: 必须确实提交一次");
+            assert_eq!(shared.contract_get_count, 3, "{role}: 两次预读 + 一次回读");
+        }
+    }
+
+    async fn run_concurrency_stage(state: MockState, wait: fn(&MockState) -> bool) {
+        let desired = sample_snapshot();
+        let request = request_for(7, "row-1", &desired);
+        let (base, shared) = shipping_mock(state).await;
+        let (cfg, session, upstream) = mock_runtime_with_timeout(&base, 1000);
+        let upstream = Arc::new(upstream);
+        let first = {
+            let cfg = cfg.clone();
+            let session = session.clone();
+            let upstream = upstream.clone();
+            let request = request.clone();
+            tokio::spawn(async move {
+                set_contract_shipping_address(&cfg, &upstream, Some(&session), 48, request).await
+            })
+        };
+        let mut reached = false;
+        for _ in 0..200 {
+            if wait(&shared.lock().unwrap()) {
+                reached = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(reached, "首个请求未进入待等待阶段");
+        let second =
+            set_contract_shipping_address(&cfg, &upstream, Some(&session), 48, request).await;
+        let err = expect_error(second, 409, "state_conflict");
+        assert!(err.message.contains("正在执行"), "{err:?}");
+        let first_reply = first.await.unwrap().expect("首个请求应成功");
+        assert_eq!(first_reply.shipping_address.as_ref(), Some(&desired));
+        let shared = shared.lock().unwrap();
+        assert_eq!(shared.save_count, 1, "后到请求不得增加任何出站请求/保存");
+        assert_eq!(shared.list_post_count, 2);
+        assert_eq!(shared.contract_get_count, 3);
+        assert_eq!(
+            count_requests(&shared, "POST /sysn/view/init/login.ashx"),
+            1
+        );
+        assert_eq!(count_requests(&shared, "POST /SYSA/checkin2.asp"), 1);
+        assert_eq!(
+            count_requests(&shared, "GET /SYSN/view/store/sent/sendaddresslist.ashx"),
+            2
+        );
+        assert_eq!(
+            count_requests(&shared, "POST /SYSN/view/store/sent/sendaddresslist.ashx"),
+            2
+        );
+        assert_eq!(
+            count_requests(&shared, "GET /SYSN/view/sales/contract/contract.ashx"),
+            2
+        );
+        assert_eq!(
+            count_requests(
+                &shared,
+                "GET /SYSN/view/sales/contract/ContractDetails.ashx"
+            ),
+            1
+        );
+        assert_eq!(
+            count_requests(&shared, "POST /SYSN/view/sales/contract/contract.ashx"),
+            1
+        );
+        assert_eq!(shared.requests.len(), 10);
+    }
+
+    #[tokio::test]
+    async fn mock_concurrent_same_contract_rejected_across_entire_write_window() {
+        // 覆盖读前来源列表、合同复读、提交保存、提交后回读四个窗口：
+        // 同一 ord 的第二个请求始终在网关内被拒，出站账本只包含首个成功请求。
+        let mut during_list = MockState::new(vec![empty_contract_root()]);
+        during_list.list_delay_ms = 120;
+        run_concurrency_stage(during_list, |state| state.list_post_count == 1).await;
+
+        let mut during_read = MockState::new(vec![empty_contract_root()]);
+        during_read.contract_get_delay_ms = 120;
+        run_concurrency_stage(during_read, |state| state.contract_get_count == 1).await;
+
+        let mut during_save = MockState::new(vec![empty_contract_root()]);
+        during_save.save.delay_ms = 120;
+        run_concurrency_stage(during_save, |state| state.save_count == 1).await;
+
+        let mut during_readback = MockState::new(vec![empty_contract_root()]);
+        during_readback.readback_delay_ms = 120;
+        run_concurrency_stage(during_readback, |state| state.contract_get_count == 3).await;
+    }
+
+    #[tokio::test]
+    async fn mock_outbound_request_ledger_success_conflict_and_login_page() {
+        let desired = sample_snapshot();
+        let request = request_for(7, "row-1", &desired);
+
+        let (result, shared) = run_set(
+            MockState::new(vec![empty_contract_root()]),
+            48,
+            request.clone(),
+        )
+        .await;
+        assert!(result.is_ok());
+        {
+            let shared = shared.lock().unwrap();
+            assert_eq!(shared.requests.len(), 10);
+            assert_eq!(
+                count_requests(&shared, "POST /sysn/view/init/login.ashx"),
+                1
+            );
+            assert_eq!(count_requests(&shared, "POST /SYSA/checkin2.asp"), 1);
+            assert_eq!(
+                count_requests(&shared, "GET /SYSN/view/store/sent/sendaddresslist.ashx"),
+                2
+            );
+            assert_eq!(
+                count_requests(&shared, "POST /SYSN/view/store/sent/sendaddresslist.ashx"),
+                2
+            );
+            assert_eq!(
+                count_requests(&shared, "GET /SYSN/view/sales/contract/contract.ashx"),
+                2
+            );
+            assert_eq!(
+                count_requests(&shared, "POST /SYSN/view/sales/contract/contract.ashx"),
+                1
+            );
+            assert_eq!(
+                count_requests(
+                    &shared,
+                    "GET /SYSN/view/sales/contract/ContractDetails.ashx"
+                ),
+                1
+            );
+        }
+
+        // 来源预检失败：只产生登录 2 次 + 列表壳/回调各 1 次。
+        let mut changed = default_list_response();
+        changed["rows"][0][1] = json!("张三改");
+        let mut conflict_state = MockState::new(vec![empty_contract_root()]);
+        conflict_state.list_responses = vec![changed];
+        let (result, shared) = run_set(conflict_state, 48, request.clone()).await;
+        expect_error(result, 409, "address_changed");
+        {
+            let shared = shared.lock().unwrap();
+            assert_eq!(shared.requests.len(), 4);
+            assert_eq!(
+                count_requests(&shared, "GET /SYSN/view/store/sent/sendaddresslist.ashx"),
+                1
+            );
+            assert_eq!(
+                count_requests(&shared, "POST /SYSN/view/store/sent/sendaddresslist.ashx"),
+                1
+            );
+            assert_eq!(shared.contract_get_count, 0);
+        }
+
+        // 提交返回登录页：会话失效并重新登录，但绝不重发保存 POST。
+        let mut login_state = MockState::new(vec![empty_contract_root()]);
+        login_state.save.status = 302;
+        login_state.save.body = "<html>login.ashx</html>".into();
+        login_state.save.apply = true;
+        let (result, shared) = run_set(login_state, 48, request).await;
+        assert!(result.is_ok(), "回读确认应成功：{result:?}");
+        let shared = shared.lock().unwrap();
+        assert_eq!(shared.requests.len(), 12);
+        assert_eq!(
+            count_requests(&shared, "POST /sysn/view/init/login.ashx"),
+            2
+        );
+        assert_eq!(count_requests(&shared, "POST /SYSA/checkin2.asp"), 2);
+        assert_eq!(
+            count_requests(&shared, "GET /SYSN/view/store/sent/sendaddresslist.ashx"),
+            2
+        );
+        assert_eq!(
+            count_requests(&shared, "POST /SYSN/view/store/sent/sendaddresslist.ashx"),
+            2
+        );
+        assert_eq!(
+            count_requests(&shared, "GET /SYSN/view/sales/contract/contract.ashx"),
+            2
+        );
+        assert_eq!(
+            count_requests(&shared, "POST /SYSN/view/sales/contract/contract.ashx"),
+            1
+        );
+        assert_eq!(
+            count_requests(
+                &shared,
+                "GET /SYSN/view/sales/contract/ContractDetails.ashx"
+            ),
+            1
+        );
     }
 }

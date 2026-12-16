@@ -1,0 +1,1219 @@
+#!/usr/bin/env python3
+"""收货地址契约离线回环联调入口（模拟智邦 ERP + 带模拟器标志的 Bridge）。
+
+用途：
+  * 自测：启动本机假智邦（HTTP 回环）+ 用 `--features shipping-simulator` 构建的
+    zhibang-bridge 进程，跑一遍正常/冲突/错误/创建回执链路，全部断言通过才退出 0；
+  * 常驻：`--serve` 打印一行 JSON manifest 后保持运行，供其它本机进程按
+    ZHIBANG_URL / bridge 地址做隔离联调（仍只连接本机假上游）。
+
+严格边界：
+  * 不会访问任何真实智邦地址；Bridge 用 --shipping-simulator 启动时也会硬校验
+    ZB_BASE_URL 必须是 127.0.0.1/localhost/::1；
+  * 假上游使用合成页面夹具，不代表生产页面结构/可保存列；真实进程收货地址
+    读取与写入仍被 Bridge 硬禁用。
+
+运行：
+  cargo build --features shipping-simulator
+  python3 tools/shipping-loopback/loopback.py --bridge target/debug/zhibang-bridge
+  python3 tools/shipping-loopback/loopback.py --bridge target/debug/zhibang-bridge --serve
+"""
+
+import argparse
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+CUSTOMER_ADDRESSES_PATH = "/SYSN/view/store/sent/sendaddresslist.ashx"
+CONTRACT_MODIFY_PATH = "/SYSN/view/sales/contract/contract.ashx"
+CONTRACT_DETAILS_PATH = "/SYSN/view/sales/contract/ContractDetails.ashx"
+CONTRACT_ADD_PATH = "/webapi/v3/sale/contract/add"
+CONTRACT_DETAIL_API_PATH = "/webapi/v3/sales/contract/detail"
+CONTRACT_LIST_MOBILE_PATH = "/sysa/mobilephone/salesmanage/contract/billlist.asp"
+API_LOGIN_PATH = "/webapi/v3/ov1/login"
+
+BRIDGE_TOKEN = "loopback-bridge-token"
+FIELD_SEP = "\u0001\u0003"
+ROW_SEP = "\u0002\u0004"
+
+ADDRESS_HEADERS = [
+    {"dbname": "id", "title": "id", "display": "hidden"},
+    {"dbname": "receiver", "title": "收货人"},
+    {"dbname": "mobile", "title": "手机"},
+    {"dbname": "phone", "title": "固定电话"},
+    {"dbname": "AllAddress", "title": "收货地址"},
+    {"dbname": "zip", "title": "邮编"},
+    {"dbname": "DeliveryRemark", "title": "备注"},
+]
+
+CONTRACT_ADDRESS_COLUMNS = [
+    "addressId",
+    "receiver",
+    "mobile",
+    "phone",
+    "AllAddress",
+    "zip",
+    "DeliveryRemark",
+    "Areaid",
+]
+CONTRACT_ADDRESS_HEADERS = [
+    {"dbname": "addressId", "title": "addressId", "cansave": True},
+    {"dbname": "receiver", "title": "收件人姓名", "cansave": True},
+    {"dbname": "mobile", "title": "收件人手机", "cansave": True},
+    {"dbname": "phone", "title": "收件人电话", "cansave": True},
+    {"dbname": "AllAddress", "title": "收件人地址", "cansave": True},
+    {"dbname": "zip", "title": "邮编", "cansave": True},
+    {"dbname": "DeliveryRemark", "title": "备注", "cansave": True},
+    {"dbname": "Areaid", "title": "Areaid", "cansave": True},
+]
+CONTRACT_LINE_COLUMNS = ["id", "num1"]
+
+BLANK_CONTRACT_ADDRESS = ["0", "", "", "", "", "", "", "0"]
+
+
+def address_row(raw_id, recipient, mobile, phone, address, postal_code, remark=""):
+    return [
+        raw_id,
+        recipient,
+        mobile,
+        phone,
+        address,
+        postal_code,
+        remark,
+    ]
+
+
+def blank_contract_address():
+    return list(BLANK_CONTRACT_ADDRESS)
+
+
+class LoopbackState:
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.addresses = {
+            7: [
+                address_row("row-1", "张三", "13800000000", "", "示例路 1 号", "310000", "样例备注"),
+                address_row("row-2", "李四", "13900000000", "010-0", "示例路 2 号", "100000"),
+            ],
+            8: [
+                address_row("row-8", "王五", "13700000000", "", "示例路 8 号", "200000"),
+            ],
+        }
+        self.contracts = {}
+        self.next_ord = 48
+        self.next_line_id = 64
+        self.save_mode = None
+        self.counters = {
+            "web_login": 0,
+            "api_login": 0,
+            "list_get": 0,
+            "list_post": 0,
+            "contract_get": 0,
+            "contract_save": 0,
+            "contract_add": 0,
+            "contract_lookup": 0,
+            "contract_detail": 0,
+        }
+        self.save_counts = {}
+        self.corrupted_header_fields = []
+        self.corrupted_contractlist = []
+        # 预置一张合同：ord=48，客户 7，空地址表。
+        self.contracts[48] = self._new_contract(48, "LOOPBACK-48", 7, "样例客户", "保留的表头备注")
+
+    def _new_contract(self, ord_value, number, customer_id, customer_name, remark):
+        return {
+            "ord": ord_value,
+            "number": number,
+            "customer_id": customer_id,
+            "customer_name": customer_name,
+            "approval": "未审核",
+            "uistate": "modify",
+            "remark": remark,
+            "savetimestamp": "TS-%s-1" % ord_value,
+            "timestamp_seq": 1,
+            "address_rows": [blank_contract_address()],
+            "contract_rows": [[str(self.next_line_id), "2"]],
+        }
+
+    def create_contract(self, number, customer_id, customer_name, remark="保留的表头备注"):
+        ord_value = self.next_ord
+        self.next_ord += 1
+        self.contracts[ord_value] = self._new_contract(
+            ord_value, number, customer_id, customer_name, remark
+        )
+        self.next_line_id += 1
+        return self.contracts[ord_value]
+
+    def next_timestamp(self, contract):
+        contract["timestamp_seq"] += 1
+        contract["savetimestamp"] = "TS-%s-%s" % (contract["ord"], contract["timestamp_seq"])
+        return contract["savetimestamp"]
+
+    def save_count_for(self, ord_value):
+        return self.save_counts.get(ord_value, 0)
+
+
+def contract_page_root(contract):
+    rows = [list(row) for row in contract["address_rows"]]
+    return {
+        "uistate": contract["uistate"],
+        "uistatetext": "修改" if contract["uistate"] == "modify" else "查看",
+        "savetimestamp": contract["savetimestamp"],
+        "groups": [
+            {
+                "fields": [
+                    {
+                        "dbname": "Company",
+                        "title": "关联主客户",
+                        "value": str(contract["customer_id"]),
+                    },
+                    {
+                        "dbname": "SpStatus",
+                        "title": "审批状态",
+                        "value": contract["approval"],
+                    },
+                    {
+                        "dbname": "remark",
+                        "title": "备注",
+                        "value": contract["remark"],
+                    },
+                    {"dbname": "addresslist", "uitype": "listview"},
+                    {"dbname": "contractlist", "uitype": "listview"},
+                ]
+            }
+        ],
+        "layers": [
+            {
+                "children": [
+                    {
+                        "id": "addresslist",
+                        "headers": CONTRACT_ADDRESS_HEADERS,
+                        "rows": rows,
+                    },
+                    {
+                        "id": "contractlist",
+                        "headers": [
+                            {"dbname": name, "cansave": True}
+                            for name in CONTRACT_LINE_COLUMNS
+                        ],
+                        "rows": [list(row) for row in contract["contract_rows"]],
+                    },
+                ]
+            }
+        ],
+    }
+
+
+def parse_form_table(raw):
+    if raw is None:
+        return None
+    blocks = raw.split(ROW_SEP)
+    if not blocks:
+        return None
+    columns = blocks[0].split(FIELD_SEP)
+    rows = []
+    for block in blocks[1:]:
+        if block == "":
+            continue
+        rows.append(block.split(FIELD_SEP))
+    return columns, rows
+
+
+def json_bytes(value):
+    return json.dumps(value, ensure_ascii=False).encode("utf-8")
+
+
+class LoopbackHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        return
+
+    @property
+    def state(self):
+        return self.server.loopback_state
+
+    def _read_body(self):
+        length = int(self.headers.get("Content-Length", "0") or "0")
+        if length <= 0:
+            return b""
+        return self.rfile.read(length)
+
+    def _send(self, status, body=b"", content_type="application/json; charset=utf-8", headers=None):
+        if isinstance(body, str):
+            body = body.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        if headers:
+            for key, value in headers.items():
+                self.send_header(key, value)
+        self.end_headers()
+        if body:
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                # 超时场景客户端会先断开连接，模拟上游响应丢弃属预期。
+                pass
+
+    def _send_json(self, status, value):
+        self._send(status, json_bytes(value), "application/json; charset=utf-8")
+
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+        if path == CUSTOMER_ADDRESSES_PATH:
+            self._handle_address_list_page(query)
+            return
+        if path in (CONTRACT_MODIFY_PATH, CONTRACT_DETAILS_PATH):
+            self._handle_contract_get(query)
+            return
+        if path == "/health":
+            self._send_json(200, {"status": "ok", "service": "shipping-loopback-mock"})
+            return
+        # 价格方案镜像等启动期只读抓取：返回结构不完整的空页即可跳过，不阻塞回环启动。
+        self._send(200, "<html><body></body></html>", "text/html; charset=utf-8")
+
+    def do_POST(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+        body = self._read_body()
+        if path == CUSTOMER_ADDRESSES_PATH:
+            self._handle_address_list_ajax(query, body)
+        elif path in (CONTRACT_MODIFY_PATH, CONTRACT_DETAILS_PATH):
+            self._handle_contract_save(body)
+        elif path == "/sysn/view/init/login.ashx":
+            with self.state.lock:
+                self.state.counters["web_login"] += 1
+            self._send_json(200, {"result": 0, "message": "0123456789abcdef"})
+        elif path == "/SYSA/checkin2.asp":
+            self._send(
+                200,
+                "登录成功",
+                "text/html; charset=utf-8",
+                headers={"Set-Cookie": "ZBCCSN=loopback-cookie; Path=/"},
+            )
+        elif path == API_LOGIN_PATH:
+            with self.state.lock:
+                self.state.counters["api_login"] += 1
+            self._send_json(200, {"header": {"session": "loopback-api-session"}})
+        elif path == CONTRACT_ADD_PATH:
+            self._handle_contract_add(body)
+        elif path == CONTRACT_DETAIL_API_PATH:
+            self._handle_contract_detail_api(body)
+        elif path == CONTRACT_LIST_MOBILE_PATH:
+            self._handle_contract_list_mobile(body)
+        else:
+            self._send_json(404, {"Code": 404, "Msg": "loopback mock: unsupported path"})
+
+    def _handle_address_list_page(self, query):
+        company = query.get("company", [""])[0]
+        with self.state.lock:
+            self.state.counters["list_get"] += 1
+            exists = company.isdigit() and int(company) in self.state.addresses
+        if not exists:
+            self._send_json(404, {"Message": "unknown customer"})
+            return
+        page = {
+            "listview": {
+                "id": "MainList",
+                "viewstate": "GZ$loopback-%s" % company,
+                "headers": [],
+                "rows": [],
+            }
+        }
+        html = "<html><script>window.PageInitParams[0]=%s;</script></html>" % json.dumps(
+            page, ensure_ascii=False
+        )
+        self._send(200, html, "text/html; charset=utf-8")
+
+    def _handle_address_list_ajax(self, query, body):
+        company = query.get("company", [""])[0]
+        jax = query.get("jax", [""])[0]
+        if jax != "zb":
+            self._send_json(400, {"Message": "missing jax=zb"})
+            return
+        if not company.isdigit():
+            self._send_json(400, {"Message": "invalid company"})
+            return
+        customer_id = int(company)
+        form = urllib.parse.parse_qs(body.decode("utf-8"), keep_blank_values=True)
+        pageindex = 1
+        raw_page_info = form.get("__ListViewPageInfo", [""])[0]
+        if raw_page_info:
+            try:
+                pageindex = int(json.loads(raw_page_info).get("pageindex", 1))
+            except Exception:
+                pageindex = 1
+        with self.state.lock:
+            self.state.counters["list_post"] += 1
+            rows = [list(row) for row in self.state.addresses.get(customer_id, [])]
+        page_size = 500
+        start = max(0, pageindex - 1) * page_size
+        page_rows = rows[start : start + page_size]
+        pagecount = (len(rows) + page_size - 1) // page_size
+        response = {
+            "headers": ADDRESS_HEADERS,
+            "rows": page_rows,
+            "page": {
+                "recordcount": len(rows),
+                "pagesize": page_size,
+                "pageindex": pageindex,
+                "pagecount": pagecount,
+            },
+        }
+        self._send_json(200, response)
+
+    def _handle_contract_get(self, query):
+        ord_text = query.get("ord", [""])[0]
+        try:
+            ord_value = int(ord_text)
+        except ValueError:
+            self._send_json(404, {"Msg": "bad ord"})
+            return
+        with self.state.lock:
+            self.state.counters["contract_get"] += 1
+            contract = self.state.contracts.get(ord_value)
+            if contract is None:
+                self._send_json(404, {"Msg": "contract not found"})
+                return
+            root = contract_page_root(contract)
+        html = "<html><script>window.PageInitParams[0]=%s;</script></html>" % json.dumps(
+            root, ensure_ascii=False
+        )
+        self._send(200, html, "text/html; charset=utf-8")
+
+    def _handle_contract_save(self, body):
+        form = urllib.parse.parse_qs(body.decode("utf-8"), keep_blank_values=True)
+        field = lambda name: form.get(name, [""])[0]
+        ord_values = []
+        # 合同保存 POST 走 /contract.ashx?view=Modify&ord=...；详情页只读，不会 POST。
+        query = urllib.parse.parse_qs(
+            urllib.parse.urlparse(self.path).query, keep_blank_values=True
+        )
+        ord_text = query.get("ord", [""])[0]
+        try:
+            ord_values.append(int(ord_text))
+        except ValueError:
+            pass
+        if not ord_values:
+            self._send(200, '<ajaxscript>PopMessage("缺少 ord")</ajaxscript>', "text/html; charset=utf-8")
+            return
+        ord_value = ord_values[0]
+        with self.state.lock:
+            contract = self.state.contracts.get(ord_value)
+            if contract is None:
+                self._send_json(404, {"Msg": "contract not found"})
+                return
+            mode = self.state.save_mode
+            self.state.save_mode = None
+            self.state.counters["contract_save"] += 1
+            self.state.save_counts[ord_value] = self.state.save_count_for(ord_value) + 1
+            if mode == "timeout_no_apply":
+                should_sleep = True
+                apply_mode = False
+            elif mode == "timeout_apply":
+                should_sleep = True
+                apply_mode = True
+            elif mode == "slow_apply":
+                should_sleep = True
+                apply_mode = True
+            else:
+                should_sleep = False
+                apply_mode = mode not in ("rejected", "duplicate", "uncertain", "readback_mismatch")
+
+            if field("__cmdtag") != "__cmd_change" or field("__msgid") != "SysBillSave":
+                self._send(
+                    200,
+                    '<ajaxscript>PopMessage("无法保存。")</ajaxscript>',
+                    "text/html; charset=utf-8",
+                )
+                return
+            if field("__billsavetimestamp") != contract["savetimestamp"]:
+                self._send(
+                    200,
+                    '<ajaxscript>PopMessage("无法保存，系统检测到重复提交。")</ajaxscript>',
+                    "text/html; charset=utf-8",
+                )
+                return
+
+            if apply_mode:
+                if field("b_f_sv_remark") != contract["remark"]:
+                    self.state.corrupted_header_fields.append(ord_value)
+                line_table = parse_form_table(field("b_f_sv_contractlist"))
+                expected_lines = (
+                    CONTRACT_LINE_COLUMNS,
+                    [list(row) for row in contract["contract_rows"]],
+                )
+                if line_table != expected_lines:
+                    self.state.corrupted_contractlist.append(ord_value)
+                address_table = parse_form_table(field("b_f_sv_addresslist"))
+                if address_table is not None:
+                    columns, rows = address_table
+                    if columns == CONTRACT_ADDRESS_COLUMNS and len(rows) == 1:
+                        cells = list(rows[0])
+                        while len(cells) < len(CONTRACT_ADDRESS_COLUMNS):
+                            cells.append("")
+                        contract["address_rows"] = [cells[: len(CONTRACT_ADDRESS_COLUMNS)]]
+                self.state.next_timestamp(contract)
+
+        if should_sleep:
+            time.sleep(1.2 if mode in ("timeout_no_apply", "timeout_apply") else 0.4)
+
+        if mode == "rejected":
+            self._send(
+                200,
+                '<ajaxscript>PopMessage("审批通过后不允许修改")</ajaxscript>',
+                "text/html; charset=utf-8",
+            )
+        elif mode == "duplicate":
+            self._send(
+                200,
+                '<ajaxscript>PopMessage("重复提交")</ajaxscript>',
+                "text/html; charset=utf-8",
+            )
+        elif mode == "uncertain":
+            self._send(
+                500,
+                '{"SystemErrorSign":true,"Message":"GetValue失败 13800000000"}',
+                "application/json; charset=utf-8",
+            )
+        elif mode == "readback_mismatch":
+            self._send(200, "保存成功", "text/html; charset=utf-8")
+        elif mode == "login_apply":
+            self._send(
+                302,
+                "<html><script src='/sysn/view/init/login.ashx'></script></html>",
+                "text/html; charset=utf-8",
+            )
+        else:
+            self._send(200, "保存成功", "text/html; charset=utf-8")
+
+    def _handle_contract_add(self, body):
+        try:
+            payload = json.loads(body.decode("utf-8"))
+        except Exception:
+            self._send_json(200, {"Code": 300, "Msg": "invalid json"})
+            return
+        number = str(payload.get("HTId", "")).strip()
+        customer_name = str(payload.get("CompanyName", "")).strip()
+        if not number or not customer_name:
+            self._send_json(200, {"Code": 300, "Msg": "HTId/CompanyName required"})
+            return
+        customer_id = payload.get("CompanyId")
+        if not isinstance(customer_id, int) or customer_id <= 0:
+            customer_id = 8 if customer_name == "样例客户B" else 7
+        remark = str(payload.get("Remark", "保留的表头备注")).strip() or "保留的表头备注"
+        with self.state.lock:
+            self.state.counters["contract_add"] += 1
+            duplicate = any(c["number"] == number for c in self.state.contracts.values())
+            if duplicate:
+                self._send_json(200, {"Code": 300, "Msg": "Duplicate contract number"})
+                return
+            contract = self.state.create_contract(number, customer_id, customer_name, remark)
+            ord_value = contract["ord"]
+        self._send_json(
+            200,
+            {
+                "Code": 200,
+                "Msg": "Mock contract stored",
+                "Data": {
+                    "Ord": ord_value,
+                    "HTID": number,
+                    "HTId": number,
+                    "CompanyName": customer_name,
+                    "CompanyId": customer_id,
+                },
+            },
+        )
+
+    def _handle_contract_list_mobile(self, body):
+        try:
+            payload = json.loads(body.decode("utf-8"))
+        except Exception:
+            self._send_json(200, {"header": {"status": 1, "message": "invalid json"}})
+            return
+        filters = {}
+        for item in payload.get("datas", []):
+            if isinstance(item, dict) and isinstance(item.get("id"), str):
+                filters[item["id"]] = item.get("val")
+        htbh = str(filters.get("htbh", "")).strip()
+        page_size = int(filters.get("pagesize", 20) or 20)
+        page = int(filters.get("pageindex", 1) or 1)
+        with self.state.lock:
+            self.state.counters["contract_lookup"] += 1
+            rows = []
+            for contract in self.state.contracts.values():
+                if htbh and contract["number"] != htbh:
+                    continue
+                rows.append(
+                    [
+                        contract["ord"],
+                        contract["number"],
+                        contract["customer_name"],
+                    ]
+                )
+        rows.sort(key=lambda row: row[0])
+        start = max(0, page - 1) * page_size
+        response = {
+            "header": {"status": 0},
+            "body": {
+                "source": {
+                    "type_": "table",
+                    "table": {
+                        "cols": [{"id": "Id"}, {"id": "htbh"}, {"id": "company"}],
+                        "rows": rows[start : start + page_size],
+                        "page": {
+                            "pageindex": page,
+                            "pagesize": page_size,
+                            "recordcount": len(rows),
+                        },
+                    },
+                }
+            },
+        }
+        self._send_json(200, response)
+
+    def _handle_contract_detail_api(self, body):
+        try:
+            payload = json.loads(body.decode("utf-8"))
+        except Exception:
+            self._send_json(200, {"Code": 300, "Msg": "invalid json"})
+            return
+        try:
+            ord_value = int(payload.get("ord"))
+        except Exception:
+            self._send_json(200, {"Code": 300, "Msg": "bad ord"})
+            return
+        with self.state.lock:
+            self.state.counters["contract_detail"] += 1
+            contract = self.state.contracts.get(ord_value)
+            if contract is None:
+                self._send_json(200, {"Code": 300, "Msg": "Mock contract not found"})
+                return
+            data = {
+                "Htid": contract["number"],
+                "HTId": contract["number"],
+                "CompanyName": contract["customer_name"],
+                "Remark": contract["remark"],
+            }
+            address = contract["address_rows"][0] if contract["address_rows"] else blank_contract_address()
+            snapshot = {
+                "receiver": address[1],
+                "mobile": address[2],
+                "phone": address[3],
+                "AllAddress": address[4],
+                "zip": address[5],
+            }
+        self._send_json(200, {"Code": 200, "Msg": "OK", "Data": {"ord": ord_value, **data, "address": snapshot}})
+
+
+class LoopbackServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def handle_error(self, request, client_address):
+        # 超时/并发拒绝场景客户端会提前断开连接，属隔离假上游的预期行为，不打印堆栈。
+        _, exc_value, _ = sys.exc_info()
+        if isinstance(exc_value, (BrokenPipeError, ConnectionResetError)):
+            return
+        super().handle_error(request, client_address)
+
+
+def pick_free_port():
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    return port
+
+
+def wait_gateway(proc, base_url, log_path, timeout=15.0):
+    deadline = time.time() + timeout
+    last_error = None
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            with open(log_path, "r", encoding="utf-8", errors="replace") as fh:
+                tail = fh.read()[-4000:]
+            raise RuntimeError(
+                "bridge 提前退出（code=%s）。请确认二进制用 `cargo build --features shipping-simulator` 构建。\n%s"
+                % (proc.returncode, tail)
+            )
+        try:
+            with urllib.request.urlopen(base_url + "/healthz", timeout=1.0) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+            features = payload.get("features", {}).get("shipping_addresses", {})
+            if (
+                payload.get("ok") is True
+                and features.get("simulator") is True
+                and features.get("read_enabled") is True
+                and features.get("write_enabled") is True
+            ):
+                return payload
+            last_error = "healthz 能力不符：%s" % json.dumps(features, ensure_ascii=False)
+        except Exception as exc:
+            last_error = str(exc)
+        time.sleep(0.05)
+    with open(log_path, "r", encoding="utf-8", errors="replace") as fh:
+        tail = fh.read()[-4000:]
+    raise RuntimeError("bridge 启动超时：%s\n%s" % (last_error, tail))
+
+
+class LoopbackRuntime:
+    def __init__(self, bridge_bin, state_dir):
+        self.bridge_bin = bridge_bin
+        self.state_dir = state_dir
+        self.state = LoopbackState()
+        self.httpd = LoopbackServer(("127.0.0.1", 0), LoopbackHandler)
+        self.httpd.loopback_state = self.state
+        self.mock_thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.mock_thread.start()
+        self.mock_url = "http://127.0.0.1:%s" % self.httpd.server_address[1]
+        self.bridge_port = pick_free_port()
+        self.bridge_url = "http://127.0.0.1:%s" % self.bridge_port
+        self.log_path = os.path.join(state_dir, "bridge.log")
+        self.log_file = open(self.log_path, "w", encoding="utf-8")
+        env = {}
+        for key, value in os.environ.items():
+            if not key.startswith("ZB_"):
+                env[key] = value
+        env.update(
+            {
+                "ZB_BASE_URL": self.mock_url,
+                "ZB_BIND": "127.0.0.1:%s" % self.bridge_port,
+                "ZB_WEB_USER": "loopback-web",
+                "ZB_WEB_PASSWORD": "loopback-web-password",
+                "ZB_SAVE_USER": "loopback-save",
+                "ZB_SAVE_PASSWORD": "loopback-save-password",
+                "ZB_API_USER": "loopback-api",
+                "ZB_API_PASSWORD": "loopback-api-password",
+                "ZB_ACCESS_TOKEN": BRIDGE_TOKEN,
+                "ZB_STATE_DIR": os.path.join(state_dir, "bridge-state"),
+                "ZB_SCHEME_SYNC_SECONDS": "0",
+                "ZB_SCHEME_SCAN_MAX_ID": "1",
+                "ZB_FORWARD_CACHE_SECONDS": "0",
+                "ZB_HTTP_TIMEOUT_SECONDS": "1",
+                "ZB_SHIPPING_ADDRESSES_ENABLED": "1",
+                "ZB_SHIPPING_ADDRESS_WRITE_ENABLED": "1",
+                "RUST_LOG": "warn",
+            }
+        )
+        self.proc = subprocess.Popen(
+            [bridge_bin, "--shipping-simulator"],
+            env=env,
+            stdout=self.log_file,
+            stderr=subprocess.STDOUT,
+        )
+        self.health = wait_gateway(self.proc, self.bridge_url, self.log_path)
+
+    def close(self):
+        if getattr(self, "proc", None) is not None and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(timeout=5)
+        if getattr(self, "httpd", None) is not None:
+            self.httpd.shutdown()
+            self.httpd.server_close()
+        if getattr(self, "log_file", None) is not None:
+            try:
+                self.log_file.close()
+            except Exception:
+                pass
+
+
+class Client:
+    def __init__(self, base_url):
+        self.base_url = base_url
+
+    def request(self, method, path, payload=None, auth=True, timeout=10.0):
+        data = None
+        headers = {}
+        if auth:
+            headers["Authorization"] = "Bearer " + BRIDGE_TOKEN
+        if payload is not None:
+            data = json_bytes(payload)
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(
+            self.base_url + path, data=data, headers=headers, method=method
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read()
+                return resp.status, parse_response(raw)
+        except urllib.error.HTTPError as exc:
+            raw = exc.read()
+            return exc.code, parse_response(raw)
+
+    def get(self, path, auth=True):
+        return self.request("GET", path, auth=auth)
+
+    def post(self, path, payload, auth=True):
+        return self.request("POST", path, payload=payload, auth=auth)
+
+    def put(self, path, payload, auth=True):
+        return self.request("PUT", path, payload=payload, auth=auth)
+
+
+def parse_response(raw):
+    if not raw:
+        return None
+    text = raw.decode("utf-8", errors="replace")
+    try:
+        return json.loads(text)
+    except Exception:
+        return text
+
+
+def assert_true(condition, message, detail=None):
+    if condition:
+        return
+    if detail is not None:
+        raise AssertionError("%s: %s" % (message, detail))
+    raise AssertionError(message)
+
+
+def assert_ok_status(status, body, expected_status, context):
+    if status != expected_status:
+        raise AssertionError("%s: HTTP %s != %s, body=%s" % (context, status, expected_status, body))
+    if expected_status >= 400:
+        assert_true(
+            isinstance(body, dict) and body.get("ok") is False,
+            "%s: 错误响应必须是 ok=false 信封" % context,
+            body,
+        )
+        error = body.get("error", {})
+        assert_true(isinstance(error.get("code"), str), "%s: 缺少 error.code" % context, body)
+        return error
+    assert_true(isinstance(body, dict) and body.get("ok") is True, "%s: 缺 ok=true" % context, body)
+    return body
+
+
+def expect_error(status, body, expected_status, expected_code, hint_contains=()):
+    error = assert_ok_status(status, body, expected_status, expected_code)
+    assert_true(
+        error.get("code") == expected_code,
+        "错误码不符：%s != %s" % (error.get("code"), expected_code),
+        body,
+    )
+    hint = error.get("hint") or ""
+    for needle in hint_contains:
+        assert_true(needle in hint, "缺少提示 %s：%s" % (needle, hint), body)
+    return error
+
+
+def lookup_contract_by_number(client, number, customer_name):
+    status, body = client.post(
+        "/v1/mobile/salesmanage/contract/billlist.asp",
+        {
+            "session": "",
+            "cmdkey": "refresh",
+            "datas": [
+                {"id": "htbh", "val": number},
+                {"id": "pagesize", "val": 50},
+                {"id": "pageindex", "val": 1},
+            ],
+        },
+    )
+    assert_true(status == 200, "查合同列表失败", body)
+    table = body["body"]["source"]["table"]
+    rows = table["rows"]
+    exact = [row for row in rows if str(row[1]).strip() == number]
+    assert_true(len(exact) == 1, "创建回执要求合同编号唯一命中", rows)
+    assert_true(
+        str(exact[0][2]).strip() == customer_name,
+        "创建回执客户名称不匹配",
+        exact,
+    )
+    return int(exact[0][0])
+
+
+def create_and_receipt(client, state, number, customer_name="样例客户", customer_id=7):
+    status, body = client.post(
+        "/v1/openapi/sale/contract/add",
+        {
+            "HTId": number,
+            "Title": "回环联调合同",
+            "CompanyName": customer_name,
+            "CompanyId": customer_id,
+            "DeliveryAddress": "原有送货地址",
+            "DeliveryWay": "送货",
+            "Remark": "保留的表头备注",
+            "contractList": [],
+        },
+    )
+    assert_true(status == 200, "OpenAPI 创建合同失败", body)
+    assert_true(body.get("Code") == 200, "OpenAPI 创建合同未成功", body)
+    receipt_ord = lookup_contract_by_number(client, number, customer_name)
+    data_ord = body.get("Data", {}).get("Ord")
+    if isinstance(data_ord, int):
+        assert_true(receipt_ord == data_ord, "回查 ord 与创建响应 Data.Ord 不一致", body)
+    assert_true(
+        number in [c["number"] for c in state.contracts.values()],
+        "假上游未保存创建合同",
+    )
+    status, detail = client.post("/v1/openapi/sales/contract/detail", {"ord": receipt_ord})
+    assert_true(status == 200, "读取合同详情失败", detail)
+    assert_true(detail.get("Code") == 200, "详情未成功", detail)
+    assert_true(detail["Data"]["Htid"] == number, "详情合同编号不一致", detail)
+    assert_true(detail["Data"]["CompanyName"] == customer_name, "详情客户不一致", detail)
+    return receipt_ord
+
+
+def five_fields(snapshot):
+    return {
+        "recipient": snapshot.get("recipient"),
+        "mobile": snapshot.get("mobile"),
+        "phone": snapshot.get("phone"),
+        "address": snapshot.get("address"),
+        "postal_code": snapshot.get("postal_code"),
+    }
+
+
+def expected_five(recipient, mobile, phone, address, postal_code):
+    return {
+        "recipient": recipient,
+        "mobile": mobile,
+        "phone": phone,
+        "address": address,
+        "postal_code": postal_code,
+    }
+
+
+def set_payload(customer_id, address):
+    return {
+        "customer_id": customer_id,
+        "address_id": address["address_id"],
+        "expected_address_version": address["address_version"],
+    }
+
+
+def run_self_test(bridge_bin):
+    steps = []
+
+    def step(name):
+        steps.append(name)
+        print("[loopback] %s" % name, flush=True)
+
+    with tempfile.TemporaryDirectory(prefix="zb-shipping-loopback-") as state_dir:
+        runtime = LoopbackRuntime(bridge_bin, state_dir)
+        try:
+            state = runtime.state
+            client = Client(runtime.bridge_url)
+            health = runtime.health
+            features = health["features"]["shipping_addresses"]
+
+            step("healthz 版本化契约与能力检测")
+            assert_true(
+                features.get("contract_version") == "shipping-addresses/v1",
+                "contract_version 不符",
+                features,
+            )
+            assert_true(features.get("simulator") is True, "未标记模拟器", features)
+            assert_true(features.get("read_enabled") is True, "读取能力未开启", features)
+            assert_true(features.get("write_enabled") is True, "写入能力未开启", features)
+
+            step("客户多收货地址列表与客户隔离")
+            status, body = client.get("/v1/customers/7/shipping-addresses")
+            assert_ok_status(status, body, 200, "客户7地址列表")
+            addresses = body["addresses"]
+            assert_true(len(addresses) == 2, "客户7应有两个地址", addresses)
+            by_recipient = {item["recipient"]: item for item in addresses}
+            assert_true(set(by_recipient) == {"张三", "李四"}, "地址内容不符", addresses)
+            addr1 = by_recipient["张三"]
+            addr2 = by_recipient["李四"]
+            assert_true(addr1["address_id"].startswith("sa_"), "地址标识格式", addr1)
+            assert_true(addr1["address_version"].startswith("v1_"), "版本格式", addr1)
+            assert_true(five_fields(addr1) == expected_five("张三", "13800000000", None, "示例路 1 号", "310000"), "五字段不符", addr1)
+            status, body = client.get("/v1/customers/8/shipping-addresses")
+            assert_ok_status(status, body, 200, "客户8地址列表")
+            assert_true(len(body["addresses"]) == 1, "客户8应有一个地址", body)
+            assert_true(body["addresses"][0]["recipient"] == "王五", "客户隔离不符", body)
+            addr8 = body["addresses"][0]
+
+            step("OpenAPI 创建 + 唯一条目回查/详情校验得到可信 ord")
+            ord1 = create_and_receipt(client, state, "LOOP-PRIMARY")
+            assert_true(ord1 == 48, "预置/创建 ord 不符", ord1)
+
+            step("创建后留空地址：跳过设址且合同保持空白")
+            before_save = state.counters["contract_save"]
+            ord_blank = create_and_receipt(client, state, "LOOP-BLANK")
+            status, body = client.get("/v1/contracts/%s/shipping-address" % ord_blank)
+            assert_ok_status(status, body, 200, "空白合同回读")
+            assert_true(body["shipping_address"] is None, "空白合同应为 null", body)
+            assert_true(state.counters["contract_save"] == before_save, "留空不应触发保存", state.counters)
+            assert_true(state.contracts[ord_blank]["address_rows"][0] == blank_contract_address(), "留空合同地址被改动", state.contracts[ord_blank])
+
+            step("首次设址成功 + 五字段回读 + 保留无关字段")
+            status, body = client.put("/v1/contracts/%s/shipping-address" % ord1, set_payload(7, addr1))
+            reply = assert_ok_status(status, body, 200, "首次设址")
+            desired = expected_five("张三", "13800000000", None, "示例路 1 号", "310000")
+            assert_true(five_fields(reply["shipping_address"]) == desired, "设址响应五字段不符", reply)
+            assert_true(state.save_count_for(ord1) == 1, "首次设址应只保存一次", state.save_counts)
+            assert_true(not state.corrupted_header_fields, "保存改动了表头字段", state.corrupted_header_fields)
+            assert_true(not state.corrupted_contractlist, "保存改动了合同明细", state.corrupted_contractlist)
+            status, body = client.get("/v1/contracts/%s/shipping-address" % ord1)
+            assert_ok_status(status, body, 200, "设址后独立回读")
+            assert_true(five_fields(body["shipping_address"]) == desired, "独立回读五字段不符", body)
+            assert_true(state.contracts[ord1]["remark"] == "保留的表头备注", "合同备注被覆盖", state.contracts[ord1])
+
+            step("重复相同快照幂等：零提交")
+            status, body = client.put("/v1/contracts/%s/shipping-address" % ord1, set_payload(7, addr1))
+            assert_ok_status(status, body, 200, "幂等设址")
+            assert_true(state.save_count_for(ord1) == 1, "幂等设址不得再次提交", state.save_counts)
+
+            step("同 ID 来源字段变化 -> address_changed，未提交")
+            with state.lock:
+                state.addresses[7][0][1] = "张三改"
+            status, body = client.put("/v1/contracts/%s/shipping-address" % ord1, set_payload(7, addr1))
+            expect_error(status, body, 409, "address_changed", hint_contains=("未提交",))
+            assert_true(state.save_count_for(ord1) == 1, "来源变化不得提交", state.save_counts)
+
+            step("跨客户合同归属不符 -> customer_mismatch，未提交")
+            before_save = state.counters["contract_save"]
+            status, body = client.put("/v1/contracts/%s/shipping-address" % ord_blank, set_payload(8, addr8))
+            expect_error(status, body, 409, "customer_mismatch")
+            assert_true(state.counters["contract_save"] == before_save, "客户不符不得提交", state.counters)
+
+            step("审批通过 -> state_conflict，未提交")
+            ord_approved = create_and_receipt(client, state, "LOOP-APPROVED")
+            with state.lock:
+                state.contracts[ord_approved]["approval"] = "审批通过"
+            before_save = state.counters["contract_save"]
+            status, body = client.put("/v1/contracts/%s/shipping-address" % ord_approved, set_payload(7, addr2))
+            expect_error(status, body, 409, "state_conflict")
+            assert_true(state.counters["contract_save"] == before_save, "审批通过不得提交", state.counters)
+
+            step("目标已有备注/人工信息 -> address_conflict，未提交")
+            ord_manual = create_and_receipt(client, state, "LOOP-MANUAL")
+            with state.lock:
+                state.contracts[ord_manual]["address_rows"] = [
+                    ["0", "李四", "13900000000", "010-0", "示例路 2 号", "100000", "人工备注", "0"]
+                ]
+            before_save = state.counters["contract_save"]
+            status, body = client.put("/v1/contracts/%s/shipping-address" % ord_manual, set_payload(7, addr2))
+            expect_error(status, body, 409, "address_conflict")
+            assert_true(state.counters["contract_save"] == before_save, "人工备注不得覆盖", state.counters)
+
+            desired2 = expected_five("李四", "13900000000", "010-0", "示例路 2 号", "100000")
+
+            step("提交后拒绝/重复/不确定/回读不一致语义")
+            for mode, expected_status, expected_code, needles in [
+                ("rejected", 409, "upstream_rejected", ("对账", "不能视为零提交")),
+                ("duplicate", 409, "upstream_duplicate", ("对账",)),
+                ("uncertain", 502, "upstream_uncertain", ("不要自动重发", "对账")),
+                ("readback_mismatch", 502, "readback_mismatch", ("对账",)),
+            ]:
+                ord_case = create_and_receipt(client, state, "LOOP-" + mode.upper())
+                with state.lock:
+                    state.save_mode = mode
+                status, body = client.put(
+                    "/v1/contracts/%s/shipping-address" % ord_case,
+                    set_payload(7, addr2),
+                )
+                expect_error(status, body, expected_status, expected_code, hint_contains=needles)
+                assert_true(
+                    state.save_count_for(ord_case) == 1,
+                    "%s 必须只提交一次" % mode,
+                    state.save_counts,
+                )
+                assert_true(
+                    "13800000000" not in json.dumps(body, ensure_ascii=False),
+                    "%s 响应泄漏原始手机号" % mode,
+                    body,
+                )
+
+            step("提交后返回登录页：不重发写请求，仅回读并重新登录")
+            ord_login = create_and_receipt(client, state, "LOOP-LOGIN-PAGE")
+            before_login = state.counters["web_login"]
+            with state.lock:
+                state.save_mode = "login_apply"
+            status, body = client.put(
+                "/v1/contracts/%s/shipping-address" % ord_login, set_payload(7, addr2)
+            )
+            reply = assert_ok_status(status, body, 200, "登录页后回读确认")
+            assert_true(five_fields(reply["shipping_address"]) == desired2, "登录页后回读五字段", reply)
+            assert_true(state.save_count_for(ord_login) == 1, "登录页响应不得重发写请求", state.save_counts)
+            assert_true(state.counters["web_login"] > before_login, "回读应重新登录而非复用失效会话", state.counters)
+
+            step("提交超时：已生效仅回读确认；未生效 504 且禁止重发")
+            ord_timeout_ok = create_and_receipt(client, state, "LOOP-TIMEOUT-OK")
+            with state.lock:
+                state.save_mode = "timeout_apply"
+            status, body = client.put(
+                "/v1/contracts/%s/shipping-address" % ord_timeout_ok, set_payload(7, addr2)
+            )
+            reply = assert_ok_status(status, body, 200, "超时后回读确认")
+            assert_true(five_fields(reply["shipping_address"]) == desired2, "超时回读五字段", reply)
+            assert_true(state.save_count_for(ord_timeout_ok) == 1, "超时后不得重发", state.save_counts)
+
+            ord_timeout_fail = create_and_receipt(client, state, "LOOP-TIMEOUT-FAIL")
+            with state.lock:
+                state.save_mode = "timeout_no_apply"
+            status, body = client.put(
+                "/v1/contracts/%s/shipping-address" % ord_timeout_fail, set_payload(7, addr2)
+            )
+            expect_error(status, body, 504, "upstream_timeout", hint_contains=("禁止重复提交", "对账"))
+            assert_true(state.save_count_for(ord_timeout_fail) == 1, "超时不得重发", state.save_counts)
+            status, body = client.get("/v1/contracts/%s/shipping-address" % ord_timeout_fail)
+            assert_ok_status(status, body, 200, "超时后对账回读")
+            assert_true(body["shipping_address"] is None, "未生效合同应保持空白", body)
+
+            step("同进程同合同并发写：后到请求 409 state_conflict，零额外提交")
+            ord_concurrent = create_and_receipt(client, state, "LOOP-CONCURRENT")
+            with state.lock:
+                state.save_mode = "slow_apply"
+            first_result = {}
+
+            def first_call():
+                first_result["value"] = client.put(
+                    "/v1/contracts/%s/shipping-address" % ord_concurrent,
+                    set_payload(7, addr2),
+                )
+
+            worker = threading.Thread(target=first_call)
+            worker.start()
+            time.sleep(0.08)
+            status, body = client.put(
+                "/v1/contracts/%s/shipping-address" % ord_concurrent,
+                set_payload(7, addr2),
+            )
+            expect_error(status, body, 409, "state_conflict")
+            worker.join(timeout=5)
+            assert_true(not worker.is_alive(), "首个并发请求未结束")
+            status, body = first_result["value"]
+            reply = assert_ok_status(status, body, 200, "并发首个请求")
+            assert_true(five_fields(reply["shipping_address"]) == desired2, "并发首个五字段", reply)
+            assert_true(
+                state.save_count_for(ord_concurrent) == 1,
+                "并发请求只能有一次提交",
+                state.save_counts,
+            )
+
+            step("兼容校验：未知字段/前导零/非法地址标识")
+            status, body = client.post(
+                "/v1/contracts/%s/shipping-address" % ord1,
+                {"customer_id": 7, "address_id": "bad", "expected_address_version": "v1_x"},
+            )
+            assert_true(status in (404, 405), "未定义方法应被拒绝", body)
+            status, body = client.put(
+                "/v1/contracts/0/shipping-address",
+                {"customer_id": 7, "address_id": "sa_" + "A" * 43, "expected_address_version": "v1_" + "B" * 43},
+            )
+            assert_true(status == 422, "ord=0 应 422", body)
+            status, body = client.put(
+                "/v1/contracts/48/shipping-address",
+                {
+                    "customer_id": 7,
+                    "address_id": "sa_" + "A" * 43,
+                    "expected_address_version": "v1_" + "B" * 43,
+                    "unexpected": True,
+                },
+            )
+            assert_true(status == 400, "未知字段应 400 bad_request", body)
+
+            print(
+                "[loopback] OK：%d 个场景通过（mock lists=%d posts=%d contract_gets=%d saves=%d adds=%d lookups=%d）"
+                % (
+                    len(steps),
+                    state.counters["list_get"],
+                    state.counters["list_post"],
+                    state.counters["contract_get"],
+                    state.counters["contract_save"],
+                    state.counters["contract_add"],
+                    state.counters["contract_lookup"],
+                ),
+                flush=True,
+            )
+        except Exception:
+            try:
+                with open(runtime.log_path, "r", encoding="utf-8", errors="replace") as fh:
+                    tail = fh.read()[-4000:]
+                if tail.strip():
+                    print("\n--- bridge log tail ---\n%s" % tail, file=sys.stderr)
+            except Exception:
+                pass
+            raise
+        finally:
+            runtime.close()
+
+
+def run_serve(bridge_bin):
+    state_dir = tempfile.mkdtemp(prefix="zb-shipping-loopback-serve-")
+    runtime = LoopbackRuntime(bridge_bin, state_dir)
+    manifest = {
+        "bridge": runtime.bridge_url,
+        "mock": runtime.mock_url,
+        "token": BRIDGE_TOKEN,
+        "state_dir": state_dir,
+        "contract_version": runtime.health["features"]["shipping_addresses"]["contract_version"],
+        "features": runtime.health["features"],
+        "customers": {"7": ["张三", "李四"], "8": ["王五"]},
+        "contracts": {"48": "LOOPBACK-48"},
+    }
+    print(json.dumps(manifest, ensure_ascii=False), flush=True)
+
+    stop = threading.Event()
+
+    def handle(_signum, _frame):
+        stop.set()
+
+    signal.signal(signal.SIGINT, handle)
+    signal.signal(signal.SIGTERM, handle)
+    try:
+        while not stop.is_set():
+            if runtime.proc.poll() is not None:
+                raise RuntimeError("bridge 进程意外退出：code=%s" % runtime.proc.returncode)
+            stop.wait(0.2)
+    finally:
+        runtime.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(description="收货地址契约离线回环联调入口")
+    parser.add_argument(
+        "--bridge",
+        default="target/debug/zhibang-bridge",
+        help="带 shipping-simulator 特性的 zhibang-bridge 二进制路径",
+    )
+    parser.add_argument(
+        "--serve",
+        action="store_true",
+        help="启动后打印 JSON manifest 并常驻，直到 SIGINT/SIGTERM",
+    )
+    args = parser.parse_args()
+    bridge_bin = os.path.abspath(args.bridge)
+    if not os.path.isfile(bridge_bin) or not os.access(bridge_bin, os.X_OK):
+        print(
+            "找不到可执行 bridge：%s\n先执行：cargo build --features shipping-simulator"
+            % bridge_bin,
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        if args.serve:
+            run_serve(bridge_bin)
+        else:
+            run_self_test(bridge_bin)
+    except Exception as exc:
+        print("[loopback] FAILED: %s" % exc, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

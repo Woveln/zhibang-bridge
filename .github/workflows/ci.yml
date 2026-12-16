@@ -32,11 +32,48 @@ jobs:
       - name: cargo fmt
         run: cargo fmt --check
 
+      - name: cargo clippy (default features)
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: cargo clippy (shipping-simulator feature)
+        run: cargo clippy --all-targets --features shipping-simulator --locked -- -D warnings
+
+      - name: cargo test
+        run: cargo test --locked
+
+      - name: 收货地址隔离回环自测
+        run: |
+          cargo build --features shipping-simulator --locked
+          python3 tools/shipping-loopback/loopback.py --bridge target/debug/zhibang-bridge
+
+  probe:
+    name: sendaddresslist probe
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: tools/sendaddresslist-probe
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tools/sendaddresslist-probe -> target
+          shared-key: probe
+
+      - name: cargo fmt
+        run: cargo fmt --check
+
       - name: cargo clippy
         run: cargo clippy --all-targets --locked -- -D warnings
 
       - name: cargo test
         run: cargo test --locked
+
+      - name: cargo build
+        run: cargo build --release --locked
+
+      - name: loopback verifier
+        run: python3 verify-loopback.py target/release/sendaddresslist-probe
 
   image:
     name: docker image

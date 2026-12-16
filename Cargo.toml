@@ -9,6 +9,11 @@ license = "MIT"
 name = "zhibang-bridge"
 path = "src/main.rs"
 
+[features]
+# 仅用于隔离回环联调：让测试构建显式支持 --shipping-simulator（仍要求 ZB_BASE_URL 为回环地址）。
+# 默认构建不包含该入口，且真实进程始终硬禁用收货地址读取/写入。
+shipping-simulator = []
+
 [dependencies]
 axum = { version = "0.8", features = ["json", "query", "macros"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time", "sync", "net", "fs"] }

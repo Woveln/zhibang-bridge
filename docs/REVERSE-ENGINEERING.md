@@ -313,6 +313,8 @@ GET /SYSN/view/sales/contract/contract.ashx?view=Add
 ### 3.7 客户收货地址与合同收货地址（2026-12-16 只读抽查 + 未验边界）
 
 实现与验收边界见 [SHIPPING-ADDRESSES.md](SHIPPING-ADDRESSES.md)，对外契约见 [API.md](API.md)。
+离线契约版本 `shipping-addresses/v1` 的隔离回环入口见 API.md/`tools/shipping-loopback/loopback.py`；
+它只连接本机合成假上游，不代表生产页面结构或真实可写性。
 2026-12-16 通过现有生产网关做了严格只读抽查（单并发、未新增登录或重登、未打开 `view=Modify`、
 未写入；仅记录结构/字段名，不保留真实行值）。结论与未验项分开记录如下：
 

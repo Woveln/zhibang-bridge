@@ -211,8 +211,8 @@ impl Config {
         self.shipping_simulator
     }
 
-    /// 测试构造：打开离线模拟器（生产代码不读环境变量，无法打开）。
-    #[cfg(test)]
+    /// 打开离线模拟器：仅测试或显式启用 `shipping-simulator` 特性构建的回环联调入口可调用。
+    #[cfg(any(test, feature = "shipping-simulator"))]
     pub(crate) fn enable_shipping_simulator(&mut self) {
         self.shipping_simulator = true;
         self.shipping_addresses_enabled = true;

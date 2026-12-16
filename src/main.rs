@@ -37,8 +37,34 @@ async fn main() -> Result<()> {
         std::process::exit(run_healthcheck());
     }
 
-    let cfg = Arc::new(Config::from_env()?);
+    let shipping_simulator_requested = std::env::args()
+        .skip(1)
+        .any(|arg| arg == "--shipping-simulator");
+    #[cfg(not(feature = "shipping-simulator"))]
+    if shipping_simulator_requested {
+        anyhow::bail!(
+            "当前二进制未启用 shipping-simulator 特性，不能启动离线收货地址模拟器；请用 `cargo build --features shipping-simulator` 构建隔离回环二进制"
+        );
+    }
+    #[allow(unused_mut)]
+    let mut cfg = Config::from_env()?;
+    #[cfg(feature = "shipping-simulator")]
+    if shipping_simulator_requested {
+        anyhow::ensure!(
+            is_loopback_base_url(&cfg.base_url),
+            "--shipping-simulator 仅允许 ZB_BASE_URL 指向本机回环 mock（127.0.0.1/localhost/::1），禁止连接真实智邦实例"
+        );
+        cfg.enable_shipping_simulator();
+    }
+    let cfg = Arc::new(cfg);
     init_logging(&cfg);
+    #[cfg(feature = "shipping-simulator")]
+    if shipping_simulator_requested {
+        tracing::warn!(
+            target: "bridge",
+            "离线收货地址模拟器已启用（--shipping-simulator，仅限隔离回环联调；禁止连接真实上游）"
+        );
+    }
 
     let http = reqwest::Client::builder()
         .timeout(cfg.http_timeout)
@@ -107,6 +133,21 @@ async fn main() -> Result<()> {
         .await
         .context("HTTP 服务异常退出")?;
     Ok(())
+}
+
+#[cfg(any(test, feature = "shipping-simulator"))]
+fn is_loopback_base_url(base_url: &str) -> bool {
+    let rest = base_url
+        .trim()
+        .trim_start_matches("http://")
+        .trim_start_matches("https://");
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = if let Some(after_bracket) = authority.strip_prefix('[') {
+        after_bracket.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
 }
 
 fn session_account(cfg: &Config) -> String {
@@ -230,13 +271,24 @@ fn healthcheck_addr(bind: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::healthcheck_addr;
+    use super::{healthcheck_addr, is_loopback_base_url};
 
     #[test]
     fn healthcheck_addr_always_targets_loopback() {
         assert_eq!(healthcheck_addr("0.0.0.0:8099"), "127.0.0.1:8099");
         assert_eq!(healthcheck_addr("127.0.0.1:9000"), "127.0.0.1:9000");
         assert_eq!(healthcheck_addr("[::]:8099"), "127.0.0.1:8099");
+    }
+
+    #[test]
+    fn shipping_simulator_flag_only_accepts_loopback_base_url() {
+        assert!(is_loopback_base_url("http://127.0.0.1:9"));
+        assert!(is_loopback_base_url("http://127.0.0.1:9/"));
+        assert!(is_loopback_base_url("http://localhost:8080"));
+        assert!(is_loopback_base_url("https://[::1]:8443/base"));
+        assert!(!is_loopback_base_url("http://192.168.2.49:2022"));
+        assert!(!is_loopback_base_url("https://erp.example.com"));
+        assert!(!is_loopback_base_url("http://localhost.evil.test"));
     }
 
     #[test]

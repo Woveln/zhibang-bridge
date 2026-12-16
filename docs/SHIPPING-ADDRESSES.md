@@ -14,8 +14,9 @@
   - 合同添加/详情页 `addresslist` 网格的真实列、空白行哨兵与 `cansave` 已核对；
   - 只读 OpenAPI 合同详情与移动端合同列表已抽查：未提供可替代的客户收货地址列表，
     且 OpenAPI 合同详情不返回客户 ID。
-- 已运行验证：离线单元测试 + 本地假上游 HTTP 路由测试（合成页面、合成行主键），
-  以及上述生产只读页面抽查。
+- 已运行验证：离线单元测试 + 本地假上游 HTTP 路由测试（合成页面、合成行主键）、
+  可执行隔离回环自测（`tools/shipping-loopback/loopback.py`，使用 `--features shipping-simulator`
+  构建的隔离二进制 + 本机假智邦），以及上述生产只读页面抽查。
 - **仍未验证**：`sendaddresslist.ashx` 的列表回调（`?jax=zb` POST）真实响应结构/分页/
   默认标记/客户过滤；非空合同 `addresslist` 的单元格形态；合同详情页的加锁与释放语义；
   任何真实写入、审批/通知/履约影响。
@@ -31,6 +32,27 @@
     原因是列表页/回调没有客户列，网关无法从响应独立复核每条地址的客户归属；`company` 请求
     参数是否严格按客户服务端过滤尚未验证，不能仅凭该参数向调用方返回无法确认归属的地址。
     离线模拟器仍可验证列表解析（列表回调结构与字段映射亦尚未在生产实证，解析不符会显式报错）。
+
+### 1.1 隔离回环入口（只连本机假上游，不是生产能力）
+
+- 默认生产构建**不包含**开启模拟器的入口，即使加两个 `ZB_SHIPPING_ADDRESSES_ENABLED=1` /
+  `ZB_SHIPPING_ADDRESS_WRITE_ENABLED=1` 环境变量，`healthz.features.shipping_addresses.simulator`
+  仍为 `false`，三条路径仍在访问上游前返回 `500 config_error`。
+- 仅隔离回环联调二进制用 `cargo build --features shipping-simulator --locked` 构建，启动时显式传
+  `--shipping-simulator`；`main` 会硬校验 `ZB_BASE_URL` 必须是 `127.0.0.1`/`localhost`/`::1`，
+  否则拒绝启动，避免误连真实智邦。无该特性的二进制传此参数也会直接报错退出。
+- 可执行入口：
+  ```bash
+  cargo build --features shipping-simulator --locked
+  python3 tools/shipping-loopback/loopback.py --bridge target/debug/zhibang-bridge
+  python3 tools/shipping-loopback/loopback.py --bridge target/debug/zhibang-bridge --serve
+  ```
+  自测模式覆盖健康能力、多客户列表、OpenAPI 创建后唯一条目回查/详情校验得到可信 `ord`、
+  留空跳过、成功/幂等、来源变化/客户不符/审批/人工备注冲突、提交后拒绝/重复/不确定/回读不符、
+  登录页不重发、超时回读确认/未确认、同合同并发拒绝、未知字段兼容与出站计数；`--serve` 打印
+  一行 JSON manifest（bridge/mock/token/features/契约版本）后常驻供本机联调。
+- 回环假上游使用合成页面夹具与全列 `cansave=true`，只验证契约与失败语义，**不证明**真实页面
+  结构、真实可保存列、真实锁/审批或真实写入安全；`healthz.simulator=true` 只能出现在此模式。
 
 ## 2. 真实只读证据（2026-12-16 抽查，脱敏记录）
 
@@ -253,34 +275,64 @@
 
 - 真实进程硬门禁：列表 GET、合同 GET/PUT 在生产二进制里都不开放；即使设置
   `ZB_SHIPPING_ADDRESSES_ENABLED=1` / `ZB_SHIPPING_ADDRESS_WRITE_ENABLED=1`，也都在访问上游前
-  返回 `500 config_error`，`healthz.features.shipping_addresses.{read_enabled,write_enabled}`
-  恒为 `false`；只有测试专用离线模拟器可执行这些路径。
+  返回 `500 config_error`，`healthz.features.shipping_addresses.{contract_version,simulator,read_enabled,write_enabled}`
+  为 `shipping-addresses/v1 / false / false / false`；只有隔离回环二进制（见 §1.1）可执行这些路径。
+  旧版（不含本能力）网关没有 `features` 字段，三条路径是 `404` 空响应体，不是 `500 config_error`；
+  调用方能力探测必须以 `healthz.features.shipping_addresses` 为主并兼容这三种形态。
 - 客户列表协议（仅离线模拟器）：先 GET `sendaddresslist.ashx?company={id}` 取列表状态，再 POST 同路径
   `?company={id}&jax=zb` 取 JSON；表头按 `dbname` 精确查找
   `id/receiver/mobile/phone/AllAddress/zip/DeliveryRemark`，缺列/重复列/未知结构报错；
   逐页校验列数与完整表头顺序一致、行主键非空且非 `"0"`、主键不重复、解析行数等于
   `recordcount`、`pagesize` 在 1..=500；结构完整的 `recordcount=0` 才返回空列表；空
   `__json` linkbox 归一为 `null`，损坏的 `__json` 报错。`is_default` 恒 `null`。
-  列表响应不提供客户/供应商列，也不做本地客户筛选（归属依赖上游 `company` 查询，待实证）。
+  正例多页已覆盖：两个客户各自两页分别拼接并核对 `company=7` / `company=8` 请求与结果互不串；
+  列表响应不提供客户/供应商列，也不做本地客户筛选（归属依赖上游 `company` 查询，仍待真实多客户实证）。
 - 合同地址解析：真实 8 列 `addressId/receiver/mobile/phone/AllAddress/zip/DeliveryRemark/Areaid`；
   空白行哨兵 `addressId=0`、`Areaid="0"`、空 linkbox `__json` 视为 `Empty`；备注、部分字段、
   未知非空列、多行内容分别按 `Occupied`/`UnknownContent`/`Ambiguous` 处理，不冒充空地址。
+  归属字段 `Company` 接受真实 `__json` linkbox 包装；缺失、多值（不同值）、非数字或合同不存在
+  分别显式 `502 upstream_error` / `404 not_found`，零提交；与请求 `customer_id` 不符为
+  `409 customer_mismatch`（零提交）。
 - 地址标识：`address_id` 为不透明稳定哈希（绑定客户 + 上游行主键）；`address_version` 绑定
   客户、地址 ID、全部收件字段与默认标记，同 ID 修改任一字段都会变化。
-- 写入前置（仅离线模拟器）：来源地址写前重读；同 ID 改值 -> `409 address_changed`；
-  `address_id` 不在当前客户列表（含其他客户 ID 或不存在）-> `404 not_found`；
-  合同 `Company` 与请求 `customer_id` 不符 -> `409 customer_mismatch`；目标已有不同/部分/
-  仅备注人工信息 -> `409 address_conflict`；读后人工修改（两次 GET 之间） ->
-  `409 address_conflict`；非 `modify`、多行空白行、快照列 `cansave=false`、已审批或审批未知 ->
-  `409 state_conflict`；以上全部零提交。真实页形态夹具（仅 `addressId/receiver/Areaid`
-  可保存）会在写前被 `state_conflict` 拒绝。
-- 幂等：目标已与来源快照完全一致且无备注/未知非空列 -> `200`，零提交。
-- 提交后语义（仅离线模拟器）：回读确认目标快照 -> `200`（包含提交超时但上游实际已生效的
-  情况）；保存成功但回读不符 -> `502 readback_mismatch`；上游明确拒绝 -> `409 upstream_rejected`；
-  重复提交提示 -> `409 upstream_duplicate`；临时错误/未知响应 -> `502 upstream_uncertain`；
+- 写入前置（仅离线模拟器）：来源地址写前重读与最终提交前复查；同 ID 改值或请求旧/错版本 ->
+  `409 address_changed`；`address_id` 不在当前客户列表（含其他客户 ID 或不存在）->
+  `404 not_found`；来源地址全空 -> `422 invalid`（不打开合同页）；合同 `Company` 与请求
+  `customer_id` 不符 -> `409 customer_mismatch`；目标已有不同/部分/仅备注人工信息 ->
+  `409 address_conflict`；读后人工修改（两次 GET 之间）-> `409 address_conflict`；
+  非 `modify`、多行空白行、快照列 `cansave=false`、已审批或审批未知/缺失/多值 ->
+  `409 state_conflict`（第二次复读审批变化同样拒绝）；以上全部零提交。真实页形态夹具（仅
+  `addressId/receiver/Areaid` 可保存）会在写前被 `state_conflict` 拒绝。
+- 幂等：目标已与来源快照完全一致且无备注/未知非空列 -> `200`，零提交；即使合同已审批也只做
+  只读确认（零提交、不触碰审批）。连续相同 PUT 第二次命中幂等。
+- 提交后语义（仅离线模拟器）：回读确认目标快照 -> `200`（包含提交超时但上游实际已生效、
+  上游提示重复但回读已生效的情况）；保存成功但回读不符 -> `502 readback_mismatch`；
+  上游明确拒绝 -> `409 upstream_rejected`；重复提交提示且回读未确认 -> `409 upstream_duplicate`；
+  临时错误/无法识别响应/非超时连接异常（含返回登录页）-> `502 upstream_uncertain`；
   超时且未确认 -> `504 upstream_timeout`。提交后的错误都提示先 GET 对账、不要自动重发，
-  不称为「零提交」。
+  不称为「零提交」；五项回读逐字段失配均有测试。
+- 写请求不重发：收货地址保存路径使用单次提交，即使响应是登录页/302/401/403 也只令会话失效并
+  回读对账，不会自动重登后再次 POST；只有既有合同明细补写路径保留原重试语义。
+- 并发保护范围：同一 bridge 进程内按 `ord` 持有在途标记，覆盖「来源预检 → 合同读/复读 →
+  提交 → 回读」整个窗口；窗口内（测试分别在列表读取、合同复读、保存 POST、回读 GET 四个阶段
+  阻塞首个请求）第二个同 `ord` 请求直接 `409 state_conflict`，零额外上游请求、零额外保存。
+  **范围限制**：只保护单进程内并发，不跨多个 bridge 实例，也不能替代上游锁/条件更新；真实
+  上游仍因未验证可靠锁/条件更新证据而硬禁用。
+- 出站请求账本（合成假上游，单 Web 会话；`P` 为来源列表页数）：
+  - 客户列表 GET：列表壳 1 + 回调 P；
+  - PUT 首次来源预检/版本冲突：列表壳 1 + 回调 P（0 合同 GET、0 保存）；
+  - PUT 首次合同读拒绝/幂等：列表壳 1 + 回调 P + 合同 Modify GET 1；
+  - PUT 第二次复读拒绝：列表壳 1 + 回调 P + 合同 Modify GET 2；
+  - PUT 提交前最终来源复查失败：列表壳 2 + 回调 2P + 合同 Modify GET 2；
+  - PUT 成功/提交后未确认：列表壳 2 + 回调 2P + 合同 Modify GET 2 + 合同详情回读 GET 1 +
+    保存 POST 1（P=1 时为 8 次业务请求；同一模拟会话再加热启动登录 2 次，共 10 次）；
+  - 提交响应登录页触发重登只增加认证 2 次并回读，保存 POST 仍只有 1 次（同会话共 12 次）。
+  每个冷 Web 会话首次认证固定为 login + checkin 2 次 POST；生产装配来源列表与合同写入使用
+  两个独立会话，冷启动认证次数会高于单会话测试夹具。
 - 表单保护（离线合成页）：只重建 `addresslist` 目标列，保留其它表头字段、明细网格与返利等
   无关字段；真实页面仍需专用入口与完整验收。
+- 创建绑定与留空：调用方必须先用唯一编号回查/详情校验拿到可信 `ord` 并冻结 `customer_id`；
+  未选地址时完全跳过 PUT，合同保持空白（GET 返回 `null`），不填默认、不清空、不回退档案地址。
+  回环自测覆盖该链路，并校验创建后回查 ord、详情编号/客户一致。
 - 日志/错误脱敏：不记录地址内容、请求表单或上游原始响应体；上游文案中的 6 位以上连续数字
-  打码并截断。
+  打码并截断，错误响应不泄漏原始手机号/私有响应体。

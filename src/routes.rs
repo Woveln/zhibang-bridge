@@ -132,6 +132,8 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
         },
         "features": {
             "shipping_addresses": {
+                "contract_version": crate::shipping::CONTRACT_VERSION,
+                "simulator": state.cfg.shipping_simulator(),
                 "read_enabled": state.cfg.shipping_customer_list_read_enabled(),
                 "write_enabled": state.cfg.shipping_write_available(),
             }
@@ -1442,6 +1444,7 @@ mod tests {
         String,
         Arc<std::sync::Mutex<Option<Vec<String>>>>,
         Arc<std::sync::atomic::AtomicUsize>,
+        Arc<std::sync::atomic::AtomicUsize>,
     ) {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Mutex;
@@ -1451,15 +1454,25 @@ mod tests {
         use axum::response::IntoResponse;
         use axum::routing::{get, post};
 
-        type Shared = (Arc<Mutex<Option<Vec<String>>>>, Arc<AtomicUsize>);
+        type Shared = (
+            Arc<Mutex<Option<Vec<String>>>>,
+            Arc<AtomicUsize>,
+            Arc<AtomicUsize>,
+        );
 
-        async fn login() -> impl IntoResponse {
+        fn count_request(requests: &Arc<AtomicUsize>) {
+            requests.fetch_add(1, Ordering::SeqCst);
+        }
+        async fn login(AxumState((_, _, requests)): AxumState<Shared>) -> impl IntoResponse {
+            count_request(&requests);
             r#"{"result":0,"message":"0123456789abcdef"}"#
         }
-        async fn checkin() -> impl IntoResponse {
+        async fn checkin(AxumState((_, _, requests)): AxumState<Shared>) -> impl IntoResponse {
+            count_request(&requests);
             ([(SET_COOKIE, "ZBCCSN=test-cookie; Path=/")], "登录成功")
         }
-        async fn address_page() -> impl IntoResponse {
+        async fn address_page(AxumState((_, _, requests)): AxumState<Shared>) -> impl IntoResponse {
+            count_request(&requests);
             let page = serde_json::json!({
                 "listview": {
                     "id": "MainList",
@@ -1470,7 +1483,8 @@ mod tests {
             });
             format!("<html><script>window.PageInitParams[0]={page};</script></html>")
         }
-        async fn address_list() -> impl IntoResponse {
+        async fn address_list(AxumState((_, _, requests)): AxumState<Shared>) -> impl IntoResponse {
+            count_request(&requests);
             axum::Json(serde_json::json!({
                 "headers": [
                     {"dbname": "id", "title": "id", "display": "hidden"},
@@ -1487,7 +1501,10 @@ mod tests {
                 "page": {"recordcount": 1, "pagesize": 500, "pageindex": 1, "pagecount": 1}
             }))
         }
-        async fn contract_page(AxumState((state, _)): AxumState<Shared>) -> impl IntoResponse {
+        async fn contract_page(
+            AxumState((state, _, requests)): AxumState<Shared>,
+        ) -> impl IntoResponse {
+            count_request(&requests);
             let cells = state
                 .lock()
                 .expect("测试锁未中毒")
@@ -1534,9 +1551,10 @@ mod tests {
             format!("<html><script>window.PageInitParams[0]={page};</script></html>")
         }
         async fn save_contract(
-            AxumState((state, saves)): AxumState<Shared>,
+            AxumState((state, saves, requests)): AxumState<Shared>,
             body: String,
         ) -> impl IntoResponse {
+            count_request(&requests);
             saves.fetch_add(1, Ordering::SeqCst);
             let table = form_field(&body, "b_f_sv_addresslist").unwrap_or_default();
             let (names, rows) = table
@@ -1560,6 +1578,7 @@ mod tests {
 
         let address_state = Arc::new(Mutex::new(None));
         let saves = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(AtomicUsize::new(0));
         let app = Router::new()
             .route("/sysn/view/init/login.ashx", post(login))
             .route("/SYSA/checkin2.asp", post(checkin))
@@ -1572,9 +1591,9 @@ mod tests {
                 get(contract_page).post(save_contract),
             )
             .route(shipping::CONTRACT_DETAILS_PATH, get(contract_page))
-            .with_state((address_state.clone(), saves.clone()));
+            .with_state((address_state.clone(), saves.clone(), requests.clone()));
         let base = serve(app).await;
-        (base, address_state, saves)
+        (base, address_state, saves, requests)
     }
 
     async fn shipping_gateway(base_url: &str, simulator: bool, write: bool) -> String {
@@ -1590,7 +1609,7 @@ mod tests {
 
     #[tokio::test]
     async fn route_shipping_healthz_and_json_types_and_001() {
-        let (upstream, _state, saves) = fake_shipping_upstream().await;
+        let (upstream, _state, saves, _requests) = fake_shipping_upstream().await;
         let gateway = shipping_gateway(&upstream, true, true).await;
         let client = reqwest::Client::new();
 
@@ -1603,6 +1622,11 @@ mod tests {
             .json()
             .await
             .unwrap();
+        assert_eq!(
+            health["features"]["shipping_addresses"]["contract_version"],
+            crate::shipping::CONTRACT_VERSION
+        );
+        assert_eq!(health["features"]["shipping_addresses"]["simulator"], true);
         assert_eq!(
             health["features"]["shipping_addresses"]["read_enabled"],
             true
@@ -1815,7 +1839,7 @@ mod tests {
 
     #[tokio::test]
     async fn route_shipping_real_process_is_hard_refused_without_upstream_calls() {
-        let (upstream, _state, saves) = fake_shipping_upstream().await;
+        let (upstream, _state, saves, requests) = fake_shipping_upstream().await;
         let gateway = shipping_gateway(&upstream, false, true).await;
         let client = reqwest::Client::new();
         let health: Value = client
@@ -1826,6 +1850,11 @@ mod tests {
             .json()
             .await
             .unwrap();
+        assert_eq!(
+            health["features"]["shipping_addresses"]["contract_version"],
+            crate::shipping::CONTRACT_VERSION
+        );
+        assert_eq!(health["features"]["shipping_addresses"]["simulator"], false);
         assert_eq!(
             health["features"]["shipping_addresses"]["read_enabled"],
             false
@@ -1872,5 +1901,10 @@ mod tests {
         assert_eq!(status, reqwest::StatusCode::INTERNAL_SERVER_ERROR, "{body}");
         assert_eq!(body["error"]["code"], "config_error");
         assert_eq!(saves.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(
+            requests.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "真实模式硬禁用必须在任何上游 HTTP 请求（含认证）之前返回"
+        );
     }
 }
