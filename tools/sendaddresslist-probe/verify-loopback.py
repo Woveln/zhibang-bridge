@@ -205,6 +205,7 @@ ALLOWED_JSON_STRINGS = {
     "sign_invalid",
     "login_not_confirmed",
     "no_session_cookie",
+    "cookie_invalid",
     "page_state_invalid",
     "response_not_json",
     "shape_invalid",
@@ -621,6 +622,22 @@ def assert_request_shape(records, scenario_name):
     assert checkin_form["loginUrl"].endswith("/sysn/view/init/login.ashx")
 
 
+def read_positive_pid(marker, *, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    last = ""
+    while time.monotonic() < deadline:
+        try:
+            raw = marker.read_text(encoding="utf-8").strip()
+            last = raw
+            pid = int(raw)
+            if pid > 0:
+                return pid
+        except (FileNotFoundError, ValueError):
+            pass
+        time.sleep(0.02)
+    raise AssertionError(f"marker did not contain a positive PID: {marker}={last!r}")
+
+
 def extract_readme_command():
     readme = (Path(__file__).resolve().parent / "README.md").read_text(encoding="utf-8")
     marker = "## Controlled execution command"
@@ -724,11 +741,7 @@ def run_all():
         for sig, expected_rc in ((signal.SIGTERM, 143), (signal.SIGINT, 130)):
             started_marker.unlink(missing_ok=True)
             child = subprocess.Popen(["/bin/bash", "-c", render(sleep_stub, sleep_digest)], env=base_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            deadline = time.monotonic() + 5.0
-            while not started_marker.exists() and time.monotonic() < deadline:
-                time.sleep(0.05)
-            assert started_marker.exists(), f"sleep stub did not start for {sig}"
-            stub_pid = int(started_marker.read_text().strip())
+            stub_pid = read_positive_pid(started_marker)
             child.send_signal(sig)
             out, err = child.communicate(timeout=10)
             assert child.returncode == expected_rc, (sig, child.returncode, err)
@@ -862,11 +875,7 @@ print("wrapper-ok")
                 stderr=subprocess.PIPE,
                 text=True,
             )
-            deadline = time.monotonic() + 5.0
-            while not started_marker.exists() and time.monotonic() < deadline:
-                time.sleep(0.05)
-            assert started_marker.exists(), f"sleep stub did not start for {sig}"
-            stub_pid = int(started_marker.read_text().strip())
+            stub_pid = read_positive_pid(started_marker)
             child.send_signal(sig)
             _, err = child.communicate(timeout=10)
             assert child.returncode == expected_rc, (sig, child.returncode, err)
@@ -1039,6 +1048,24 @@ def main():
     # 6. P1-1: Step 2 rejection, negation substring, ambiguity, plaintext, missing/cleared/step1-only cookie.
     for name, step1_override, step2_override, expected_code in [
         (
+            "checkin_expired_cookie_no_query",
+            None,
+            (200, '{"result":0,"message":"SYSA端登录成功"}', [("Set-Cookie", "ZBCCSN=mock; Expires=Wed, 09 Jun 2021 10:18:14 GMT; Path=/")]),
+            "no_session_cookie",
+        ),
+        (
+            "checkin_quoted_empty_cookie_no_query",
+            None,
+            (200, '{"result":0,"message":"SYSA端登录成功"}', [("Set-Cookie", 'ZBCCSN=""; Path=/')]),
+            "cookie_invalid",
+        ),
+        (
+            "checkin_future_cookie_valid_query",
+            None,
+            (200, '{"result":0,"message":"SYSA端登录成功"}', [("Set-Cookie", "ZBCCSN=FRESH_FUTURE; Expires=Wed, 09 Jun 2099 10:18:14 GMT; Path=/")]),
+            None,
+        ),
+        (
             "checkin_conflict_negation_no_query",
             None,
             (200, '{"result":-1,"message":"未登录成功"}', []),
@@ -1083,9 +1110,14 @@ def main():
         if step1_override is not None:
             scen["login_submit"] = step1_override
         proc, report, records, _ = run_probe(binary, scen, docker_mode=docker_mode)
-        assert proc.returncode == 7, (name, proc.returncode, report)
-        assert len(records) == 2 and report["requests"]["shell_gets"] == 0, (name, len(records), report)
-        assert report["error"] == {"stage": "login_checkin", "code": expected_code}, (name, report)
+        if expected_code is None:
+            assert proc.returncode == 0, (name, proc.returncode, report)
+            assert len(records) == 4 and report["requests"]["shell_gets"] == 1, (name, len(records), report)
+            assert records[2]["headers"].get("cookie", "").endswith("ZBCCSN=FRESH_FUTURE"), records[2]
+        else:
+            assert proc.returncode == 7, (name, proc.returncode, report)
+            assert len(records) == 2 and report["requests"]["shell_gets"] == 0, (name, len(records), report)
+            assert report["error"] == {"stage": "login_checkin", "code": expected_code}, (name, report)
         scenarios.append(name)
 
     # 7. P1-2: Fixed-whitelist redaction on success, anomaly, and config-error paths.

@@ -171,62 +171,23 @@ struct Cookies {
 }
 
 impl Cookies {
-    fn absorb(&mut self, set_cookies: &[String]) {
+    fn absorb(&mut self, set_cookies: &[String]) -> Result<(), ()> {
         for text in set_cookies {
-            let mut parts = text.split(';');
-            let pair = parts.next().unwrap_or_default().trim();
-            let Some((raw_name, raw_value)) = pair.split_once('=') else {
-                continue;
-            };
-            let name = raw_name.trim();
-            if name.is_empty()
-                || name.eq_ignore_ascii_case("expires")
-                || name.eq_ignore_ascii_case("path")
-                || name.eq_ignore_ascii_case("domain")
-                || name.eq_ignore_ascii_case("max-age")
-                || name.eq_ignore_ascii_case("samesite")
-                || name.eq_ignore_ascii_case("secure")
-                || name.eq_ignore_ascii_case("httponly")
-            {
-                continue;
+            let (name, value, expires_at) = parse_set_cookie(text)?;
+            let expired = expires_at.is_some_and(|when| when <= SystemTime::now());
+            let existing = self
+                .jar
+                .keys()
+                .find(|k| k.eq_ignore_ascii_case(&name))
+                .cloned();
+            if let Some(key) = existing {
+                self.jar.remove(&key);
             }
-            let value = raw_value.trim();
-            let expired = parts.any(|attr| {
-                let attr = attr.trim();
-                let Some((k, v)) = attr.split_once('=') else {
-                    return false;
-                };
-                let k = k.trim();
-                let v = v.trim();
-                if k.eq_ignore_ascii_case("max-age") {
-                    return v.parse::<i64>().is_ok_and(|seconds| seconds <= 0);
-                }
-                if k.eq_ignore_ascii_case("expires") {
-                    return v.contains("1970") || v.contains("1969") || v == "0";
-                }
-                false
-            });
-            if value.is_empty() || expired {
-                let existing = self
-                    .jar
-                    .keys()
-                    .find(|k| k.eq_ignore_ascii_case(name))
-                    .cloned();
-                if let Some(key) = existing {
-                    self.jar.remove(&key);
-                }
-            } else {
-                let existing = self
-                    .jar
-                    .keys()
-                    .find(|k| k.eq_ignore_ascii_case(name))
-                    .cloned();
-                if let Some(key) = existing {
-                    self.jar.remove(&key);
-                }
-                self.jar.insert(name.to_string(), value.to_string());
+            if !value.is_empty() && !expired {
+                self.jar.insert(name, value);
             }
         }
+        Ok(())
     }
 
     fn has_nonempty_ci(&self, target: &str) -> bool {
@@ -589,7 +550,9 @@ async fn login(probe: &mut Probe, password: &str) -> Result<(), ProbeError> {
         ));
     }
     let mut step1_cookies = Cookies::default();
-    step1_cookies.absorb(&response.set_cookies);
+    step1_cookies
+        .absorb(&response.set_cookies)
+        .map_err(|_| ProbeError::response("login_submit", "cookie_invalid"))?;
     let text = std::str::from_utf8(&response.body)
         .map_err(|_| ProbeError::response("login_submit", "response_invalid"))?;
     let (code, sign) = parse_auth_response(text)
@@ -641,13 +604,17 @@ async fn login(probe: &mut Probe, password: &str) -> Result<(), ProbeError> {
     // Step 2 must establish the authenticated session cookie on its own;
     // any cookie set during step 1 alone cannot satisfy this check.
     let mut step2_cookies = Cookies::default();
-    step2_cookies.absorb(&response.set_cookies);
+    step2_cookies
+        .absorb(&response.set_cookies)
+        .map_err(|_| ProbeError::response("login_checkin", "cookie_invalid"))?;
     if !step2_cookies.has_nonempty_ci(SESSION_COOKIE_NAME) {
         return Err(ProbeError::response("login_checkin", "no_session_cookie"));
     }
 
     let mut merged = step1_cookies;
-    merged.absorb(&response.set_cookies);
+    merged
+        .absorb(&response.set_cookies)
+        .map_err(|_| ProbeError::response("login_checkin", "cookie_invalid"))?;
     if !merged.has_nonempty_ci(SESSION_COOKIE_NAME) {
         return Err(ProbeError::response("login_checkin", "no_session_cookie"));
     }
@@ -816,6 +783,132 @@ fn random_digits(n: usize) -> String {
 
 fn percent_encode(input: &str) -> String {
     utf8_percent_encode(input, NON_ALPHANUMERIC).to_string()
+}
+
+fn parse_set_cookie(text: &str) -> Result<(String, String, Option<SystemTime>), ()> {
+    let mut parts = text.split(';');
+    let pair = parts.next().ok_or(())?.trim();
+    let (raw_name, raw_value) = pair.split_once('=').ok_or(())?;
+    let name = raw_name.trim();
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+    {
+        return Err(());
+    }
+    let value = parse_cookie_value(raw_value.trim())?;
+    let mut max_age = None;
+    let mut expires = None;
+    for attribute in parts {
+        let attribute = attribute.trim();
+        let Some((raw_key, raw_value)) = attribute.split_once('=') else {
+            continue;
+        };
+        let key = raw_key.trim();
+        let value = raw_value.trim();
+        if key.eq_ignore_ascii_case("max-age") {
+            let seconds = value.parse::<i64>().map_err(|_| ())?;
+            max_age = Some(if seconds <= 0 {
+                UNIX_EPOCH
+            } else {
+                SystemTime::now()
+                    .checked_add(Duration::from_secs(seconds as u64))
+                    .ok_or(())?
+            });
+        } else if key.eq_ignore_ascii_case("expires") {
+            expires = Some(parse_http_date(value).ok_or(())?);
+        }
+    }
+    Ok((name.to_string(), value, max_age.or(expires)))
+}
+
+fn parse_cookie_value(raw: &str) -> Result<String, ()> {
+    if raw.starts_with('"') {
+        if !raw.ends_with('"') || raw.len() < 2 {
+            return Err(());
+        }
+        let inner = &raw[1..raw.len() - 1];
+        if inner.is_empty()
+            || inner.contains('"')
+            || inner.contains(';')
+            || inner.bytes().any(|byte| byte < 0x20)
+        {
+            return Err(());
+        }
+        return Ok(inner.to_string());
+    }
+    if raw.contains('"') || raw.contains(';') || raw.bytes().any(|byte| byte < 0x20 || byte == 0x7f)
+    {
+        return Err(());
+    }
+    Ok(raw.to_string())
+}
+
+fn parse_http_date(value: &str) -> Option<SystemTime> {
+    let fields: Vec<&str> = value.split_whitespace().collect();
+    if fields.len() != 6 || fields[5] != "GMT" || !fields[0].ends_with(',') {
+        return None;
+    }
+    let day = fields[1].parse::<u32>().ok()?;
+    let month = match fields[2] {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year = fields[3].parse::<i32>().ok()?;
+    let time: Vec<u32> = fields[4]
+        .split(':')
+        .map(str::parse)
+        .collect::<Result<_, _>>()
+        .ok()?;
+    if time.len() != 3 || day == 0 || time[0] > 23 || time[1] > 59 || time[2] > 59 {
+        return None;
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let max_day = match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    if day > max_day {
+        return None;
+    }
+    let days = days_from_civil(year, month, day)?;
+    if days < 0 && year < 1970 {
+        return None;
+    }
+    let seconds = (days as u64)
+        .checked_mul(86_400)?
+        .checked_add(u64::from(time[0]) * 3_600 + u64::from(time[1]) * 60 + u64::from(time[2]))?;
+    UNIX_EPOCH.checked_add(Duration::from_secs(seconds))
+}
+
+// Howard Hinnant's civil-date conversion, with an explicit day-range check.
+fn days_from_civil(year: i32, month: u32, day: u32) -> Option<i64> {
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || year < 1601 {
+        return None;
+    }
+    let y = i64::from(year) - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let month_i = i64::from(month);
+    let day_i = i64::from(day);
+    let doy = (153 * (month_i + if month_i > 2 { -3 } else { 9 }) + 2) / 5 + day_i - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    Some(days)
 }
 
 /// Strictly parses a complete Zhibang auth object in either of the two known
@@ -1740,36 +1833,60 @@ mod tests {
     #[test]
     fn cookies_require_step2_zbccsn_and_handle_deletion() {
         let mut step1 = Cookies::default();
-        step1.absorb(&[
-            "ASP.NET_SessionId=FAKE1; Path=/; HttpOnly".to_string(),
-            "ZBCCSN=STALE; Path=/".to_string(),
-        ]);
+        step1
+            .absorb(&[
+                "ASP.NET_SessionId=FAKE1; Path=/; HttpOnly".to_string(),
+                "ZBCCSN=STALE; Path=/".to_string(),
+            ])
+            .expect("valid step1 cookies");
 
         let mut step2_empty = Cookies::default();
-        step2_empty.absorb(&[]);
+        step2_empty.absorb(&[]).expect("empty cookie list");
         assert!(!step2_empty.has_nonempty_ci(SESSION_COOKIE_NAME));
 
         let mut step2_cleared = Cookies::default();
-        step2_cleared.absorb(&["ZBCCSN=; Path=/; Max-Age=0".to_string()]);
+        step2_cleared
+            .absorb(&["ZBCCSN=; Path=/; Max-Age=0".to_string()])
+            .expect("cleared cookie");
         assert!(!step2_cleared.has_nonempty_ci(SESSION_COOKIE_NAME));
 
         let mut step2_expired = Cookies::default();
         step2_expired
-            .absorb(&["ZBCCSN=GONE; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/".to_string()]);
+            .absorb(&["ZBCCSN=GONE; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/".to_string()])
+            .expect("expired cookie");
         assert!(!step2_expired.has_nonempty_ci(SESSION_COOKIE_NAME));
 
         let mut step2_other = Cookies::default();
-        step2_other.absorb(&["ASP.NET_SessionId=NEW; Path=/".to_string()]);
+        step2_other
+            .absorb(&["ASP.NET_SessionId=NEW; Path=/".to_string()])
+            .expect("other cookie");
         assert!(!step2_other.has_nonempty_ci(SESSION_COOKIE_NAME));
 
         let mut step2_ok = Cookies::default();
         let step2_headers = vec!["ZBCCSN=FRESH; Path=/; HttpOnly".to_string()];
-        step2_ok.absorb(&step2_headers);
+        step2_ok
+            .absorb(&step2_headers)
+            .expect("valid session cookie");
         assert!(step2_ok.has_nonempty_ci(SESSION_COOKIE_NAME));
 
         let mut merged = step1;
-        merged.absorb(&step2_headers);
+        merged.absorb(&step2_headers).expect("valid session cookie");
         assert_eq!(merged.header(), "ASP.NET_SessionId=FAKE1; ZBCCSN=FRESH");
+
+        let future = parse_set_cookie("ZBCCSN=mock; Expires=Wed, 09 Jun 2099 10:18:14 GMT; Path=/")
+            .expect("future expiry")
+            .2;
+        assert!(future.is_some_and(|when| when > SystemTime::now()));
+        let past = parse_set_cookie("ZBCCSN=mock; Expires=Wed, 09 Jun 2021 10:18:14 GMT; Path=/")
+            .expect("past expiry")
+            .2;
+        assert!(past.is_some_and(|when| when <= SystemTime::now()));
+        assert!(parse_set_cookie("ZBCCSN=\"\"; Path=/").is_err());
+        assert!(parse_set_cookie("ZBCCSN=\"unterminated; Path=/").is_err());
+        assert!(parse_set_cookie("ZBCCSN=mock; Expires=not-a-date; Path=/").is_err());
+        assert!(
+            parse_set_cookie("ZBCCSN=mock; Expires=Wed, 31 Feb 2099 10:18:14 GMT; Path=/").is_err()
+        );
     }
 
     #[test]
