@@ -32,6 +32,17 @@ use crate::upstream::Upstream;
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    if cfg!(feature = "shipping-readonly") {
+        anyhow::ensure!(
+            std::env::args().skip(1).eq(["--shipping-readonly"]),
+            "只读构建仅允许 --shipping-readonly"
+        );
+        return shipping::readonly::run().await;
+    }
+    anyhow::ensure!(
+        !std::env::args().any(|arg| arg == "--shipping-readonly"),
+        "需要 shipping-readonly 构建"
+    );
     // 容器是 scratch，没有 shell 也没有 curl，HEALTHCHECK 直接调这个子命令。
     if std::env::args().skip(1).any(|arg| arg == "--healthcheck") {
         std::process::exit(run_healthcheck());

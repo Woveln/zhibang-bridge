@@ -122,8 +122,16 @@ impl Config {
         Ok(Self {
             base_url,
             bind: var("ZB_BIND").unwrap_or_else(|| "127.0.0.1:8099".into()),
-            web_user: required("ZB_WEB_USER")?,
-            web_password: secret("ZB_WEB_PASSWORD")?,
+            web_user: if cfg!(feature = "shipping-readonly") {
+                save_user.clone().context("缺少 ZB_SAVE_USER")?
+            } else {
+                required("ZB_WEB_USER")?
+            },
+            web_password: if cfg!(feature = "shipping-readonly") {
+                save_password.clone().context("缺少 ZB_SAVE_PASSWORD")?
+            } else {
+                secret("ZB_WEB_PASSWORD")?
+            },
             api_user: secret_optional("ZB_API_USER")?,
             api_password: secret_optional("ZB_API_PASSWORD")?,
             save_user,

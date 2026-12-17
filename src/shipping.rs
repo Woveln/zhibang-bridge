@@ -1439,6 +1439,7 @@ fn verify_contract_has_snapshot_grids(root: &Value) -> ApiResult<()> {
 mod journal;
 pub(crate) mod observation;
 mod preserve;
+pub(crate) mod readonly;
 
 fn build_shipping_form(
     page: &ContractPage,

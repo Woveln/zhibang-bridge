@@ -282,3 +282,7 @@ INFO http:    转发完成 method=POST path=/sysa/mobilephone/... status=200 ups
 价格方案方面，当前版本每个实例独立刷新、独立缓存，不共享镜像。两个实例同时跑不会有正确性问题
 （智邦侧只是多几次只读 GET），但会出现"两个实例价格快照时间不同"。
 需要严格一致时，只跑一个实例，或把 `/v1/price-schemes/lookup` 收敛到同一个实例。
+
+## 受限只读候选
+
+`cargo build --locked --features shipping-readonly` 的产物仅接受 `--shipping-readonly`，不监听 HTTP、不启动同步。使用 `ZB_BASE_URL`、正常 `ZB_SAVE_USER` 和 `ZB_SAVE_PASSWORD` 配置，`ZB_SAMPLE_CUSTOMERS` 限两个不同正整数（逗号分隔），`ZB_SAMPLE_CONTRACT` 限一个正整数。串行读取两个地址列表和一张合同详情，检查行键重叠及客户归属，只输出行数和布尔结果。无重叠不能证明服务端客户过滤正确。合同详情的锁语义仍待确认，未做现场验证。
