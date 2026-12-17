@@ -51,8 +51,19 @@ def exercise(runtime):
                     Discount=1, Concessions=0, InvoiceTypeName='模拟票据', productUnitName='件')
         for suffix in ('4089', '4090', '4092'):
             item[prefix + suffix] = ''
-        payload = dict(HTId=number, Title='回环联调合同-' + number, CompanyId=7,
-                       CompanyName='样例客户', contractList=json.dumps([item], ensure_ascii=False))
+        payload = dict(HTId=number, Title='回环联调合同-' + number, CompanyName='样例客户',
+                       contractList=json.dumps([item], ensure_ascii=False))
+        if index == 0:
+            payload['CompanyId'] = 7
+        else:
+            for invalid in (dict(CompanyName='样例'), dict(CompanyId=None), dict(CompanyId=8)):
+                status, error = client.post('/v1/openapi/sale/contract/add', {**payload, **invalid})
+                assert status == 200 and error['Code'] == 300
+            with patch.dict(lb.CUSTOMER_NAMES, {8: '样例客户'}):
+                status, error = client.post('/v1/openapi/sale/contract/add', payload)
+                assert status == 200 and error['Code'] == 300
+            assert state.counters['contract_add'] == index and len(state.contracts) == index + 1
+            print('partial/null/mismatch/ambiguous rejected=4 created=0')
         status, receipt = client.post('/v1/openapi/sale/contract/add', payload)
         assert status == 200 and receipt['Code'] == 200, receipt
         order = lb.lookup_contract_by_number(client, number, '样例客户')
