@@ -1,5 +1,7 @@
 # 逆向笔记
 
+2026-12-17 正常收货信息管理页检索两条授权合成样本，逐条唯一命中。页面向 `/SYSN/uview/stock/Pages/Logistics/ReceiveGoodsList.ashx?jax=zb` 发送 POST。`__Command` 为空，`__SearchDatas` 数组按 `n/v` 承载 `Company` 页面上下文和 `Receiver/Mobile/Phone/Address`，本次填前两个可见条件。分页字段 `__ListViewPageInfo`，回调 `page` 中 `pageindex/pagesize/pagecount/recordcount` 为 1/10/1/1。列表 `keyfield=Id`，响应 `headers[].dbname` 为小写 `id`。`id/Company/AreaId` 为数字，`Customer` 非空字符串，`Supplier` 为空字符串，`Receiver/Mobile/Phone/Address/Zip` 均为字符串。未见独立地区层级、详细地址列或同源查看链接。管理页使用 `__msgid`，尚未验证独立构造请求的完整上下文，不复用选择页表单。
+
 2026-12-17 管理页 `ReceiveGoodsList.ashx` 正常检索后的模型中，两条虚构样本 `id`、`Company`、`AreaId` 和四项文本相符。`Address` 与选择页 `AllAddress` 均以选择页 `address` 结尾，地区前缀不同。管理页请求映射和地区层级未证，禁止按后缀放行。
 
 2026-12-17 双客独立网页与本机只读候选均得到 2/0，首客逐键五项相符。选择页无客户归属列，物流设置的关联客户列尚无地址键同源证据。详见 [双客核验与单张合同验收](SHIPPING-ADDRESSES.md)。

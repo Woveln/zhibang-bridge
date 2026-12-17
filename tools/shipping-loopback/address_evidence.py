@@ -11,7 +11,34 @@ def text(value):
     return isinstance(value, str) and bool(value.strip())
 
 
+def management_rows(callbacks):
+    required = {'id', 'Company', 'Customer', 'Supplier', 'AreaId', 'Receiver',
+                'Mobile', 'Phone', 'Zip', 'Address'}
+    if not isinstance(callbacks, list):
+        raise ValueError()
+    results = []
+    for callback in callbacks:
+        page = callback['page']
+        expected = dict(pageindex=1, pagesize=10, recordcount=1, pagecount=1)
+        if any(not positive(page[key]) or page[key] != value for key, value in expected.items()):
+            raise ValueError()
+        headers, rows = callback['headers'], callback['rows']
+        if not isinstance(headers, list) or not isinstance(rows, list) or len(rows) != 1:
+            raise ValueError()
+        names = [header['dbname'] for header in headers]
+        if (not all(text(name) for name in names) or not required.issubset(names)
+                or len({name.strip().casefold() for name in names}) != len(names)
+                or not isinstance(rows[0], list) or len(rows[0]) != len(names)):
+            raise ValueError()
+        results.append(dict(zip(names, rows[0])))
+    return results
+
+
 def compare(data):
+    if 'management_callbacks' in data:
+        if 'management' in data:
+            return 'ambiguous_management'
+        data = dict(data, management=management_rows(data['management_callbacks']))
     customers = data['customers']
     if (not isinstance(customers, list) or len(customers) != 2
             or not all(map(positive, customers)) or customers[0] == customers[1]):

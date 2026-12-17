@@ -21,9 +21,35 @@ class EvidenceTest(unittest.TestCase):
         self.data['selection'][1][0]['id'] = 11
         self.assertEqual(compare(self.data), 'selection_key_conflict')
 
+    def test_callback_shape_and_pagination(self):
+        callbacks = []
+        for row in self.data.pop('management'):
+            names = sorted(row, reverse=bool(callbacks))
+            callbacks.append(dict(headers=[dict(dbname=name) for name in names],
+                                  rows=[[row[name] for name in names]],
+                                  page=dict(pageindex=1, pagesize=10, recordcount=1, pagecount=1)))
+        self.data['management_callbacks'] = callbacks
+        self.assertEqual(compare(self.data), 'fields_match_only')
+        for field, value in [('recordcount', 2), ('pageindex', True), ('pagecount', 2), ('pagesize', 0)]:
+            bad = deepcopy(self.data)
+            bad['management_callbacks'][0]['page'][field] = value
+            with self.assertRaises(ValueError):
+                compare(bad)
+        for name in ['Company', ' company ', 'ID']:
+            bad = deepcopy(self.data)
+            callback = bad['management_callbacks'][0]
+            callback['headers'].append(dict(dbname=name))
+            callback['rows'][0].append(7)
+            with self.assertRaises(ValueError):
+                compare(bad)
+        callbacks[0]['rows'][0].pop()
+        with self.assertRaises(ValueError):
+            compare(self.data)
+
     def test_conflicts(self):
         for key, value, reason in [('id', 12, 'management_key_conflict'), ('Company', 8, 'owner_conflict'),
-                                   ('Supplier', '供应商', 'owner_conflict'), ('Customer', '', 'owner_conflict'),
+                                   ('Supplier', '供应商', 'owner_conflict'), ('Supplier', None, 'owner_conflict'),
+                                   ('Company', '7', 'owner_conflict'), ('Customer', '', 'owner_conflict'),
                                    ('AreaId', 14, 'area_conflict'), ('Address', '另一区 示例路', 'prefix_unverified'),
                                    ('Address', '示例区 另一路', 'detail_conflict')] + [
                                        (name, '变更', 'contact_conflict') for name in ('Receiver','Mobile','Phone','Zip')]:
