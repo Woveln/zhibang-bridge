@@ -239,7 +239,8 @@ impl Config {
             save_user: None,
             save_password: None,
             http_timeout: Duration::from_secs(5),
-            state_dir: PathBuf::from("./var"),
+            state_dir: std::env::temp_dir()
+                .join(format!("zb-test-{:032x}", rand::random::<u128>())),
             scheme_sync_interval: Duration::from_secs(1800),
             scheme_scan_max_id: 50,
             scheme_ids: None,

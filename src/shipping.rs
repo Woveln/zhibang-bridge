@@ -1337,14 +1337,14 @@ pub async fn get_contract_shipping_address(
             "设置 ZB_SAVE_USER / ZB_SAVE_PASSWORD（账号需具备智邦「合同修改」权限）后重启网关",
         ));
     };
-    let pending = upstream.pending_shipping_write(ord);
+    let pending = journal::Slot::pending(cfg, ord);
     let context = fetch_contract_context(upstream, session, ord).await?;
     let shipping_address = snapshot_from_state(&context.address.state)?;
     if let (Some(expected), Some(actual)) = (pending, &shipping_address) {
         if target_matches_desired(&context.address, actual)
-            && preserve::digest(&context, actual).ok().as_ref() == Some(expected.as_ref())
+            && preserve::digest(&context, actual).ok() == Some(expected.digest)
         {
-            upstream.reconcile_shipping_write(ord, &expected);
+            journal::Slot::reconcile(cfg, ord, &expected);
         }
     }
     tracing::info!(
@@ -1404,6 +1404,7 @@ fn verify_contract_has_snapshot_grids(root: &Value) -> ApiResult<()> {
     Ok(())
 }
 
+mod journal;
 mod preserve;
 
 fn build_shipping_form(
@@ -1496,19 +1497,6 @@ fn target_matches_desired(info: &ContractAddressInfo, desired: &ShippingSnapshot
         )
 }
 
-struct ShippingWriteGuard<'a> {
-    upstream: &'a Upstream,
-    ord: u64,
-    // 在 POST 之前置位，直到完整确认才清空。取消 future 也会进入待对账状态。
-    pending: Option<[u8; 32]>,
-}
-
-impl Drop for ShippingWriteGuard<'_> {
-    fn drop(&mut self) {
-        self.upstream.end_shipping_write(self.ord, self.pending);
-    }
-}
-
 fn reply_from_context(ord: u64, context: &ContractContext) -> ApiResult<ContractShippingReply> {
     Ok(ContractShippingReply {
         ord,
@@ -1566,18 +1554,7 @@ pub async fn set_contract_shipping_address(
             "设置 ZB_SAVE_USER / ZB_SAVE_PASSWORD（账号需具备智邦「合同修改」权限）后重启网关",
         ));
     };
-    if !upstream.try_begin_shipping_write(ord) {
-        return Err(conflict(
-            "state_conflict",
-            "同一合同已有收货地址写入正在执行或待对账，拒绝重复写入",
-        )
-        .with_hint("等待写入结束后仅 GET 对账；地址和整单均确认才解除，禁止自动重发"));
-    }
-    let mut write_guard = ShippingWriteGuard {
-        upstream,
-        ord,
-        pending: None,
-    };
+    let slot = journal::Slot::begin(cfg, ord)?;
     let customer_id = request.customer_id;
     let address_id = request.address_id.trim();
     let expected_version = request.expected_address_version.trim();
@@ -1708,10 +1685,16 @@ pub async fn set_contract_shipping_address(
         .await
         .map_err(|err| ApiError::upstream(format!("获取合同写入会话失败，未提交：{err:#}")))?;
 
-    write_guard.pending = Some(
+    let record = slot.prepare(
         preserve::digest(&second_page, &desired)
             .map_err(|_| upstream_err("无法记录整单核对依据，未提交"))?,
-    );
+    )?;
+    let confirm = || {
+        slot.confirm(&record).map_err(|_| {
+            ApiError::upstream_uncertain("已提交并回读匹配，但核销持久化记录失败")
+                .with_hint("仅 GET 对账，检查共享状态目录，禁止重发")
+        })
+    };
     // 写请求只发送一次；响应异常/登录页也不能自动重发，只能回读对账。
     let response = upstream
         .web_post_form_once_with(session, &path, &form)
@@ -1730,7 +1713,7 @@ pub async fn set_contract_shipping_address(
                     readback_confirmed = true,
                     "合同收货地址提交后回读确认"
                 );
-                write_guard.pending = None;
+                confirm()?;
                 return reply_from_context(ord, &context);
             }
             match outcome {
@@ -1772,7 +1755,7 @@ pub async fn set_contract_shipping_address(
                     readback_confirmed = true,
                     "提交异常后回读确认目标快照"
                 );
-                write_guard.pending = None;
+                confirm()?;
                 return reply_from_context(ord, &context);
             }
             if timeout {
@@ -2651,21 +2634,67 @@ mod tests {
             state.save.apply = apply;
             assert_pending_blocks_replays(state, 504, "upstream_timeout").await;
         }
-        let (_, _, upstream) = mock_runtime("http://127.0.0.1:1");
-        assert!(upstream.try_begin_shipping_write(48));
-        drop(ShippingWriteGuard {
-            upstream: &upstream,
-            ord: 48,
-            pending: Some([1; 32]),
-        });
-        let first = upstream.pending_shipping_write(48).unwrap();
-        assert!(!upstream.try_begin_shipping_write(48));
-        upstream.reconcile_shipping_write(48, &first);
-        assert!(upstream.try_begin_shipping_write(48));
-        upstream.end_shipping_write(48, Some([1; 32]));
-        upstream.reconcile_shipping_write(48, &first);
-        assert!(!upstream.try_begin_shipping_write(48));
-        assert!(upstream.try_begin_shipping_write(49));
+        let (cfg, _, _) = mock_runtime("http://127.0.0.1:1");
+        let slot = journal::Slot::begin(&cfg, 48).unwrap();
+        let first = slot.prepare([1; 32]).unwrap();
+        drop(slot);
+        assert!(journal::Slot::begin(&cfg, 48).is_err());
+        journal::Slot::reconcile(&cfg, 48, &first);
+        let slot = journal::Slot::begin(&cfg, 48).unwrap();
+        slot.prepare([1; 32]).unwrap();
+        drop(slot);
+        journal::Slot::reconcile(&cfg, 48, &first);
+        assert!(journal::Slot::begin(&cfg, 48).is_err());
+        assert!(journal::Slot::begin(&cfg, 49).is_ok());
+    }
+
+    #[tokio::test]
+    async fn journal_failures_never_send_a_save() {
+        use std::fs;
+        let mut state = MockState::new(vec![empty_contract_root()]);
+        state.contract_get_delay_ms = 30;
+        let (base, shared) = shipping_mock(state).await;
+        let (cfg, session, upstream) = mock_runtime_with_timeout(&base, 1000);
+        let put = || {
+            set_contract_shipping_address(
+                &cfg,
+                &upstream,
+                Some(&session),
+                48,
+                request_for(7, "row-2", &sample_snapshot_other()),
+            )
+        };
+        fs::write(&cfg.state_dir, b"not a directory").unwrap();
+        expect_error(put().await, 409, "state_conflict");
+        assert!(shared.lock().unwrap().requests.is_empty());
+        fs::remove_file(&cfg.state_dir).unwrap();
+        // 预检已取得锁后制造 create_new 故障，验证持久化发生在唯一 POST 前。
+        let fail_write = async {
+            while shared.lock().unwrap().contract_get_count == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            let lock = fs::read_dir(cfg.state_dir.join("shipping-writes-v1"))
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            let marker = lock.with_extension("pending");
+            fs::write(&marker, b"incomplete").unwrap();
+            marker
+        };
+        let (result, marker) = tokio::join!(
+            put(),
+            tokio::time::timeout(std::time::Duration::from_secs(2), fail_write)
+        );
+        expect_error(result, 409, "state_conflict");
+        let marker = marker.unwrap();
+        assert_eq!(fs::read(&marker).unwrap(), b"incomplete");
+        expect_error(put().await, 409, "state_conflict");
+        fs::write(&marker, [0; 80]).unwrap();
+        expect_error(put().await, 409, "state_conflict");
+        let state = shared.lock().unwrap();
+        assert_eq!((state.requests.len(), state.save_count), (8, 0));
     }
 
     #[tokio::test]

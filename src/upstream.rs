@@ -1,7 +1,6 @@
 //! 与智邦实例通信：Web 页面（逆向接口）与 OpenAPI（转发）。
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -47,11 +46,6 @@ struct LoginFailure {
 
 const LOGIN_FAILURE_COOLDOWN: Duration = Duration::from_secs(3);
 
-enum ShippingWrite {
-    InFlight,
-    Pending(Arc<[u8; 32]>),
-}
-
 pub struct Upstream {
     cfg: Arc<Config>,
     http: reqwest::Client,
@@ -61,8 +55,6 @@ pub struct Upstream {
     /// 锁内还保存最近一次失败，冷却期内让等待者共享同一个错误。
     token_login: Mutex<Option<LoginFailure>>,
     cache: Mutex<TtlCache<ForwardResponse>>,
-    /// 单进程内，未确认的提交与进行中的请求共同占用合同槽位。
-    shipping_writes: StdMutex<HashMap<u64, ShippingWrite>>,
 }
 
 impl Upstream {
@@ -74,7 +66,6 @@ impl Upstream {
             token: Mutex::new(None),
             token_login: Mutex::new(None),
             cache: Mutex::new(TtlCache::new(256)),
-            shipping_writes: StdMutex::new(HashMap::new()),
         }
     }
 
@@ -177,45 +168,6 @@ impl Upstream {
             return Ok(page);
         }
         Err(last_error.unwrap_or_else(|| anyhow!("请求 {url} 失败")))
-    }
-
-    fn shipping_writes(&self) -> std::sync::MutexGuard<'_, HashMap<u64, ShippingWrite>> {
-        self.shipping_writes
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-    }
-
-    pub(crate) fn try_begin_shipping_write(&self, ord: u64) -> bool {
-        if let std::collections::hash_map::Entry::Vacant(slot) = self.shipping_writes().entry(ord) {
-            slot.insert(ShippingWrite::InFlight);
-            return true;
-        }
-        false
-    }
-
-    pub(crate) fn end_shipping_write(&self, ord: u64, pending: Option<[u8; 32]>) {
-        let mut writes = self.shipping_writes();
-        if let Some(digest) = pending {
-            writes.insert(ord, ShippingWrite::Pending(Arc::new(digest)));
-        } else {
-            writes.remove(&ord);
-        }
-    }
-
-    pub(crate) fn pending_shipping_write(&self, ord: u64) -> Option<Arc<[u8; 32]>> {
-        match self.shipping_writes().get(&ord) {
-            Some(ShippingWrite::Pending(expected)) => Some(expected.clone()),
-            _ => None,
-        }
-    }
-
-    /// GET 只能解除读取前看到的那次提交，不能清除后来的同值提交。
-    pub(crate) fn reconcile_shipping_write(&self, ord: u64, expected: &Arc<[u8; 32]>) {
-        let mut writes = self.shipping_writes();
-        if matches!(writes.get(&ord), Some(ShippingWrite::Pending(current)) if Arc::ptr_eq(current, expected))
-        {
-            writes.remove(&ord);
-        }
     }
 
     async fn web_get_session(

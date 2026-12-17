@@ -144,6 +144,7 @@ class LoopbackState:
             ],
         }
         self.contracts = {}
+        self.release_slow_save = threading.Event()
         self.next_ord = 49
         self.next_line_id = 64
         self.save_mode = None
@@ -544,8 +545,10 @@ class LoopbackHandler(BaseHTTPRequestHandler):
                         contract["address_rows"] = [cells[: len(CONTRACT_ADDRESS_COLUMNS)]]
                 self.state.next_timestamp(contract)
 
-        if should_sleep:
-            time.sleep(1.2 if mode in ("timeout_no_apply", "timeout_apply") else 0.4)
+        if mode == 'slow_apply':
+            self.state.release_slow_save.wait(timeout=4)
+        elif should_sleep:
+            time.sleep(1.2)
 
         if mode == "rejected":
             self._send(
@@ -790,22 +793,31 @@ class LoopbackRuntime:
                 "RUST_LOG": "warn",
             }
         )
-        self.proc = subprocess.Popen(
-            [bridge_bin, "--shipping-simulator"],
-            env=env,
+        self.env = env
+        self.children = []
+        self.proc, self.health = self.start_bridge(self.bridge_port)
+
+    def start_bridge(self, port):
+        bind = '127.0.0.1:%s' % port
+        proc = subprocess.Popen(
+            [self.bridge_bin, '--shipping-simulator'],
+            env=dict(self.env, ZB_BIND=bind),
             stdout=self.log_file,
             stderr=subprocess.STDOUT,
         )
-        self.health = wait_gateway(self.proc, self.bridge_url, self.log_path)
+        self.children.append(proc)
+        return proc, wait_gateway(proc, 'http://' + bind, self.log_path)
 
     def close(self):
-        if getattr(self, "proc", None) is not None and self.proc.poll() is None:
-            self.proc.terminate()
+        for proc in self.children:
+            if proc.poll() is not None:
+                continue
+            proc.terminate()
             try:
-                self.proc.wait(timeout=5)
+                proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
-                self.proc.kill()
-                self.proc.wait(timeout=5)
+                proc.kill()
+                proc.wait(timeout=5)
         if getattr(self, "httpd", None) is not None:
             self.httpd.shutdown()
             self.httpd.server_close()
@@ -1272,7 +1284,43 @@ def run_self_test(bridge_bin):
             assert_true(before == state.counters and state.save_count_for(ord_timeout_fail) == 1,
                         '待对账 PUT 不得产生出站请求')
 
-            step("同进程同合同并发写：后到请求 409 state_conflict，零额外提交")
+            step('同目录重启后未生效保存仍阻止重发，完整对账才可恢复幂等')
+            runtime.proc.kill()
+            runtime.proc.wait(timeout=5)
+            runtime.proc, runtime.health = runtime.start_bridge(runtime.bridge_port)
+            path = '/v1/contracts/%s/shipping-address' % ord_timeout_fail
+            before = dict(state.counters)
+            status, body = client.get(path)
+            assert_ok_status(status, body, 200, '重启后对账')
+            assert_true(body['shipping_address'] is None and state.counters['contract_get'] == before['contract_get'] + 1
+                        and state.counters['web_login'] == before['web_login'] + 1,
+                        '重启后未应用的地址应为空，冷会话登录一次再读取详情')
+            before = dict(state.counters)
+            expect_error(*client.put(path, set_payload(7, addr2)), 409, 'state_conflict')
+            assert_true(before == state.counters and state.save_count_for(ord_timeout_fail) == 1,
+                        '重启后待对账 PUT 不得出站')
+            with state.lock:
+                contract = state.contracts[ord_timeout_fail]
+                contract['address_rows'] = [list(state.contracts[ord_timeout_ok]['address_rows'][0])]
+                original = contract['remark']
+                contract['remark'] = '独立变化'
+            status, body = client.get(path)
+            assert_true(status == 200 and five_fields(body['shipping_address']) == desired2, '迟到五项')
+            before = dict(state.counters)
+            expect_error(*client.put(path, set_payload(7, addr2)), 409, 'state_conflict')
+            assert_true(before == state.counters, '非地址差异不能解锁')
+            with state.lock:
+                contract['remark'] = original
+            assert_ok_status(*client.get(path), 200, '完整回读')
+            before = dict(state.counters)
+            assert_ok_status(*client.put(path, set_payload(7, addr2)), 200, '重启后确认幂等')
+            assert_true(all(state.counters[k] - before[k] == 1 for k in ('contract_get', 'list_get', 'list_post'))
+                        and state.save_count_for(ord_timeout_fail) == 1, '恢复只需三次业务读取')
+
+            step('同进程及同目录双进程同合同并发写均拒绝，零额外出站')
+            peer_port = pick_free_port()
+            runtime.start_bridge(peer_port)
+            peer = Client('http://127.0.0.1:%s' % peer_port)
             ord_concurrent = create_and_receipt(client, state, "LOOP-CONCURRENT")
             with state.lock:
                 state.save_mode = "slow_apply"
@@ -1289,11 +1337,14 @@ def run_self_test(bridge_bin):
             deadline = time.monotonic() + 4
             while not state.save_count_for(ord_concurrent) and time.monotonic() < deadline:
                 time.sleep(0.005)
-            status, body = client.put(
-                "/v1/contracts/%s/shipping-address" % ord_concurrent,
-                set_payload(7, addr2),
-            )
-            expect_error(status, body, 409, "state_conflict")
+            before = dict(state.counters)
+            for contender in (peer, client):
+                status, body = contender.put(
+                    '/v1/contracts/%s/shipping-address' % ord_concurrent, set_payload(7, addr2)
+                )
+                expect_error(status, body, 409, 'state_conflict')
+                assert_true(before == state.counters, '并发被拒请求不可访问上游')
+            state.release_slow_save.set()
             worker.join(timeout=5)
             assert_true(not worker.is_alive(), "首个并发请求未结束")
             status, body = first_result["value"]

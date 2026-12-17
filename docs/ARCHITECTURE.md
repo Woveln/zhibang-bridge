@@ -34,7 +34,7 @@
 | `upstream.rs` | 所有对智邦的出站请求 | Web 页面读取、OpenAPI 转发、移动端转发、TTL 缓存 |
 | `schemes.rs` | 方案页解析、镜像、取价、定时同步 | 解析按列名不按下标；同步失败不覆盖旧镜像 |
 | `fields.rs` | 合同添加页字段下拉选项 | 只读 `view=Add`、绝不读 `view=Modify`；整页缓存 + 单飞 + `stale` 回退；递归按 `dbname` 查找 |
-| `shipping.rs` | 客户多收货地址与合同收货地址读取/设置契约 | 真实进程硬禁用；隔离模拟器 + 合成假上游验证；按 `ord` 进程内在途保护仅覆盖单进程，不替代上游锁；写请求单次不重发，提交后只回读对账 |
+| `shipping.rs` | 客户多收货地址与合同收货地址读取/设置契约 | 真实进程硬禁用；隔离模拟器 + 合成假上游验证；`shipping/journal.rs` 通过同机共享目录锁及持久化待对账记录协调进程，不替代上游锁；写请求单次不重发，提交后只回读对账 |
 | `cache.rs` | 极简 TTL 缓存 | 容量上限 256，惰性淘汰 |
 | `routes.rs` | HTTP 路由、鉴权中间件、错误映射 | 响应信封在这里统一；鉴权有路径白名单（仅 `/healthz` 豁免）；转发前做网关身份预检 |
 | `error.rs` | 统一错误类型 | `ApiError{status,code,message,hint}` |
@@ -166,10 +166,10 @@ GET  /v1/contracts/{ord}/shipping-address
   └─ GET ContractDetails.ashx?ord=... → 解析 Company/SpStatus/addresslist（真实页 lockwatch 未验，禁用）
 
 PUT  /v1/contracts/{ord}/shipping-address
-  ├─ 按 ord 获取进程内在途标记（覆盖整个读改写回读窗口；第二个并发请求 409 state_conflict，0 出站）
+  ├─ 按上游 origin 和 ord 获取独占文件锁并检查待对账记录（覆盖整个读改写回读窗口；第二个并发请求 409 state_conflict，0 出站）
   ├─ 来源列表重读并校验 address_id + expected_address_version（不符 409 address_changed）
-  ├─ 合同 Modify 读 → 再次复读 → 最终来源复查 → 单次 POST 保存（不因登录页重发）
-  ├─ 提交后回读 ContractDetails，五项全等且客户一致才 200
+  ├─ 合同 Modify 读 → 再次复读 → 最终来源复查 → 持久化核对摘要与代号 → 单次 POST 保存（不因登录页重发）
+  ├─ 提交后回读 ContractDetails，客户、地址和整单基线均匹配才核销同代记录并返回 200
   └─ 结果不明/超时/拒绝/重复/回读不符按契约返回并提示先 GET 对账，不盲重发
 ```
 
