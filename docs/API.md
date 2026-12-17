@@ -679,6 +679,27 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
 - 快照不含 `address_id`/`address_version`；不猜未持久化的 ID。
 - 合同不存在返回 404。配置缺失返回 500 config_error。ContractDetails.ashx 可能加锁，需在授权窗口确认释放行为。
 
+#### PUT /v1/contracts/{ord}/shipping-address/manual
+
+普通构建按经办人选址保存。`GET /v1/contracts/capabilities` 要求 `shipping.list/read/manual_write` 均为 true。`write_guard=none`，最后一次读取到提交之间的并发保护依赖智邦。健康检查 `features.shipping_addresses.manual_write_enabled` 表示配置可用。
+
+经办人在开单时选一次，销售端冻结客户、地址键和版本。合同归属确认并完成明细补写后，GET 当前合同地址，获取 `address_revision` 和 `contract_version`。空址用 false。已有地址由经办人看过当前值后明确换址才传 true。留空跳过调用。含地区的地址版本绑定地区和备注，升级后需刷新旧缓存。
+
+```json
+{
+  "expected_address_revision": "来自合同GET",
+  "replace_existing": false,
+  "selection": {
+    "customer_id": 7,
+    "address_id": "来自客户列表",
+    "expected_address_version": "来自列表address_version",
+    "expected_contract_version": "来自合同GET"
+  }
+}
+```
+
+200 返回与 GET 同结构，含版本、地址修订及五项快照。409 查看错误码并重新读取。结果不明或 502/504 时仅 GET 对账，保留待核记录，禁止自动重发。正式页面保存回执目前要求 HTTP 200 和正文 `保存成功`，并要求独立读取匹配地址引用、地区、五项、备注及其他业务字段。
+
 #### PUT /v1/contracts/{ord}/shipping-address
 
 隔离版请求体必须且只能包含以下四字段。先从核验通过的详情 `Data.contract_version` 冻结整单版本，确认地址 GET 的客户、主键和版本均相同。不得以较新的 GET 版本替代已核版本。整单改回原值也要换版。

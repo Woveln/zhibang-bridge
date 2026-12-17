@@ -29,3 +29,9 @@ GET /v1/customers/7/shipping-addresses 取第一行，GET /v1/contracts/48/shipp
 本批无库迁移。合同读取默认关闭，启用条件见 API.md。全局鉴权涉及既有客户端，先核对调用方。详情页锁与释放行为需现场窗口核实。回退关闭合同读取并恢复原镜像和配置，保留状态目录和待核记录。
 
 三列引用表单 addressId、receiver、Areaid 仅在本地合成上游验证。正式写入等待条件保存或排他锁证据、真实成功回执、地址来源绑定和跨渠道回读。两次页面读取之间可检测变化，最终读取至保存之间仍需上游保护。超时后匹配同文地址保留待核。
+
+### 默认构建经办人选址
+
+执行 `cargo build --locked` 后运行 `python3 -B tools/shipping-loopback/manual_address.py target/debug/zhibang-bridge`。追加 `--serve` 在本机启动合成环境，首行 JSON 提供临时连接参数，客户 7 有两个地址，合同 48 初始空址。详见 API.md 的 `/shipping-address/manual`。
+
+现场候选要求 Web 查询和保存账号、全局 `ZB_ACCESS_TOKEN`、共享持久 `ZB_STATE_DIR`，以及 `ZB_SHIPPING_ADDRESSES_ENABLED=1`、`ZB_SHIPPING_CONTRACT_ENABLED=1`、`ZB_SHIPPING_MANUAL_ENABLED=1`。全局鉴权需同步所有调用方。联验核实修改页时间戳、三列引用保存、独立详情五项和整单字段、页面锁释放及成功回执。回退先暂停写入并核对待处理记录，关闭手动开关并保留状态目录。

@@ -90,6 +90,7 @@ pub struct ContractShippingReply {
     pub ord: u64,
     pub customer_id: u64,
     pub shipping_address: Option<ShippingSnapshot>,
+    pub address_revision: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -918,9 +919,18 @@ async fn fetch_customer_address_rows(
     Ok(rows)
 }
 
+fn reference_version(version: &str, area: &str, remark: Option<&str>) -> String {
+    let reference = json!([version, area, remark]);
+    format!("v1_{}", hash_b64(reference.to_string().as_bytes()))
+}
+
 fn address_from_row(customer_id: u64, row: &AddressRow) -> ShippingAddress {
     let address_id = make_address_id(customer_id, &row.raw_id);
     let address_version = make_address_version(customer_id, &address_id, &row.snapshot, None);
+    let address_version = match &row.area_id {
+        Some(area) => reference_version(&address_version, area, row.remark.as_deref()),
+        None => address_version,
+    };
     ShippingAddress {
         address_id,
         address_version,
@@ -1364,6 +1374,60 @@ fn snapshot_from_state(state: &TargetAddressState) -> ApiResult<Option<ShippingS
     }
 }
 
+fn address_revision(ord: u64, context: &ContractContext) -> String {
+    let rows: Vec<_> = context
+        .address
+        .rows
+        .iter()
+        .map(|row| {
+            (
+                &row.address_key,
+                &row.area_key,
+                &row.snapshot,
+                &row.remark,
+                row.unknown_nonempty,
+            )
+        })
+        .collect();
+    let data = json!([ord, context.customer_id, context.page.savetimestamp, rows]);
+    hash_b64(data.to_string().as_bytes())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManualAddress {
+    selection: SetShippingRequest,
+    expected_address_revision: String,
+    replace_existing: bool,
+}
+
+pub async fn manual_address(
+    cfg: &Config,
+    upstream: &Upstream,
+    session: Option<&Arc<SessionManager>>,
+    ord: u64,
+    request: ManualAddress,
+) -> ApiResult<ContractShippingReply> {
+    if !cfg.manual_shipping_available() {
+        return Err(ApiError::config("手动改址未启用"));
+    }
+    validate_ord(ord)?;
+    validate_set_request(&request.selection)?;
+    if request.expected_address_revision.trim().is_empty() {
+        return Err(ApiError::bad("缺少原地址版本"));
+    }
+    let session = session.ok_or_else(|| ApiError::config("未配置合同账号"))?;
+    save_address(
+        cfg,
+        upstream,
+        session,
+        ord,
+        request.selection,
+        Some((request.expected_address_revision, request.replace_existing)),
+    )
+    .await
+}
+
 pub async fn get_contract_shipping_address(
     cfg: &Config,
     upstream: &Upstream,
@@ -1410,6 +1474,7 @@ pub async fn get_contract_shipping_address(
         "读取合同收货地址"
     );
     Ok(ContractShippingReply {
+        address_revision: address_revision(ord, &context),
         contract_version: context.page.savetimestamp.clone(),
         ord,
         customer_id: context.customer_id,
@@ -1588,6 +1653,7 @@ fn target_matches_source(info: &ContractAddressInfo, source: &ShippingSource) ->
 
 fn reply_from_context(ord: u64, context: &ContractContext) -> ApiResult<ContractShippingReply> {
     Ok(ContractShippingReply {
+        address_revision: address_revision(ord, context),
         contract_version: context.page.savetimestamp.clone(),
         ord,
         customer_id: context.customer_id,
@@ -1660,6 +1726,17 @@ async fn set_verified_address(
     ord: u64,
     request: SetShippingRequest,
 ) -> ApiResult<ContractShippingReply> {
+    save_address(cfg, upstream, session, ord, request, None).await
+}
+
+async fn save_address(
+    cfg: &Config,
+    upstream: &Upstream,
+    session: &Arc<SessionManager>,
+    ord: u64,
+    request: SetShippingRequest,
+    confirmation: Option<(String, bool)>,
+) -> ApiResult<ContractShippingReply> {
     let formal = !cfg.shipping_simulator();
     let slot = journal::Slot::begin(cfg, ord)?;
     if request.expected_contract_version.trim().is_empty() {
@@ -1706,6 +1783,25 @@ async fn set_verified_address(
         ));
     }
 
+    let replacing = if let Some((revision, replace)) = &confirmation {
+        if *revision != address_revision(ord, &first_page) {
+            return Err(conflict("state_conflict", "原地址已变化，请重新确认"));
+        }
+        if *replace
+            && !matches!(
+                &first_page.address.state,
+                TargetAddressState::Occupied {
+                    unknown_extra: false,
+                    ..
+                }
+            )
+        {
+            return Err(conflict("address_conflict", "原地址无法安全替换"));
+        }
+        *replace
+    } else {
+        false
+    };
     // 目标已一致（含无备注、无未知列内容）：幂等成功、零提交。
     let first_matches = if formal {
         target_matches_source(&first_page.address, &source)
@@ -1724,6 +1820,10 @@ async fn set_verified_address(
     }
 
     match &first_page.address.state {
+        TargetAddressState::Occupied {
+            unknown_extra: false,
+            ..
+        } if replacing => {}
         TargetAddressState::Occupied { .. } => {
             return Err(conflict(
                 "address_conflict",
@@ -1769,6 +1869,11 @@ async fn set_verified_address(
     if second_page.page.savetimestamp != expected_contract_version {
         return Err(conflict("state_conflict", "合同版本已变化"));
     }
+    if confirmation.is_some()
+        && address_revision(ord, &second_page) != address_revision(ord, &first_page)
+    {
+        return Err(conflict("state_conflict", "提交前原地址已变化"));
+    }
     let second_matches = if formal {
         target_matches_source(&second_page.address, &source)
     } else {
@@ -1781,6 +1886,10 @@ async fn set_verified_address(
         return reply_from_context(ord, &second_page);
     }
     match &second_page.address.state {
+        TargetAddressState::Occupied {
+            unknown_extra: false,
+            ..
+        } if replacing => {}
         TargetAddressState::Occupied { .. } => {
             return Err(conflict(
                 "address_conflict",
@@ -3402,6 +3511,8 @@ mod tests {
                 row.as_array_mut().unwrap().push(json!("88"));
             }
             let mut request = request_for(7, "102", &sample_snapshot_other());
+            request.expected_address_version =
+                reference_version(&request.expected_address_version, "88", None);
             if mode == "changed" {
                 request.expected_contract_version = "OLD".into();
             }

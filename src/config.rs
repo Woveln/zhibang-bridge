@@ -42,6 +42,7 @@ pub struct Config {
     pub shipping_addresses_enabled: bool,
     /// 正式合同收货地址读取开关；与客户地址列表分开关，默认关闭。
     pub shipping_contract_enabled: bool,
+    pub shipping_manual_enabled: bool,
     /// 只读 OpenAPI 对账，与 Web 列表和写入能力独立。
     pub shipping_observation_enabled: bool,
     pub detail_submissions_enabled: bool,
@@ -191,6 +192,7 @@ impl Config {
             field_options_ttl: seconds("ZB_FIELD_OPTIONS_TTL_SECONDS", 300),
             logistics_ttl: seconds("ZB_LOGISTICS_TTL_SECONDS", 300),
             shipping_addresses_enabled: flag("ZB_SHIPPING_ADDRESSES_ENABLED"),
+            shipping_manual_enabled: flag("ZB_SHIPPING_MANUAL_ENABLED"),
             shipping_contract_enabled: flag("ZB_SHIPPING_CONTRACT_ENABLED"),
             shipping_observation_enabled: flag("ZB_SHIPPING_OBSERVATION_ENABLED"),
             detail_submissions_enabled: flag("ZB_DETAIL_SUBMISSIONS_ENABLED"),
@@ -277,6 +279,12 @@ impl Config {
             && self.shipping_simulator
     }
 
+    pub fn manual_shipping_available(&self) -> bool {
+        !self.shipping_simulator
+            && self.shipping_manual_enabled
+            && self.shipping_contract_read_enabled()
+    }
+
     pub fn shipping_simulator(&self) -> bool {
         self.shipping_simulator
     }
@@ -318,6 +326,7 @@ impl Config {
             field_options_ttl: Duration::from_secs(300),
             logistics_ttl: Duration::from_secs(300),
             shipping_addresses_enabled: false,
+            shipping_manual_enabled: false,
             shipping_contract_enabled: false,
             shipping_observation_enabled: false,
             detail_submissions_enabled: false,
