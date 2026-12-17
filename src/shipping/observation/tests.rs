@@ -18,7 +18,7 @@ fn observe(doc: &Value, baseline: Option<&str>) -> Result<Value> {
         expected_non_address_digest: baseline.map(str::to_owned),
         expected_contract_version: None,
     };
-    parse(&serde_json::to_vec(doc)?, 48, &request, true)
+    parse(&serde_json::to_vec(doc)?, 48, &request, baseline.is_none())
 }
 
 #[test]

@@ -246,6 +246,12 @@ pub(crate) fn parse(bytes: &[u8], ord: u64, request: &Request, simulator: bool) 
     } else {
         data.get("contract_version").cloned()
     };
+    ensure!(
+        !simulator
+            || request.expected_non_address_digest.is_none()
+            || request.expected_contract_version.is_some(),
+        "缺少核对版本"
+    );
     if let Some(expected) = &request.expected_contract_version {
         ensure!(
             !expected.trim().is_empty()

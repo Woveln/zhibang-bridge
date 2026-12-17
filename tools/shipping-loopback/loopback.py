@@ -551,6 +551,9 @@ class LoopbackHandler(BaseHTTPRequestHandler):
                 self._send_json(404, {"Msg": "contract not found"})
                 return
             root = contract_page_root(contract)
+            if contract.pop('change_after_read', False):
+                contract['address_rows'] = [['0', *self.state.addresses[7][1][1:6], '', '0']]
+                self.state.next_timestamp(contract)
         html = "<html><script>window.PageInitParams[0]=%s;</script></html>" % json.dumps(
             root, ensure_ascii=False
         )
@@ -1169,7 +1172,7 @@ def run_self_test(bridge_bin):
             expect_error(*client.post(obs_path, dict(observe, approver_id=7)), 400, 'bad_request')
             with state.lock:
                 state.contracts[48]['observation_fixture'] = {
-                    'Htid': 'LOOPBACK-48', 'SpStatus': '待审批', 'CurSp': '样例审核员', 'FkDays': '0',
+                    'Htid': 'LOOPBACK-48', 'SpStatus': '待审批', 'CurSp': '样例审核员', 'FkDays': '0', 'contract_version': 'fixture',
                     'contractlist': [{'sysIcusIInheritIdIidI4023': '模拟物流'}],
                     'addresslist': [{'addressId': '731', 'receiver': '示例', 'mobile': '001', 'phone': '002',
                                      'AllAddress': '样例路', 'zip': '000000', 'DeliveryRemark': '样例', 'Areaid': '33'}]}
@@ -1179,12 +1182,14 @@ def run_self_test(bridge_bin):
                 assert_true(doc['shipping_address']['source_key'] == '731' and doc['approval_status'] == '待审批'
                             and not doc['ownership_verified'] and not doc['write_allowed'], '归属或审批误报')
                 observe['expected_non_address_digest'] = doc['non_address_digest']
+                expect_error(*client.post(obs_path, observe), 502, 'upstream_error')
+                observe['expected_contract_version'] = 'fixture'
                 with state.lock:
                     state.contracts[48]['observation_fixture']['FkDays'] = 0
                 status, doc = client.post(obs_path, observe)
                 assert_true(status == 200 and doc['non_address_matches'] is False, '漏报账期类型变化')
                 expect_error(*client.post(obs_path, {'expected_number': 'OTHER'}), 502, 'upstream_error')
-                assert_true(state.counters['contract_detail'] == before['contract_detail'] + 3 and
+                assert_true(state.counters['contract_detail'] == before['contract_detail'] + 4 and
                             all(state.counters[k] == before[k] for k in before if k not in ('api_login','contract_detail')),
                             '只读核对访问了无关上游')
             finally:
@@ -1472,7 +1477,7 @@ def run_self_test(bridge_bin):
             assert_true(before == state.counters and state.save_count_for(ord_timeout_fail) == 1,
                         '待对账 PUT 不得产生出站请求')
 
-            step('同目录重启后未生效保存仍阻止重发，完整对账才可恢复幂等')
+            step('同目录重启后未生效保存仍阻止重发，缺提交版本不能恢复幂等')
             runtime.proc.kill()
             runtime.proc.wait(timeout=5)
             runtime.proc, runtime.health = runtime.start_bridge(runtime.bridge_port)
@@ -1501,9 +1506,8 @@ def run_self_test(bridge_bin):
                 contract['remark'] = original
             assert_ok_status(*client.get(path), 200, '完整回读')
             before = dict(state.counters)
-            assert_ok_status(*client.put(path, set_payload(7, addr2)), 200, '重启后确认幂等')
-            assert_true(all(state.counters[k] - before[k] == 1 for k in ('contract_get', 'list_get', 'list_post'))
-                        and state.save_count_for(ord_timeout_fail) == 1, '恢复只需三次业务读取')
+            expect_error(*client.put(path, set_payload(7, addr2)), 409, 'state_conflict')
+            assert before == state.counters and state.save_count_for(ord_timeout_fail) == 1
 
             step('同进程及同目录双进程同合同并发写均拒绝，零额外出站')
             peer_port = pick_free_port()
@@ -1570,6 +1574,31 @@ def run_self_test(bridge_bin):
                     state.addresses[7][1][1] = '李四'
                     assert state.save_count_for(target) == 1
                     assert ('address_row_id' in state.contracts[target]) == (mode == 'race_after')
+
+            step('异版回读不能解锁，同目录重启后双进程均零新增出站')
+            runtime.proc.kill()
+            runtime.proc.wait(timeout=5)
+            runtime.proc, runtime.health = runtime.start_bridge(runtime.bridge_port)
+            for reader in (client, peer):
+                assert_ok_status(*reader.get(path), 200, '异版回读')
+            with state.lock:
+                contract = state.contracts[target]
+                contract['address_rows'] = [blank_contract_address()]
+                revision = state.next_timestamp(contract)
+            before = dict(state.counters)
+            for writer in (client, peer):
+                payload = dict(set_payload(7, addr2), expected_contract_version=revision)
+                expect_error(*writer.request('PUT', path, payload), 409, 'state_conflict')
+            assert before == state.counters and state.save_count_for(target) == 1
+
+            step('复读时同址换版不得幂等成功')
+            target = create_and_receipt(client, state, 'LOOP-SAME-CHANGED')
+            path = f'/v1/contracts/{target}/shipping-address'
+            payload = dict(set_payload(7, addr2), expected_contract_version=client.versions[target])
+            with state.lock:
+                state.contracts[target]['change_after_read'] = True
+            expect_error(*client.request('PUT', path, payload), 409, 'state_conflict')
+            assert state.save_count_for(target) == 0
 
             step('同版详情、空址、提交及双读回')
             target = create_and_receipt(client, state, 'LOOP-SAME')
