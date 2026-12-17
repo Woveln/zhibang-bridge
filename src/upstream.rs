@@ -251,7 +251,8 @@ impl Upstream {
         let mut last_error = None;
         let read = method == Method::GET
             || method == Method::HEAD
-            || (method == Method::POST && path_and_query == "/webapi/v3/sales/contract/detail");
+            || (method == Method::POST
+                && path_and_query.split('?').next() == Some("/webapi/v3/sales/contract/detail"));
         let attempts = if read && caller_token.is_none() { 2 } else { 1 };
         let single_send;
         let client = if method == Method::GET || method == Method::HEAD {
@@ -699,7 +700,13 @@ mod tests {
         for caller in [None, Some("caller".to_owned()), None, None] {
             let expected = if caller.is_some() { 400 } else { 200 };
             let result = upstream
-                .openapi(Method::POST, path, None, None, caller)
+                .openapi(
+                    Method::POST,
+                    &format!("{path}?view=full"),
+                    None,
+                    None,
+                    caller,
+                )
                 .await
                 .unwrap();
             assert_eq!(
