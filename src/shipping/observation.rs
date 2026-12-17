@@ -157,7 +157,26 @@ impl<'de> Deserialize<'de> for UniqueKeys {
 pub(crate) fn parse(bytes: &[u8], ord: u64, request: &Request, simulator: bool) -> Result<Value> {
     serde_json::from_slice::<UniqueKeys>(bytes)?;
     let mut envelope: Value = serde_json::from_slice(bytes).context("详情非 JSON")?;
-    ensure!(envelope["Code"].as_u64() == Some(200), "详情未成功");
+    let fields = envelope.as_object().context("详情信封不是对象")?;
+    ensure!(
+        fields
+            .keys()
+            .all(|name| matches!(name.as_str(), "Code" | "Data" | "Msg"))
+            && envelope["Code"].as_u64() == Some(200)
+            && fields.get("Msg").is_none_or(|msg| matches!(
+                msg.as_str(),
+                Some(
+                    "" | "OK"
+                        | "成功"
+                        | "操作成功"
+                        | "查询成功"
+                        | "获取成功"
+                        | "success"
+                        | "Success"
+                )
+            )),
+        "详情信封异常或未成功"
+    );
     let data = envelope["Data"].as_object_mut().context("缺少 Data")?;
     let number = data
         .get("Htid")

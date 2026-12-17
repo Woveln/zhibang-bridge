@@ -22,6 +22,38 @@ fn observe(doc: &Value, baseline: Option<&str>) -> Result<Value> {
 }
 
 #[test]
+fn error_envelopes_never_produce_a_digest_or_match() {
+    let mut request: Request =
+        serde_json::from_value(json!({"expected_number":"SAMPLE-A"})).unwrap();
+    let mut doc = native();
+    doc["Msg"] = json!("OK");
+    let baseline = parse(doc.to_string().as_bytes(), 48, &request, false).unwrap();
+    for digest in [
+        None,
+        Some(baseline["non_address_digest"].as_str().unwrap().to_owned()),
+    ] {
+        request.expected_non_address_digest = digest;
+        assert!(parse(doc.to_string().as_bytes(), 48, &request, false).is_ok());
+        for (key, value) in [
+            ("SystemErrorSign", json!(true)),
+            ("Msg", json!("无权限")),
+            ("Msg", json!({"error":true})),
+            ("Msg", json!(null)),
+            ("Msg", json!(false)),
+            ("msg", json!("失败")),
+            ("Code ", json!(400)),
+            ("data", json!({})),
+            ("success", json!(false)),
+            ("Error", json!("失败")),
+        ] {
+            let mut bad = doc.clone();
+            bad[key] = value;
+            assert!(parse(bad.to_string().as_bytes(), 48, &request, false).is_err());
+        }
+    }
+}
+
+#[test]
 fn raw_detail_rejects_duplicate_keys_and_retains_decimal_precision() {
     let request = Request {
         expected_number: "SAMPLE-A".into(),

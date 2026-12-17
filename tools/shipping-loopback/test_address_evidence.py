@@ -14,6 +14,15 @@ class EvidenceTest(unittest.TestCase):
                          management=[dict(self.target, id=12), self.target])
 
     def test_contradictory_owner(self):
+        for alias in ('CompanyId', 'CustomerId', ' customerID '):
+            self.target[alias] = 7
+            self.assertEqual(compare(self.data), 'owner_conflict')
+            del self.target[alias]
+        self.source['CustomerId'] = '7'
+        self.assertEqual(compare(self.data), 'fields_match_only')
+        self.source['CompanyId'] = 7
+        self.assertEqual(compare(self.data), 'owner_conflict')
+        del self.source['CompanyId'], self.source['CustomerId']
         for row in (self.source, self.target):
             row['CompanyId'] = 8
             self.assertEqual(compare(self.data), 'owner_conflict')

@@ -4,7 +4,7 @@ import sys
 
 
 def positive(value):
-    return type(value) is int and value > 0
+    return type(value) is int and 0 < value < 2**64
 
 
 def text(value):
@@ -80,10 +80,11 @@ def compare(data):
             for row in (source, target):
                 if not valid_status(row):
                     return 'invalid_evidence'
-                for name, value in row.items():
-                    if name.strip().casefold() in ('company', 'companyid', 'customerid'):
-                        if not positive(value) or value != customer:
-                            return 'owner_conflict'
+                owners = [value for name, value in row.items()
+                          if name.strip().casefold() in ('company', 'companyid', 'customerid')]
+                if len(owners) > 1 or (owners and not (
+                        (positive(owners[0]) and owners[0] == customer) or owners[0] == str(customer))):
+                    return 'owner_conflict'
             if (not positive(target['Company']) or target['Company'] != customer
                     or not text(target['Customer']) or target['Supplier'] != ''):
                 return 'owner_conflict'

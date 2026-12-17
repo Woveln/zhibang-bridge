@@ -757,8 +757,11 @@ fn parse_address_rows(
             Value::Number(key) if key.is_u64() => key.to_string(),
             _ => bail!("{position} 缺少行主键 id 或格式不符"),
         };
-        if raw_id == "0" {
-            bail!("{position} 行主键 id 为 0（空行哨兵），不能当作真实收货地址");
+        if !raw_id
+            .parse::<u64>()
+            .is_ok_and(|id| id > 0 && id.to_string() == raw_id)
+        {
+            bail!("{position} 行主键 id 不是规范正整数");
         }
         let snapshot = ShippingSnapshot {
             recipient: cell_optional(cell_at(cells, columns.recipient, &position, "收货人")?)
@@ -787,7 +790,9 @@ fn check_list_owner(value: &Value, columns: &AddressColumns, customer_id: u64) -
         .iter()
         .enumerate()
         .filter(|(_, (name, _))| {
-            name.eq_ignore_ascii_case("Company") || name.eq_ignore_ascii_case("CompanyId")
+            ["Company", "CompanyId", "CustomerId"]
+                .iter()
+                .any(|key| name.eq_ignore_ascii_case(key))
         });
     let Some((index, _)) = owners.next() else {
         return Ok(());
@@ -2573,7 +2578,7 @@ mod tests {
             let (result, shared) = run_set(
                 MockState::new(vec![root]),
                 48,
-                request_for(7, "row-1", &sample_snapshot()),
+                request_for(7, "101", &sample_snapshot()),
             )
             .await;
             expect_error(result, 502, "upstream_error");
@@ -2585,7 +2590,7 @@ mod tests {
         let (result, shared) = run_set(
             MockState::new(vec![empty_contract_root(), short]),
             48,
-            request_for(7, "row-1", &sample_snapshot()),
+            request_for(7, "101", &sample_snapshot()),
         )
         .await;
         expect_error(result, 502, "upstream_error");
@@ -2628,7 +2633,7 @@ mod tests {
             &upstream,
             Some(&session),
             48,
-            request_for(7, "row-2", &sample_snapshot_other()),
+            request_for(7, "102", &sample_snapshot_other()),
         )
         .await;
         expect_error(result, 409, "address_conflict");
@@ -2643,7 +2648,7 @@ mod tests {
         let mut state = MockState::new(vec![empty_contract_root(), empty_contract_root(), after]);
         state.save.apply = false;
         let (result, shared) =
-            run_set(state, 48, request_for(7, "row-2", &sample_snapshot_other())).await;
+            run_set(state, 48, request_for(7, "102", &sample_snapshot_other())).await;
         expect_error(result, 502, "readback_mismatch");
         assert_eq!(shared.lock().unwrap().save_count, 1);
     }
@@ -2700,7 +2705,7 @@ mod tests {
         let (cfg, session, upstream) = mock_runtime(&base);
         let put =
             |request| set_contract_shipping_address(&cfg, &upstream, Some(&session), 48, request);
-        let request = request_for(7, "row-2", &sample_snapshot_other());
+        let request = request_for(7, "102", &sample_snapshot_other());
         expect_error(put(request.clone()).await, status, code);
         assert_eq!(shared.lock().unwrap().requests.len(), 10);
         expect_error(put(request.clone()).await, 409, "state_conflict");
@@ -2711,7 +2716,7 @@ mod tests {
         }
         expect_error(put(request).await, 409, "state_conflict");
         expect_error(
-            put(request_for(7, "row-1", &sample_snapshot())).await,
+            put(request_for(7, "101", &sample_snapshot())).await,
             409,
             "state_conflict",
         );
@@ -2759,7 +2764,7 @@ mod tests {
                 &upstream,
                 Some(&session),
                 48,
-                request_for(7, "row-2", &sample_snapshot_other()),
+                request_for(7, "102", &sample_snapshot_other()),
             )
         };
         fs::write(&cfg.state_dir, b"not a directory").unwrap();
@@ -2815,7 +2820,7 @@ mod tests {
                 &upstream,
                 Some(&session),
                 48,
-                request_for(7, "row-2", &sample_snapshot_other()),
+                request_for(7, "102", &sample_snapshot_other()),
             )
         };
         expect_error(put().await, 502, "readback_mismatch");
@@ -2824,7 +2829,7 @@ mod tests {
             .await
             .unwrap();
         for _ in 0..2 {
-            let mut request = request_for(7, "row-2", &sample_snapshot_other());
+            let mut request = request_for(7, "102", &sample_snapshot_other());
             request
                 .expected_contract_version
                 .clone_from(&current.contract_version);
@@ -2877,7 +2882,7 @@ mod tests {
                     &upstream,
                     Some(&session),
                     48,
-                    request_for(7, "row-2", &sample_snapshot_other()),
+                    request_for(7, "102", &sample_snapshot_other()),
                 )
                 .await,
                 502,
@@ -2891,7 +2896,7 @@ mod tests {
         let (result, shared) = run_set(
             MockState::new(vec![empty_contract_root(), duplicate.clone()]),
             48,
-            request_for(7, "row-2", &sample_snapshot_other()),
+            request_for(7, "102", &sample_snapshot_other()),
         )
         .await;
         expect_error(result, 502, "upstream_error");
@@ -2918,7 +2923,7 @@ mod tests {
         let (result, shared) = run_set(
             MockState::new(vec![multi_row_root(), changed]),
             48,
-            request_for(7, "row-1", &sample_snapshot()),
+            request_for(7, "101", &sample_snapshot()),
         )
         .await;
         expect_error(result, 409, "state_conflict");
@@ -2930,7 +2935,7 @@ mod tests {
         let (result, shared) = run_set(
             MockState::new(vec![multi_row_root()]),
             48,
-            request_for(7, "row-2", &sample_snapshot_other()),
+            request_for(7, "102", &sample_snapshot_other()),
         )
         .await;
         result.unwrap();
@@ -2970,8 +2975,8 @@ mod tests {
         json!({
             "headers": address_headers(),
             "rows": [
-                ["row-1", "张三", "13800000000", null, "示例路 1 号", "310000", "样例备注"],
-                ["row-2", "李四", "13900000000", "010-0", "示例路 2 号", "100000", ""]
+                ["101", "张三", "13800000000", null, "示例路 1 号", "310000", "样例备注"],
+                ["102", "李四", "13900000000", "010-0", "示例路 2 号", "100000", ""]
             ],
             "page": {"recordcount": 2, "pagesize": 500, "pageindex": 1, "pagecount": 1}
         })
@@ -3345,7 +3350,7 @@ mod tests {
     #[tokio::test]
     async fn mock_set_success_and_timeout_readback_confirmed() {
         let desired = sample_snapshot();
-        let request = request_for(7, "row-1", &desired);
+        let request = request_for(7, "101", &desired);
         let (result, state) = run_set(
             MockState::new(vec![empty_contract_root(), empty_contract_root()]),
             48,
@@ -3377,7 +3382,7 @@ mod tests {
     #[tokio::test]
     async fn mock_set_timeout_unconfirmed_and_readback_mismatch() {
         let desired = sample_snapshot();
-        let request = request_for(7, "row-1", &desired);
+        let request = request_for(7, "101", &desired);
 
         let mut timeout_state = MockState::new(vec![empty_contract_root()]);
         timeout_state.save.apply = false;
@@ -3409,7 +3414,7 @@ mod tests {
     #[tokio::test]
     async fn mock_post_submit_rejected_duplicate_and_uncertain_are_not_zero_submit() {
         let desired = sample_snapshot();
-        let request = request_for(7, "row-1", &desired);
+        let request = request_for(7, "101", &desired);
         let cases: Vec<(MockSave, u16, &str, &str)> = vec![
             (
                 MockSave {
@@ -3485,7 +3490,7 @@ mod tests {
     #[tokio::test]
     async fn mock_pre_submit_conflicts_never_save() {
         let desired = sample_snapshot();
-        let base_request = request_for(7, "row-1", &desired);
+        let base_request = request_for(7, "101", &desired);
 
         // 1) 同 ID 修改任一收件字段：写前重读来源地址版本不一致 -> address_changed。
         let mut changed_list = default_list_response();
@@ -3505,7 +3510,7 @@ mod tests {
         }
 
         // 2) 跨客户地址标识不能命中当前客户列表（来源已按 company 服务端过滤）-> 404，零提交。
-        let other = request_for(8, "row-2", &sample_snapshot_other());
+        let other = request_for(8, "102", &sample_snapshot_other());
         let cross = SetShippingRequest {
             customer_id: 7,
             ..other
@@ -3516,7 +3521,7 @@ mod tests {
         assert_eq!(shared.lock().unwrap().save_count, 0);
 
         // 3) 不存在的行主键不能当作客户地址：返回 404，零提交。
-        let supplier = request_for(7, "row-3", &desired);
+        let supplier = request_for(7, "103", &desired);
         let (result, shared) =
             run_set(MockState::new(vec![empty_contract_root()]), 48, supplier).await;
         expect_error(result, 404, "not_found");
@@ -3643,7 +3648,7 @@ mod tests {
         changed["rows"][0][1] = json!("张三改");
         let mut state = MockState::new(vec![empty_contract_root()]);
         state.list_responses = vec![default_list_response(), changed];
-        let (result, shared) = run_set(state, 48, request_for(7, "row-1", &desired)).await;
+        let (result, shared) = run_set(state, 48, request_for(7, "101", &desired)).await;
         let err = expect_error(result, 409, "address_changed");
         assert!(err.message.contains("重新"), "{err:?}");
         assert!(
@@ -3663,7 +3668,7 @@ mod tests {
         state.save.status = 302;
         state.save.body = "<html>login</html>".into();
         state.save.apply = false;
-        let (result, shared) = run_set(state, 48, request_for(7, "row-1", &desired)).await;
+        let (result, shared) = run_set(state, 48, request_for(7, "101", &desired)).await;
         let err = expect_error(result, 502, "upstream_uncertain");
         let hint = err.hint.clone().unwrap_or_default();
         assert!(hint.contains("禁止重复提交"), "{hint}");
@@ -3676,7 +3681,7 @@ mod tests {
     #[tokio::test]
     async fn mock_concurrent_write_same_contract_is_rejected_before_upstream() {
         let desired = sample_snapshot();
-        let request = request_for(7, "row-1", &desired);
+        let request = request_for(7, "101", &desired);
         let mut state = MockState::new(vec![empty_contract_root()]);
         state.save.delay_ms = 300;
         let (base, shared) = shipping_mock(state).await;
@@ -3718,7 +3723,7 @@ mod tests {
         let (result, shared) = run_set(
             MockState::new(vec![root]),
             48,
-            request_for(7, "row-1", &desired),
+            request_for(7, "101", &desired),
         )
         .await;
         let reply = result.expect("相同快照应幂等成功");
@@ -3751,7 +3756,7 @@ mod tests {
         let mut incomplete = MockState::new(vec![]);
         incomplete.list_responses = vec![json!({
             "headers": address_headers(),
-            "rows": [["row-1", "张三", "13800000000", null, "示例路 1 号", "310000", ""]],
+            "rows": [["101", "张三", "13800000000", null, "示例路 1 号", "310000", ""]],
             "page": {"recordcount": 5, "pagesize": 500, "pageindex": 1, "pagecount": 1}
         })];
         let (result, shared) = run_list(incomplete, 7).await;
@@ -3765,7 +3770,7 @@ mod tests {
         let mut duplicate = MockState::new(vec![]);
         let page = json!({
             "headers": address_headers(),
-            "rows": [["row-1", "张三", "13800000000", null, "示例路 1 号", "310000", ""]],
+            "rows": [["101", "张三", "13800000000", null, "示例路 1 号", "310000", ""]],
             "page": {"recordcount": 2, "pagesize": 500, "pageindex": 1, "pagecount": 2}
         });
         let mut second = page.clone();
@@ -3792,7 +3797,7 @@ mod tests {
         let mut extra_cell = MockState::new(vec![]);
         extra_cell.list_responses = vec![json!({
             "headers": address_headers(),
-            "rows": [["row-1", "张三", "13800000000", null, "示例路 1 号", "310000", "", "extra"]],
+            "rows": [["101", "张三", "13800000000", null, "示例路 1 号", "310000", "", "extra"]],
             "page": {"recordcount": 1, "pagesize": 500, "pageindex": 1, "pagecount": 1}
         })];
         let (result, _) = run_list(extra_cell, 7).await;
@@ -3820,12 +3825,12 @@ mod tests {
         changed_headers.list_responses = vec![
             json!({
                 "headers": address_headers(),
-                "rows": [["row-1", "张三", "13800000000", null, "示例路 1 号", "310000", ""]],
+                "rows": [["101", "张三", "13800000000", null, "示例路 1 号", "310000", ""]],
                 "page": {"recordcount": 2, "pagesize": 500, "pageindex": 1, "pagecount": 2}
             }),
             json!({
                 "headers": page2_headers,
-                "rows": [["row-2", "李四", "13900000000", null, "示例路 2 号", "100000", "", "x"]],
+                "rows": [["102", "李四", "13900000000", null, "示例路 2 号", "100000", "", "x"]],
                 "page": {"recordcount": 2, "pagesize": 500, "pageindex": 2, "pagecount": 2}
             }),
         ];
@@ -3850,6 +3855,46 @@ mod tests {
 
     #[tokio::test]
     async fn explicit_customer_key_must_match_every_list_row() {
+        for (names, owner, valid) in [
+            (vec!["CustomerId"], 7, true),
+            (vec!["CustomerId"], 8, false),
+            (vec!["Company", "CompanyId"], 7, false),
+            (vec!["Company", "CustomerId"], 8, false),
+            (vec!["CustomerId", " customerid "], 7, false),
+        ] {
+            let mut doc = default_list_response();
+            for name in names {
+                doc["headers"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"dbname":name}));
+                for row in doc["rows"].as_array_mut().unwrap() {
+                    row.as_array_mut()
+                        .unwrap()
+                        .push(json!(if name == "Company" { 7 } else { owner }));
+                }
+            }
+            let mut state = MockState::new(vec![]);
+            state.list_responses = vec![doc];
+            assert_eq!(run_list(state, 7).await.0.is_ok(), valid);
+        }
+        for key in [
+            "0101",
+            "101abc",
+            "row-1",
+            "+101",
+            "101 ",
+            "18446744073709551616",
+        ] {
+            let mut doc = default_list_response();
+            doc["rows"][0][0] = json!(key);
+            let mut state = MockState::new(vec![]);
+            state.list_responses = vec![doc];
+            assert_eq!(
+                run_list(state, 7).await.0.unwrap_err().code,
+                "upstream_error"
+            );
+        }
         for owner in [
             json!(7),
             json!("7"),
@@ -3885,7 +3930,7 @@ mod tests {
             vec![
                 list_page_fixture(
                     json!([[
-                        "c7-r1",
+                        "701",
                         "张三",
                         "13800000000",
                         null,
@@ -3898,7 +3943,7 @@ mod tests {
                 ),
                 list_page_fixture(
                     json!([[
-                        "c7-r2",
+                        "702",
                         "李四",
                         "13900000000",
                         null,
@@ -3916,7 +3961,7 @@ mod tests {
             vec![
                 list_page_fixture(
                     json!([[
-                        "c8-r1",
+                        "801",
                         "王五",
                         "13700000000",
                         null,
@@ -3929,7 +3974,7 @@ mod tests {
                 ),
                 list_page_fixture(
                     json!([[
-                        "c8-r2",
+                        "802",
                         "赵六",
                         "13600000000",
                         null,
@@ -3994,7 +4039,7 @@ mod tests {
         let mut state = MockState::new(vec![empty_contract_root()]);
         state.list_responses = vec![json!({
             "headers": address_headers(),
-            "rows": [["row-empty", "", "", "", "", "", ""]],
+            "rows": [["109", "", "", "", "", "", ""]],
             "page": {"recordcount": 1, "pagesize": 500, "pageindex": 1, "pagecount": 1}
         })];
         let empty = ShippingSnapshot {
@@ -4004,7 +4049,7 @@ mod tests {
             address: None,
             postal_code: None,
         };
-        let request = request_for(7, "row-empty", &empty);
+        let request = request_for(7, "109", &empty);
         let (result, shared) = run_set(state, 48, request).await;
         let err = expect_error(result, 422, "invalid");
         assert!(err.message.contains("没有任何收件内容"), "{err:?}");
@@ -4036,7 +4081,7 @@ mod tests {
             let (result, shared) = run_set(
                 MockState::new(vec![root]),
                 48,
-                request_for(7, "row-1", &sample_snapshot()),
+                request_for(7, "101", &sample_snapshot()),
             )
             .await;
             let err = result.unwrap_err();
@@ -4079,7 +4124,7 @@ mod tests {
     #[tokio::test]
     async fn mock_contract_ownership_missing_duplicate_non_numeric_or_404_fails_closed() {
         let desired = sample_snapshot();
-        let request = request_for(7, "row-1", &desired);
+        let request = request_for(7, "101", &desired);
         let company_field =
             |value: Value| json!({"dbname": "Company", "title": "关联主客户", "value": value});
         let invalid_cases = vec![
@@ -4161,7 +4206,7 @@ mod tests {
         let (result, shared) = run_set(
             MockState::new(vec![root]),
             48,
-            request_for(7, "row-1", &desired),
+            request_for(7, "101", &desired),
         )
         .await;
         let reply = result.expect("已一致时只读幂等返回 200，不提交、不改变审批");
@@ -4174,7 +4219,7 @@ mod tests {
     #[tokio::test]
     async fn mock_second_read_approval_change_and_duplicate_response_confirmed() {
         let desired = sample_snapshot();
-        let request = request_for(7, "row-1", &desired);
+        let request = request_for(7, "101", &desired);
         // 第一次读未审核、第二次复读变成审批通过 -> state_conflict，零提交。
         let approved = contract_root(vec![empty_cells()], "审批通过", "modify", 7);
         let (result, shared) = run_set(
@@ -4216,7 +4261,7 @@ mod tests {
     #[tokio::test]
     async fn mock_readback_requires_each_of_five_fields() {
         let desired = sample_snapshot();
-        let request = request_for(7, "row-1", &desired);
+        let request = request_for(7, "101", &desired);
         for role in ["recipient", "mobile", "phone", "address", "postal_code"] {
             let changed = mutate_snapshot_field(&desired, role);
             let readback_root = contract_root(vec![cells_for(&changed, "")], "未审核", "modify", 7);
@@ -4241,7 +4286,7 @@ mod tests {
 
     async fn run_concurrency_stage(state: MockState, wait: fn(&MockState) -> bool) {
         let desired = sample_snapshot();
-        let request = request_for(7, "row-1", &desired);
+        let request = request_for(7, "101", &desired);
         let (base, shared) = shipping_mock(state).await;
         let (cfg, session, upstream) = mock_runtime_with_timeout(&base, 1000);
         let upstream = Arc::new(upstream);
@@ -4328,7 +4373,7 @@ mod tests {
     #[tokio::test]
     async fn mock_outbound_request_ledger_success_conflict_and_login_page() {
         let desired = sample_snapshot();
-        let request = request_for(7, "row-1", &desired);
+        let request = request_for(7, "101", &desired);
 
         let (result, shared) = run_set(
             MockState::new(vec![empty_contract_root()]),

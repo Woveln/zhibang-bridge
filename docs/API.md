@@ -492,6 +492,8 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
 
 ### POST /v1/contracts/{ord}/shipping-observation
 
+首次读取与带基线核对均先校验原生详情信封。仅接受 `Code` 为整数 200、`Data` 为对象、可选 `Msg` 为明确允许的成功文本或空字符串。重复键、额外状态或别名、异常消息均拒绝，不生成摘要或匹配结论。
+
 独立 OpenAPI 只读核对。`ZB_SHIPPING_OBSERVATION_ENABLED=1` 单独启用，默认关闭时返回 `500 config_error`。必须配置 `ZB_ACCESS_TOKEN` 并提供匹配的 Bearer，否则返回 401。所有响应带 `Cache-Control: no-store`。使用调用方 `ZBAPI-Token` 或配置的网关 OpenAPI 身份。仅请求 `POST /webapi/v3/sales/contract/detail`，请求体只含整数 `ord`，不使用 Web 修改会话或缓存，不创建、审批、补写或核销待对账记录。详情任意层重复键返回 502，摘要保留高精度小数差异。
 
 ```json

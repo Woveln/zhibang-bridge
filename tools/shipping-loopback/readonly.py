@@ -25,6 +25,10 @@ class Handler(mock.LoopbackHandler):
         return True
 
     def _send_json(self, status, value):
+        if 'rows' in value and 'company=7' in self.path:
+            for key, owner in self.server.owners:
+                value['headers'] = [*value['headers'], dict(dbname=key)]
+                value['rows'] = [[*row, owner] for row in value['rows']]
         if 'rows' in value and self.server.error_on_second and 'company=8' in self.path:
             value.update(self.server.error_on_second)
         if 'rows' in value and not value['rows']:
@@ -71,6 +75,7 @@ with mock.LoopbackServer(('127.0.0.1', 0), Handler) as server:
     state = server.loopback_state = mock.LoopbackState()
     server.rejections = 0
     server.error_on_second = None
+    server.owners = []
     threading.Thread(target=server.serve_forever, daemon=True).start()
     first = ['101', '甲', '001', '011', '示例甲', '021', '']
     second = ['102', '乙', '002', '012', '示例乙', '022', '']
@@ -86,6 +91,10 @@ with mock.LoopbackServer(('127.0.0.1', 0), Handler) as server:
         first[0] = invalid
         check(lists[:4], contract=False)
     first[0] = '101'
+    for server.owners in [[('CustomerId', 8)], [('Company', 7), ('CompanyId', 7)],
+                          [('Company', 7), ('CustomerId', 8)]]:
+        check(lists[:4], contract=False)
+    server.owners = []
     server.error_on_second = dict(SystemErrorSign=True, Message='无权限')
     check(lists, contract=False)
     server.error_on_second = None

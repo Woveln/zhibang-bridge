@@ -215,11 +215,11 @@ class LoopbackState:
         self.lock = threading.RLock()
         self.addresses = {
             7: [
-                address_row("row-1", "张三", "13800000000", "", "示例路 1 号", "310000", "样例备注"),
-                address_row("row-2", "李四", "13900000000", "010-0", "示例路 2 号", "100000"),
+                address_row("101", "张三", "13800000000", "", "示例路 1 号", "310000", "样例备注"),
+                address_row("102", "李四", "13900000000", "010-0", "示例路 2 号", "100000"),
             ],
             8: [
-                address_row("row-8", "王五", "13700000000", "", "示例路 8 号", "200000"),
+                address_row("108", "王五", "13700000000", "", "示例路 8 号", "200000"),
             ],
         }
         self.contracts = {}
@@ -809,7 +809,8 @@ class LoopbackHandler(BaseHTTPRequestHandler):
                     zip(CONTRACT_ADDRESS_COLUMNS, address), addressId=contract.get('address_row_id', address[0]))],
                 'SpStatus': contract['approval'], 'CurSp': '', 'contract_version': contract['savetimestamp'],
                 'contractlist': contract.get('details', {}).get('contractlist', [])})
-        self._send_json(200, {'Code': 200, 'Msg': 'OK', 'Data': detail})
+            envelope = {'Code': 200, 'Msg': 'OK', 'Data': detail, **contract.get('detail_status', {})}
+        self._send_json(200, envelope)
 
 
 class LoopbackServer(ThreadingHTTPServer):
@@ -1184,12 +1185,20 @@ def run_self_test(bridge_bin):
                 observe['expected_non_address_digest'] = doc['non_address_digest']
                 expect_error(*client.post(obs_path, observe), 502, 'upstream_error')
                 observe['expected_contract_version'] = 'fixture'
+                failures = [{'SystemErrorSign': True, 'Msg': '无权限'}, {'Msg': '无权限'},
+                            {'Msg': {}}, {'code': 400}, {'success': False}]
+                for error in failures:
+                    with state.lock:
+                        state.contracts[48]['detail_status'] = error
+                    for request in [{'expected_number': 'LOOPBACK-48'}, observe]:
+                        expect_error(*client.post(obs_path, request), 502, 'upstream_error')
                 with state.lock:
+                    del state.contracts[48]['detail_status']
                     state.contracts[48]['observation_fixture']['FkDays'] = 0
                 status, doc = client.post(obs_path, observe)
                 assert_true(status == 200 and doc['non_address_matches'] is False, '漏报账期类型变化')
                 expect_error(*client.post(obs_path, {'expected_number': 'OTHER'}), 502, 'upstream_error')
-                assert_true(state.counters['contract_detail'] == before['contract_detail'] + 4 and
+                assert_true(state.counters['contract_detail'] == before['contract_detail'] + 4 + 2 * len(failures) and
                             all(state.counters[k] == before[k] for k in before if k not in ('api_login','contract_detail')),
                             '只读核对访问了无关上游')
             finally:

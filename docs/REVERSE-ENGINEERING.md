@@ -1,6 +1,6 @@
 # 逆向笔记
 
-2026-12-17 单次授权 Web Add 观测。主表点击一次保存后出现审批人指派窗口，此时独立查号未命中。精确选定授权人员后仅确认一次同流程弹窗的保存按钮，未回主表重发，未执行审批。弹窗确认后 HTTP 200 返回非 JSON `ajaxscript`，未观察到 HTTP 重定向。所检查的 `ord/id` 数字字面量均非正，页面进入合同列表，未证实直接响应有可绑定的正整数主键。未留原文，不能排除嵌套字段或其他字符串标识。独立查回的列表 `ord` 与查看页根 `ord` 均为数字且相符，不能据此补造直接回执。查看页 `Company` 为字符串，`addresslist` 为空数组，`SpStatus/CurSp` 可核对。明细 `4023` 为非空字符串，`4093/4103/4091/4955/4962` 均为字符串零。本次未验证 OpenAPI 明细等价、锁释放或外部通知。
+2026-12-17 单次授权 Web Add 观测。主表点击一次保存后出现审批人指派窗口，此时独立查号未命中。精确选定授权人员后仅确认一次同流程弹窗的保存按钮，未回主表重发，未执行审批。弹窗确认后 HTTP 200 返回非 JSON `ajaxscript`，未观察到 HTTP 重定向。所检查的 `ord/id` 数字字面量均非正，页面进入合同列表，未证实直接响应有可绑定的正整数主键。未留原文，不能排除嵌套字段或其他字符串标识。独立查回的列表 `ord` 与查看页根 `ord` 均为数字且相符，不能据此补造直接回执。查看页 `Company` 为字符串，`addresslist` 为空数组，`SpStatus/CurSp` 可核对。明细 `4023` 为非空字符串，`4093/4103/4091/4955/4962` 均为字符串零。新增阶段未验证 OpenAPI 明细等价、锁释放或外部通知。后续单独授权审批通过，详情与策略见[审批前后核对](SHIPPING-ADDRESSES.md#单张授权合同的证据采集顺序)。
 
 2026-12-17 正常收货信息管理页检索两条授权合成样本，逐条唯一命中。页面向 `/SYSN/uview/stock/Pages/Logistics/ReceiveGoodsList.ashx?jax=zb` 发送 POST。`__Command` 为空，`__SearchDatas` 数组按 `n/v` 承载 `Company` 页面上下文和 `Receiver/Mobile/Phone/Address`，本次填前两个可见条件。分页字段 `__ListViewPageInfo`，回调 `page` 中 `pageindex/pagesize/pagecount/recordcount` 为 1/10/1/1。列表 `keyfield=Id`，响应 `headers[].dbname` 为小写 `id`。`id/Company/AreaId` 为数字，`Customer` 非空字符串，`Supplier` 为空字符串，`Receiver/Mobile/Phone/Address/Zip` 均为字符串。未见独立地区层级、详细地址列或同源查看链接。管理页使用 `__msgid`，尚未验证独立构造请求的完整上下文，不复用选择页表单。
 
@@ -386,12 +386,12 @@ GET /SYSN/view/sales/contract/contract.ashx?view=Add
 
 **仍未验证（不得当成已证实）：**
 
-- `sendaddresslist.ashx?company={id}&jax=zb` 多页和空列表、默认标记及 `company` 参数服务端过滤隔离性；
+- `sendaddresslist.ashx?company={id}&jax=zb` 多页及空列表权限语义、默认标记及 `company` 参数服务端过滤隔离性；
   在过滤隔离性验证前真实进程列表读取硬禁用，不能仅凭请求参数返回地址。
 - 非空合同 `addresslist` 原始 HTML 中 linkbox 包装、`fieldvalue` 与显示名的关系、跨单和审批后的快照稳定性。
 - 合同详情/修改页的加锁与释放、审批状态实际枚举与保存是否重审、是否存在专用设址入口、
   `cansave` 限制下如何安全写入；真实写入当前硬禁用。
-- 测试夹具中的 `row-1`/`row-2` 仍是合成行主键；`address_id`/`address_version` 是绑定客户+
+- 测试夹具已改用合成正整数行主键；`address_id`/`address_version` 是绑定客户+
   行主键/快照的本地哈希。真实样本只能进入脱敏合成夹具，不提交含客户名、电话、地址的页面。
 
 ## 4. 移动端接口

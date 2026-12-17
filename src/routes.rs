@@ -1620,7 +1620,7 @@ mod tests {
                     {"dbname": "DeliveryRemark", "title": "备注"}
                 ],
                 "rows": [
-                    ["row-1", "张三", "13800000000", "", "示例路 1 号", "310000", "样例备注"]
+                    ["101", "张三", "13800000000", "", "示例路 1 号", "310000", "样例备注"]
                 ],
                 "page": {"recordcount": 1, "pagesize": 500, "pageindex": 1, "pagecount": 1}
             }))
