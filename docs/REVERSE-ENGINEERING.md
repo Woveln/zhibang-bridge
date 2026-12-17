@@ -380,6 +380,7 @@ GET /SYSN/view/sales/contract/contract.ashx?view=Add
   `body.source.table.{cols,rows,page}`，`cols[].id` 含 `ord/htid/khmc/moneyall/...`，`ord`
   为字符串；负例空结果 `recordcount=0, cols=0, rows=0`。列中没有收货地址，`khmc` 为散列化
   客户名，不能当客户主键或归属校验依据。
+- 帮助 50 的 `datatype=tel` 模式用输入 `ord` 指定客户数字主键，输出 `ord` 仍是合同主键。已有只读核对用空 `session` 和 `cmdkey=refresh`，`datas` 依次传 `htbh`、`pagesize=50`、`pageindex=1`、`datatype=tel`、`ord`。同一完整编号两轮主客和异客分别返回 1/0/1/0 行，命中时 25 列且 `htid` 精确一致，未命中时零列零行。该条件供交叉核对客户，不能证明本次请求创建了该合同。回环保留普通查询和原兼容列，按客户过滤后分页，仅接收正整数客户键。
 - 离线核对帮助 47，移动新增有 `company/htid/title/@contractlist` 和交货地址 `jh_intro4`。帮助 313 的 OpenAPI 新增列出 `CompanyName/HTId/Title/contractList/DeliveryAddress`，返回列出 `Code/Msg`。未见原子请求流水、直接返回合同主键的选项、合同收货五项输入或逐行 4023 的写入承诺。
 - 帮助 269 的详情以 `ord` 入参，返回列出 `Htid/Title/SpStatus/CurSp/FkDays`、`contractlist` 下的 4023、4093、4103、4091、4955、4962 及 `addresslist` 下的 `receiver/mobile/phone/AllAddress/zip`。未列出返回的合同 `ord`、`CompanyId` 和明细 `Id`。可读字段不能证明新增可写，列表不能补足直接回执。
 - 仓库已有文档与功能手册中未发现已文档化的等价只读 OpenAPI 或移动端客户地址查询；

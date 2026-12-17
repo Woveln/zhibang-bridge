@@ -758,6 +758,10 @@ class LoopbackHandler(BaseHTTPRequestHandler):
                 filters[key] = item['val']
             htbh = filters.get('htbh', '')
             title = filters.get('title', '')
+            customer = filters.get('ord')
+            if 'datatype' in filters or 'ord' in filters:
+                if filters.get('datatype') != 'tel' or type(customer) is not int or customer <= 0:
+                    raise ValueError
             page_size = int(filters.get('pagesize', 20))
             page = int(filters.get('pageindex', 1))
             if min(page, page_size) < 1 or not all(isinstance(v, str) for v in (htbh, title)):
@@ -769,6 +773,8 @@ class LoopbackHandler(BaseHTTPRequestHandler):
             self.state.counters["contract_lookup"] += 1
             rows = []
             for contract in self.state.contracts.values():
+                if customer is not None and contract['customer_id'] != customer:
+                    continue
                 subject = contract.get('details', {}).get('Title', '')
                 if htbh not in contract['number'] or (title and title not in (subject or '')):
                     continue
@@ -1068,7 +1074,7 @@ def validate_binding(data, ord_key, number_key, expected_ord, number, customer_i
                 and data.get('CompanyName') == name, '创建回执或详情绑定失败')
 
 
-def contract_page(client, key, value, index):
+def contract_page(client, key, value, index, extra=()):
     status, body = client.post(
         "/v1/mobile/salesmanage/contract/billlist.asp",
         {
@@ -1078,12 +1084,51 @@ def contract_page(client, key, value, index):
                 {"id": key, "val": value},
                 {"id": "pagesize", "val": 50},
                 {"id": "pageindex", "val": index},
+                *extra,
             ],
         },
     )
     assert_true(status == 200, "查合同列表失败", body)
     assert_true(type(body['header']['status']) is int and body['header']['status'] == 0, '列表返回失败')
     return body['body']['source']['table']
+
+
+def check_customer_filter(client, state):
+    def query(customer, page=1, number='FILTER'):
+        extra = [{'id': 'datatype', 'val': 'tel'}]
+        if customer is not None:
+            extra.append({'id': 'ord', 'val': customer})
+        return contract_page(client, 'htbh', number, page, extra)
+
+    fixtures = {}
+    for ident in range(9100, 9152):
+        number = 'FILTER' if ident in (9100, 9151) else 'FILTER-' + str(ident)
+        fixtures[ident] = state._new_contract(ident, number, 8 if ident == 9100 else 7, '同名客户', '')
+    with state.lock:
+        assert_true(not fixtures.keys() & state.contracts.keys(), '客户过滤夹具冲突')
+        state.contracts.update(fixtures)
+    try:
+        assert_true(contract_page(client, 'htbh', 'FILTER', 1)['page']['recordcount'] == 52, '普通查询异常')
+        for customer, page, total, expected in [(7, 1, 51, list(range(9101, 9151))),
+                                                 (7, 2, 51, [9151]), (8, 1, 1, [9100])]:
+            table = query(customer, page)
+            column = [col['id'] for col in table['cols']].index('ord')
+            assert_true(table['page']['recordcount'] == total and
+                        [row[column] for row in table['rows']] == expected, '按客户分页或合同键错误')
+        empty = query(8, number='FILTER-9101')
+        assert_true(empty['page']['recordcount'] == 0 and empty['cols'] == [] and empty['rows'] == [],
+                    '同名异客未返回零列零行')
+        for invalid in (None, 0, -1, True, '7', '07', '7x'):
+            try:
+                query(invalid)
+            except AssertionError as exc:
+                assert_true(str(exc) == '列表返回失败', '非法客户键错误响应')
+            else:
+                raise AssertionError('非法客户键被接受')
+    finally:
+        with state.lock:
+            for ident in fixtures:
+                del state.contracts[ident]
 
 
 def exact_candidate(client, key, value):
@@ -1381,6 +1426,8 @@ def run_self_test(bridge_bin):
                 raise AssertionError('空回执未拒绝')
             assert_true(missing.calls == ['/v1/openapi/sale/contract/add'], '丢回执后不得再请求')
 
+            step('同名客户按数字键过滤、跨客同号、零列空页及过滤后分页')
+            check_customer_filter(client, state)
             step('双模糊分页、部分匹配、跨号复制主题和跨页重复主键')
             number = 'PAGE-CHECK'
             title = '回环联调合同-' + number
