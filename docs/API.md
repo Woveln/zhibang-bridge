@@ -149,7 +149,7 @@ curl -s localhost:8099/healthz | jq
 
 能力探测以 `healthz.features.shipping_addresses` 为准，调用方需区分三种不可用形态：
 
-- **默认/生产进程或真实模式**：`features.shipping_addresses` 存在但 `read_enabled/write_enabled=false`；三条收货地址路由在访问上游前返回 `500 config_error`。
+- **普通构建**按配置分别报告列表和合同读取，写入始终关闭。
 - **隔离回环模拟器**：`contract_version="shipping-addresses/v1"`、`simulator=true`，且按环境开关得到 `read_enabled/write_enabled`；仅能连接本机回环 mock，不能指向真实智邦。
 - **旧版网关（未包含本能力）**：`/healthz` 没有 `features` 字段，三条收货地址路由返回 `404` 且响应体为空（不是 `500 config_error`）。调用方必须把缺 `features`、`404` 空体与 `500 config_error` 都视为能力不可用并降级，不要把能力不可用当作「没有地址」，也不要反复调用新接口。
 
@@ -460,6 +460,9 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
 `__billsavetimestamp` 与页面模型 → 重建全部表头与明细表单参数（含 `b_f_sv_contractlist`
 控制字符表格）→ POST 保存 → 校验响应。读取修改页最多两次，保存只提交一次。若智邦要求选择审批人、返回重复提交或保存结果未知，先查详情，禁止自动重发。
 
+明细和地址共用修改页审批检查。审批字段可省略。已提供的 `SpStatus` 允许“无需审批”“未审核”“审批通过”“通过”，已提供的 `CurSp` 要求空字符串。遇到待审批、重复字段、当前审批人有值或显式 JSON null 时，保存前返回 `409 state_conflict`。该规则只检查修改页，详情响应中的 `CurSp` 可为 null。
+
+
 请求：
 
 ```json
@@ -576,11 +579,12 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
 | --- | --- | --- |
 | `ZB_SHIPPING_ADDRESSES_ENABLED` | 关 | 普通构建可启用客户列表，需配置 Web 读取身份及 `ZB_ACCESS_TOKEN` 或 `ZB_SHIPPING_LIST_TOKEN_FILE` |
 | `ZB_SHIPPING_LIST_TOKEN_FILE` | — | 受限普通文件（Unix 权限 0400/0600），读入单行非空 Bearer；仅授权客户地址 GET，不启用其他接口鉴权。设置 `ZB_ACCESS_TOKEN` 时列表采用全局令牌 |
-| `ZB_SHIPPING_ADDRESS_WRITE_ENABLED` | 关 | 仅测试专用离线模拟器有效；真实进程因未验证可靠锁/条件更新、且真实页快照列 `cansave` 不足而硬拒绝 |
+| ZB_SHIPPING_CONTRACT_ENABLED | 关 | 合同地址 GET 同时要求列表开关、全局 ZB_ACCESS_TOKEN、ZB_SAVE_USER 和 ZB_SAVE_PASSWORD。全局鉴权影响所有调用方，启用前同步客户端配置 |
+| ZB_SHIPPING_ADDRESS_WRITE_ENABLED | 关 | 仅隔离模拟器可写。真实条件保存与锁释放待验证 |
 
 - `features.shipping_addresses.observation_enabled` 表示独立核对开关。`trusted_creation_enabled` 和 `approval_submission_enabled` 目前均为 `false`。下游在建单前核对能力，缺失或为假时不得自动新增并接续设址。原始转发接口不会代调用方执行该预检。
 - `GET /healthz` 的 `features.shipping_addresses.{contract_version,simulator,read_enabled,write_enabled}`
-  表示配置状态。普通构建 `write_enabled=false`，合同地址 GET 和 PUT 均关闭。
+  列表看 read_enabled，合同读取看 contract_read_enabled 和 capabilities.shipping.read。缺失按关闭处理。
 - **隔离可执行回环入口**（仅离线联调，不连真实智邦）：默认构建不含模拟器入口；隔离二进制需显式
   开启 Cargo 特性，且启动时 `--shipping-simulator` 会硬校验 `ZB_BASE_URL` 必须为
   `127.0.0.1` 或 `[::1]`，监听也必须为回环 IP。模拟客户端禁用代理、自动跳转与传输重试。正式发布二进制不带该特性，仍恒硬禁用。
@@ -676,8 +680,28 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
   没有收货信息时 `shipping_address` 为 `null`；存在无法识别/多行内容时返回 `502 upstream_error`，
   不把未知结构当 `null` 或空值。
 - 快照不含 `address_id`/`address_version`；不猜未持久化的 ID。
-- 合同不存在返回 `404 not_found`；真实进程因合同页读取门槛（代码使用 `ContractDetails.ashx`，
-  但仍返回 `uistate=modify/lockwatch=true`，锁语义未证实）返回 `500 config_error`。
+- 合同不存在返回 404。配置缺失返回 500 config_error。ContractDetails.ashx 可能加锁，需在授权窗口确认释放行为。
+
+#### PUT /v1/contracts/{ord}/shipping-address/manual
+
+普通构建按经办人选址保存。`GET /v1/contracts/capabilities` 要求 `shipping.list/read/manual_write` 均为 true。`write_guard=none`，最后一次读取到提交之间的并发保护依赖智邦。健康检查 `features.shipping_addresses.manual_write_enabled` 表示配置可用。
+
+经办人在开单时选一次，销售端冻结客户、地址键和版本。合同归属确认并完成明细补写后，GET 当前合同地址，获取 `address_revision` 和 `contract_version`。空址用 false。已有地址由经办人看过当前值后明确换址才传 true。留空跳过调用。含地区的地址版本绑定地区和备注，升级后需刷新旧缓存。
+
+```json
+{
+  "expected_address_revision": "来自合同GET",
+  "replace_existing": false,
+  "selection": {
+    "customer_id": 7,
+    "address_id": "来自客户列表",
+    "expected_address_version": "来自列表address_version",
+    "expected_contract_version": "来自合同GET"
+  }
+}
+```
+
+200 返回与 GET 同结构，含版本、地址修订及五项快照。409 查看错误码并重新读取。结果不明或 502/504 时仅 GET 对账，保留待核记录，禁止自动重发。正式页面保存回执目前要求 HTTP 200 和正文 `保存成功`，并要求独立读取匹配地址引用、地区、五项、备注及其他业务字段。
 
 #### PUT /v1/contracts/{ord}/shipping-address
 

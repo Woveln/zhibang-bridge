@@ -82,6 +82,15 @@ async fn read(
 }
 
 fn check_header(root: &Value, detail: &Value) -> ApiResult<()> {
+    if detail
+        .get("SpStatus")
+        .is_some_and(|status| !contracts::allows_status(status))
+        || detail
+            .get("CurSp")
+            .is_some_and(|value| !value.is_null() && value != "")
+    {
+        return Err(mismatch());
+    }
     let fields = header_leaf_fields(root);
     let mut remarks = fields
         .iter()
@@ -297,7 +306,7 @@ impl Request {
             return Err(mismatch());
         }
         let address = if let Some(selection) = &self.shipping_selection {
-            writable_address_columns(&context.address.columns)?;
+            writable_address_columns(&context.address.columns, false)?;
             Some(
                 resolve_source_address(
                     &state.upstream,
@@ -305,7 +314,8 @@ impl Request {
                     &selection.address_id,
                     &selection.expected_address_version,
                 )
-                .await?,
+                .await?
+                .snapshot,
             )
         } else {
             None
@@ -322,6 +332,7 @@ impl Request {
             &context.page,
             &context.address,
             address.as_ref().unwrap_or(&empty),
+            None,
         )?;
         let mut form = prepared.form;
         if form.len() != strict.len() {

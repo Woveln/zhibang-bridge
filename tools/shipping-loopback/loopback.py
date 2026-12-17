@@ -253,6 +253,7 @@ class LoopbackState:
         }
         self.contracts = {}
         self.string_line_fixture = False
+        self.omit_freight_unit = False
         self.release_slow_save = threading.Event()
         self.next_ord = 49
         self.next_line_id = 65
@@ -778,13 +779,29 @@ class LoopbackHandler(BaseHTTPRequestHandler):
         if not number or not customer_name:
             self._send_json(200, {"Code": 300, "Msg": "HTId/CompanyName required"})
             return
-        customer_id = payload.get("CompanyId")
+        if 'CompanyId' in payload:
+            customer_id = payload['CompanyId']
+        else:
+            matches = [key for key, name in CUSTOMER_NAMES.items() if name == customer_name]
+            if len(matches) != 1:
+                self._send_json(200, {'Code': 300, 'Msg': 'CompanyName must match exactly one customer'})
+                return
+            customer_id = matches[0]
         if type(customer_id) is not int or CUSTOMER_NAMES.get(customer_id) != customer_name:
             self._send_json(200, {"Code": 300, "Msg": "valid CompanyId required"})
             return
         remark = payload.get('Remark', '')
         try:
             items, total, sources = contract_items(payload['contractList'], capture)
+            if 'CompanyId' not in payload:
+                # Name-only creation models the initial detail before Web form edits.
+                defaults = {'4023': '', '4089': '', '4090': '', '4091': '0',
+                            '4092': '', '4093': '0', '4102': ''}
+                for item in items:
+                    for suffix, value in defaults.items():
+                        item['sysIcusIInheritIdIidI' + suffix] = value
+                    if self.state.omit_freight_unit:
+                        del item['sysIcusIInheritIdIidI4090']
             if capture and len(items) != len(sources):
                 raise ValueError()
             if not isinstance(remark, str) or number != payload['HTId'] or customer_name != payload['CompanyName']:
@@ -806,6 +823,10 @@ class LoopbackHandler(BaseHTTPRequestHandler):
                     dict(Id=item['Id'], source=source, value=item[FREIGHT])
                     for item, source in zip(items, sources)])
                 contract['creation_snapshot'] = json_bytes(data)
+        if 'CompanyId' not in payload:
+            self._send(200, '{"Code":200,"Msg":"保存成功","Data":null}'.encode('utf-8'),
+                       'application/json; charset=utf-8')
+            return
         self._send_json(
             200,
             {
@@ -1472,8 +1493,7 @@ def run_self_test(bridge_bin):
             before = dict(state.counters)
             for value in [None, False, 0, -1, 99, '7', 7.0, {}, 8]:
                 payload = {'HTId': 'INVALID', 'CompanyName': '样例客户'}
-                if value is not None:
-                    payload['CompanyId'] = value
+                payload['CompanyId'] = value
                 status, result = client.post('/v1/openapi/sale/contract/add', payload)
                 assert_true(status == 200 and result['Code'] == 300, '客户无效仍创建')
             assert_true(before == state.counters and len(state.contracts) == 2, '无效创建产生副作用')
@@ -1997,7 +2017,7 @@ def run_serve(bridge_bin, string_lines=False):
         "contract_version": runtime.health["features"]["shipping_addresses"]["contract_version"],
         "features": runtime.health["features"],
         "catalog": {"customers": CUSTOMER_NAMES, "product_id": 1, "logistics_company": "模拟物流",
-                    "synthetic": True, "creation_requires_integer_company_id": True},
+                    "synthetic": True, "creation_requires_integer_company_id": False},
         "customers": {"7": ["张三", "李四"], "8": ["王五"]},
         "contracts": {"48": "LOOPBACK-48"},
     }

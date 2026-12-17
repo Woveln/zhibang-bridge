@@ -39,6 +39,10 @@ pub struct AppState {
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/healthz", get(health))
+        .route(
+            "/v1/contracts/{ord}/shipping-address/manual",
+            axum::routing::put(manual_shipping),
+        )
         .route("/v1/contracts/capabilities", get(contract_capabilities))
         .route("/v1/session", get(session_status))
         .route("/v1/session/login", post(session_login))
@@ -95,7 +99,9 @@ pub fn router(state: Arc<AppState>) -> Router {
 }
 
 async fn observation_cache_policy(request: axum::extract::Request, next: Next) -> Response {
-    let observation = request.uri().path().ends_with("/shipping-observation")
+    let observation = request.uri().path().ends_with("/shipping-address/manual")
+        || request.uri().path().ends_with("/shipping-observation")
+        || request.uri().path().ends_with("/shipping-address")
         || request.uri().path().ends_with("/shipping-addresses")
         || request.uri().path().contains("/detail-submissions")
         || request.uri().path().contains("/completion-submissions");
@@ -235,7 +241,7 @@ async fn contract_capabilities(State(state): State<Arc<AppState>>) -> ApiResult<
         "completion":{"submission_schema":if contracts::submissions::completion_enabled(&state) {contracts::submissions::COMPLETION} else {""},"write_guard":"none"},
         "detail":{"read_schema":if simulator {"contract-detail/v1"} else {""},"write_guard":"none","proof_ref":"",
             "submission_schema":if contracts::submissions::enabled(&state) {contracts::submissions::SCHEMA} else {""}},
-        "shipping":{"version":shipping::CONTRACT_VERSION,"list":state.cfg.shipping_customer_list_read_enabled(),"read":simulator && state.cfg.shipping_contract_read_enabled(),"write_guard":if simulator && state.cfg.shipping_write_available() {"atomic_version"} else {"none"},"proof_ref":if simulator && state.cfg.shipping_write_available() {"loopback/shipping/atomic/v1"} else {""}}
+        "shipping":{"manual_write":state.cfg.manual_shipping_available(),"version":shipping::CONTRACT_VERSION,"list":state.cfg.shipping_customer_list_read_enabled(),"read":state.cfg.shipping_contract_read_enabled(),"write_guard":if simulator && state.cfg.shipping_write_available() {"atomic_version"} else {"none"},"proof_ref":if simulator && state.cfg.shipping_write_available() {"loopback/shipping/atomic/v1"} else {""}}
     });
     Ok((
         [(axum::http::header::CACHE_CONTROL, "no-store")],
@@ -275,6 +281,8 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
                 "contract_version": crate::shipping::CONTRACT_VERSION,
                 "simulator": state.cfg.shipping_simulator(),
                 "read_enabled": state.cfg.shipping_customer_list_read_enabled(),
+                "manual_write_enabled": state.cfg.manual_shipping_available(),
+                "contract_read_enabled": state.cfg.shipping_contract_read_enabled(),
                 "write_enabled": state.cfg.shipping_write_available(),
                 "observation_enabled": state.cfg.shipping_observation_enabled,
                 "trusted_creation_enabled": false,
@@ -632,11 +640,8 @@ async fn contract_detail_fields(
             fields: row.fields,
         })
         .collect();
-    let _slot = state
-        .cfg
-        .shipping_simulator()
-        .then(|| shipping::journal::Slot::begin(&state.cfg, ord))
-        .transpose()?;
+    // 明细和地址均提交整单。关闭改址开关后仍需检查历史待核记录。
+    let _slot = shipping::journal::Slot::begin(&state.cfg, ord)?;
     let report = contracts::save_business_types(&state.upstream, session, ord, &updates)
         .await
         .map_err(ApiError::from)?;
@@ -736,6 +741,25 @@ async fn shipping_observation(
     Ok(Json(observation))
 }
 
+async fn manual_shipping(
+    State(state): State<Arc<AppState>>,
+    Path(ord): Path<String>,
+    payload: Result<Json<shipping::ManualAddress>, JsonRejection>,
+) -> ApiResult<Json<Value>> {
+    let Json(request) = payload.map_err(|_| ApiError::bad("手动改址参数无效"))?;
+    let reply = shipping::manual_address(
+        &state.cfg,
+        &state.upstream,
+        state.save_session.as_ref(),
+        path_positive_id("ord", &ord)?,
+        request,
+    )
+    .await?;
+    Ok(Json(
+        json!({"ok":true,"ord":reply.ord,"customer_id":reply.customer_id,"contract_version":reply.contract_version,"address_revision":reply.address_revision,"shipping_address":reply.shipping_address}),
+    ))
+}
+
 /// 合同当前收货地址：GET /v1/contracts/{ord}/shipping-address
 async fn get_contract_shipping_address(
     State(state): State<Arc<AppState>>,
@@ -755,6 +779,7 @@ async fn get_contract_shipping_address(
         "contract_version": reply.contract_version,
         "customer_id": reply.customer_id,
         "shipping_address": reply.shipping_address,
+        "address_revision": reply.address_revision,
     })))
 }
 
@@ -780,6 +805,7 @@ async fn set_contract_shipping_address(
         "contract_version": reply.contract_version,
         "customer_id": reply.customer_id,
         "shipping_address": reply.shipping_address,
+        "address_revision": reply.address_revision,
     })))
 }
 
@@ -1928,7 +1954,7 @@ mod tests {
                         |hint| hint.contains(if path.ends_with("shipping-addresses") {
                             "ZB_SHIPPING_LIST_TOKEN_FILE"
                         } else {
-                            "模拟"
+                            "ZB_SHIPPING_CONTRACT_ENABLED"
                         })
                     ),
                 "{path}: {body}"
@@ -2220,7 +2246,7 @@ mod tests {
                         |hint| hint.contains(if path.ends_with("shipping-addresses") {
                             "ZB_SHIPPING_LIST_TOKEN_FILE"
                         } else {
-                            "模拟"
+                            "ZB_SHIPPING_CONTRACT_ENABLED"
                         })
                     ),
                 "{path}: {body}"

@@ -41,6 +41,12 @@ jobs:
       - name: cargo test
         run: cargo test --locked
 
+      - name: 普通构建开单及合同地址隔离验收
+        run: |
+          cargo build --locked
+          python3 -B tools/shipping-loopback/order_smoke.py target/debug/zhibang-bridge
+          python3 -B tools/shipping-loopback/manual_address.py target/debug/zhibang-bridge
+
       - name: 收货地址隔离回环自测
         run: |
           cargo build --features shipping-simulator --locked

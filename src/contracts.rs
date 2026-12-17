@@ -63,6 +63,8 @@ pub struct SaveReport {
 pub enum SaveError {
     #[error("{0}")]
     Config(String),
+    #[error("合同审批状态或当前审批人无法确认，已停止保存")]
+    ApprovalConflict,
     #[error("{0}")]
     BadRequest(String),
     #[error("智邦合同保存失败：{0}")]
@@ -72,6 +74,7 @@ pub enum SaveError {
 impl From<SaveError> for ApiError {
     fn from(err: SaveError) -> Self {
         match err {
+            SaveError::ApprovalConflict => ApiError::conflict("state_conflict", err.to_string()),
             SaveError::Config(message) => ApiError::config(message).with_hint(
                 "在网关配置 ZB_SAVE_USER / ZB_SAVE_PASSWORD（账号需具备智邦「合同修改」权限）",
             ),
@@ -199,6 +202,30 @@ pub(crate) fn parse_contract_page(html: &str) -> Result<ContractPage> {
     })
 }
 
+pub(crate) fn allows_status(status: &Value) -> bool {
+    matches!(
+        status.as_str(),
+        Some("无需审批" | "审批通过" | "通过" | "未审核")
+    )
+}
+
+/// 修改页字段会随整单提交。先检查原始值，避免表单编码把 null 变成空串。
+pub(crate) fn check_write_approval(root: &Value) -> Result<(), SaveError> {
+    let mut seen = BTreeSet::new();
+    for field in crate::shipping::header_leaf_fields(root) {
+        let key = field["dbname"].as_str().unwrap_or_default();
+        let accepted = match key.trim().to_ascii_lowercase().as_str() {
+            "spstatus" => key == "SpStatus" && allows_status(&field["value"]),
+            "cursp" => key == "CurSp" && field["value"] == "",
+            _ => continue,
+        };
+        if !accepted || !seen.insert(key) {
+            return Err(SaveError::ApprovalConflict);
+        }
+    }
+    Ok(())
+}
+
 fn check_modify(page: &ContractPage) -> Result<(), SaveError> {
     if page.uistate == "modify" {
         return Ok(());
@@ -227,6 +254,7 @@ pub(crate) fn build_save_form(
     page: &ContractPage,
     updates: &[RowUpdate],
 ) -> Result<PreparedSave, SaveError> {
+    check_write_approval(&page.root)?;
     let listviews = listview_ids(&page.root);
     let mut form = collect_header_fields(&page.root).map_err(as_upstream)?;
     // listview 字段在页面模型里的 value 是空串，真实数据要序列化成自定义表格参数；

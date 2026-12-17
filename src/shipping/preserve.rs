@@ -155,6 +155,7 @@ pub(super) fn form(
     root: &Value,
     info: &ContractAddressInfo,
     desired: &ShippingSnapshot,
+    formal_source: Option<&ShippingSource>,
 ) -> Result<Vec<(String, String)>> {
     let mut layout = Layout::default();
     for group in root["groups"].as_array().context("缺少表头")? {
@@ -171,17 +172,25 @@ pub(super) fn form(
         let mut names = HashSet::new();
         ensure!(!grid.headers.is_empty(), "空表头");
         for header in grid.headers {
-            ensure!(
-                names.insert(name(header)?.to_ascii_lowercase()) && header["cansave"] == true,
-                "列重复或无法保存"
-            );
+            ensure!(names.insert(name(header)?.to_ascii_lowercase()), "列重复");
         }
         let columns = contracts::save_columns(grid);
+        ensure!(!columns.is_empty(), "没有可保存列");
+        let positions: Vec<usize> = columns.iter().map(|(_, index)| *index).collect();
+        let position_by_dbname: BTreeMap<&str, usize> = columns
+            .iter()
+            .enumerate()
+            .map(|(position, (dbname, _))| (dbname.as_str(), position))
+            .collect();
         let mut rows = Vec::new();
         for row in grid.rows {
             let cells = row.as_array().context("表格行损坏")?;
-            ensure!(cells.len() == columns.len(), "行宽与列数不符");
-            rows.push(cells.iter().map(text).collect::<Result<Vec<_>>>()?);
+            ensure!(cells.len() == grid.headers.len(), "行宽与列数不符");
+            let mut values = Vec::with_capacity(columns.len());
+            for index in &positions {
+                values.push(text(&cells[*index])?);
+            }
+            rows.push(values);
         }
         ensure!(
             id != contracts::CONTRACT_LIST || !rows.is_empty(),
@@ -196,21 +205,71 @@ pub(super) fn form(
                 rows.push(vec![String::new(); columns.len()]);
             }
             ensure!(rows.len() == 1, "地址行不唯一");
-            for (column, value) in [
-                (&info.columns.recipient, &desired.recipient),
-                (&info.columns.mobile, &desired.mobile),
-                (&info.columns.phone, &desired.phone),
-                (&info.columns.address, &desired.address),
-                (&info.columns.postal_code, &desired.postal_code),
-            ] {
-                ensure!(columns[column.index].0 == column.dbname, "地址列不一致");
-                let value = value.as_deref().unwrap_or_default();
-                ensure!(
-                    !value.contains(['\x01', '\x02', '\x03', '\x04', '\0'])
-                        && !value.starts_with("__json:"),
-                    "地址值无法安全编码"
-                );
-                rows[0][column.index] = value.to_owned();
+            if let Some(source) = formal_source {
+                let raw_id = source.raw_id.as_str();
+                ensure!(!raw_id.is_empty(), "来源地址主键为空");
+                let area_id = source.area_id.as_deref().context("来源地址缺少地区主键")?;
+                let recipient = source
+                    .snapshot
+                    .recipient
+                    .as_deref()
+                    .context("来源地址缺少收件人姓名")?;
+                for (dbname, value) in [
+                    ("addressId", raw_id),
+                    ("receiver", recipient),
+                    ("Areaid", area_id),
+                    (
+                        "mobile",
+                        source.snapshot.mobile.as_deref().unwrap_or_default(),
+                    ),
+                    (
+                        "phone",
+                        source.snapshot.phone.as_deref().unwrap_or_default(),
+                    ),
+                    (
+                        "AllAddress",
+                        source.snapshot.address.as_deref().unwrap_or_default(),
+                    ),
+                    (
+                        "zip",
+                        source.snapshot.postal_code.as_deref().unwrap_or_default(),
+                    ),
+                    (
+                        "DeliveryRemark",
+                        source.remark.as_deref().unwrap_or_default(),
+                    ),
+                ] {
+                    let Some(position) = position_by_dbname.get(dbname).copied() else {
+                        continue;
+                    };
+                    ensure!(
+                        !value.contains(['\x01', '\x02', '\x03', '\x04', '\0'])
+                            && !value.starts_with("__json:"),
+                        "地址值无法安全编码"
+                    );
+                    rows[0][position] = value.to_owned();
+                }
+            } else {
+                for (column, value) in [
+                    (&info.columns.recipient, &desired.recipient),
+                    (&info.columns.mobile, &desired.mobile),
+                    (&info.columns.phone, &desired.phone),
+                    (&info.columns.address, &desired.address),
+                    (&info.columns.postal_code, &desired.postal_code),
+                ] {
+                    let position = position_by_dbname
+                        .get(column.dbname.as_str())
+                        .copied()
+                        .context("地址快照列不可保存")?;
+                    ensure!(columns[position].0 == column.dbname, "地址列不一致");
+                    let value = value.as_deref().unwrap_or_default();
+                    ensure!(
+                        !value.contains(['\x01', '\x02', '\x03', '\x04', '\0'])
+                            && !value.starts_with("__json:"),
+                        "地址值无法安全编码"
+                    );
+                    rows[0][position] = value.to_owned();
+                }
             }
         }
         layout.fields.push((
