@@ -159,6 +159,10 @@ def save_conflict(contract, addresses, field):
         return 'state_conflict'
     if contract['address_rows'] != [blank_contract_address()]:
         return 'address_conflict'
+    if field('__completion') == '1' and not field('__address'):
+        if parse_form_table(field('b_f_sv_addresslist')) != (CONTRACT_ADDRESS_COLUMNS, contract['address_rows']):
+            return 'address_conflict'
+        return None
     rows = [row for row in addresses.get(customer, []) if 'sa_' + opaque(
         f'shipping-address-id-v1|{customer}|{row[0]}') == field('__address')]
     if len(rows) != 1:
@@ -332,7 +336,7 @@ def contract_page_root(contract):
                         "id": "contractlist",
                         "headers": [
                             {"dbname": 'id' if name == 'Id' else name, "cansave": True,
-                             **({'source': {'options': [{'v': '正常'}, {'v': '赠送'}]}}
+                             **({'source': {'options': [{'v': '正常'}, {'v': '赠送'}, {'v': '促销'}]}}
                                 if name == 'sysIcusIInheritIdIidI4102' else {})}
                             for name in contract['columns']
                         ],
@@ -623,19 +627,40 @@ class LoopbackHandler(BaseHTTPRequestHandler):
                 self._send(409, conflict, 'text/plain')
                 return
 
-            if detail and apply_mode:
+            completion = field('__completion') == '1' and not detail
+            if (detail or completion) and apply_mode:
                 columns, rows = parse_form_table(field('b_f_sv_contractlist'))
                 expected = ['id' if key == 'Id' else key for key in contract['columns']]
                 if (columns != expected or len(rows) != len(contract['contract_rows'])
                         or any(len(row) != len(columns) for row in rows)):
                     self._send(400)
                     return
+                if completion:
+                    allowed = {'sysIcusIInheritIdIidI' + suffix for suffix in ('4023','4102','4089','4090','4091')}
+                    if (field('b_f_sv_remark') != contract['remark'] or any(
+                            value != original and name not in allowed
+                            for old, new in zip(contract['contract_rows'], rows)
+                            for name, original, value in zip(columns, old, new))):
+                        self._send(409)
+                        return
+                    if field('__address'):
+                        contract['address_rows'] = parse_form_table(field('b_f_sv_addresslist'))[1]
+                        contract['address_row_id'] = str(self.state.next_line_id)
+                        self.state.next_line_id += 1
                 contract['contract_rows'] = rows
                 for item, row in zip(contract.get('details', {}).get('contractlist', []), rows):
                     for name, value in zip(columns, row):
                         if name.startswith('sysIcusIInheritIdIidI'):
                             item[name] = value
-                self.state.next_timestamp(contract)
+                if completion:
+                    contract['savetimestamp'] = field('__commit_version')
+                    if mode == 'race_after':
+                        self.state.next_timestamp(contract)
+                    if mode == 'submit_after':
+                        contract['approval'] = '待审批'
+                        contract['approver'] = '模拟审批人'
+                else:
+                    self.state.next_timestamp(contract)
                 self.state.detail_applied[ord_value] = self.state.detail_applied.get(ord_value, 0) + 1
             elif apply_mode:
                 if field("b_f_sv_remark") != contract["remark"]:
@@ -843,7 +868,7 @@ class LoopbackHandler(BaseHTTPRequestHandler):
             detail = contract.get('observation_fixture', {**contract.get('details', {}), 'ord': ord_value, **data, 'address': snapshot,
                 'addresslist': [] if address == blank_contract_address() else [dict(
                     zip(CONTRACT_ADDRESS_COLUMNS, address), addressId=contract.get('address_row_id', address[0]))],
-                'SpStatus': contract['approval'], 'CurSp': '', 'contract_version': contract['savetimestamp'],
+                'SpStatus': contract['approval'], 'CurSp': contract.get('approver', ''), 'contract_version': contract['savetimestamp'],
                 'contractlist': contract.get('details', {}).get('contractlist', [])})
             envelope = {'Code': 200, 'Msg': 'OK', 'Data': detail, **contract.get('detail_status', {})}
         self._send_json(200, envelope)
@@ -994,12 +1019,12 @@ class Client:
         )
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                if path.endswith('/shipping-observation') or '/detail-submissions' in path:
+                if path.endswith('/shipping-observation') or '-submissions' in path:
                     assert resp.headers['Cache-Control'] == 'no-store'
                 raw = resp.read()
                 return resp.status, parse_response(raw)
         except urllib.error.HTTPError as exc:
-            if path.endswith('/shipping-observation') or '/detail-submissions' in path:
+            if path.endswith('/shipping-observation') or '-submissions' in path:
                 assert exc.headers['Cache-Control'] == 'no-store'
             raw = exc.read()
             return exc.code, parse_response(raw)
@@ -1258,6 +1283,14 @@ def run_self_test(bridge_bin):
     step('离线审批人员观测比对，未获实时提交凭证始终拒写')
     approval_evidence.self_test()
     from detail_submissions import exercise, upgrade
+    from completion import exercise as check_completion
+    step('一次补全、首次保存送审、版本漂移和断开重启')
+    with tempfile.TemporaryDirectory(prefix='zb-completion-') as directory:
+        runtime = LoopbackRuntime(bridge_bin, directory)
+        try:
+            check_completion(runtime, Client, capabilities, pick_free_port, json_bytes)
+        finally:
+            runtime.close()
     from split_gifts import exercise as check_split_gifts
     with tempfile.TemporaryDirectory(prefix='zb-detail-upgrade-') as directory:
         runtime = LoopbackRuntime(bridge_bin, directory)

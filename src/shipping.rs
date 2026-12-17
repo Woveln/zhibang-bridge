@@ -1484,6 +1484,7 @@ fn verify_contract_has_snapshot_grids(root: &Value) -> ApiResult<()> {
     Ok(())
 }
 
+pub(crate) mod completion;
 pub(crate) mod journal;
 pub(crate) mod observation;
 mod preserve;

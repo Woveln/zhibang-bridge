@@ -52,6 +52,14 @@ pub fn router(state: Arc<AppState>) -> Router {
             post(contract_detail_fields),
         )
         .route(
+            "/v1/contracts/{ord}/completion-submissions",
+            post(contracts::submissions::submit),
+        )
+        .route(
+            "/v1/contracts/{ord}/completion-submissions/{request_id}",
+            get(contracts::submissions::lookup),
+        )
+        .route(
             "/v1/contracts/{ord}/detail-submissions",
             post(contracts::submissions::submit),
         )
@@ -88,7 +96,8 @@ pub fn router(state: Arc<AppState>) -> Router {
 
 async fn observation_cache_policy(request: axum::extract::Request, next: Next) -> Response {
     let observation = request.uri().path().ends_with("/shipping-observation")
-        || request.uri().path().contains("/detail-submissions");
+        || request.uri().path().contains("/detail-submissions")
+        || request.uri().path().contains("/completion-submissions");
     let mut response = next.run(request).await;
     if observation {
         response.headers_mut().insert(
@@ -116,7 +125,8 @@ async fn guard(
     if auth_exempt(request.uri().path()) {
         return next.run(request).await;
     }
-    if request.uri().path().contains("/detail-submissions")
+    if (request.uri().path().contains("/detail-submissions")
+        || request.uri().path().contains("/completion-submissions"))
         && (state
             .cfg
             .access_token
@@ -179,6 +189,7 @@ async fn contract_capabilities(State(state): State<Arc<AppState>>) -> ApiResult<
         "create":{"mode":if simulator {"receipt_ord"} else {"none"}},
         "customer":if simulator {json!({"namespace":"mobile.customer.ord","selector":"CompanyId","receipt_id":"Data.CompanyId","detail_id":"Data.CompanyId"})} else {json!({"namespace":"","selector":"","receipt_id":"","detail_id":""})},
         "approval":{"source":"Data.SpStatus","status_map_version":if simulator {"approval/v1"} else {""}},
+        "completion":{"submission_schema":if contracts::submissions::completion_enabled(&state) {contracts::submissions::COMPLETION} else {""},"write_guard":"none"},
         "detail":{"read_schema":if simulator {"contract-detail/v1"} else {""},"write_guard":"none","proof_ref":"",
             "submission_schema":if contracts::submissions::enabled(&state) {contracts::submissions::SCHEMA} else {""}},
         "shipping":{"version":shipping::CONTRACT_VERSION,"list":simulator && state.cfg.shipping_customer_list_read_enabled(),"read":simulator && state.cfg.shipping_contract_read_enabled(),"write_guard":if simulator && state.cfg.shipping_write_available() {"atomic_version"} else {"none"},"proof_ref":if simulator && state.cfg.shipping_write_available() {"loopback/shipping/atomic/v1"} else {""}}
@@ -869,6 +880,11 @@ pub fn route_list() -> Vec<(&'static str, &'static str)> {
         ("POST", "/v1/price-schemes/refresh"),
         ("POST", "/v1/contracts/{ord}/detail-fields"),
         ("POST", "/v1/contracts/{ord}/detail-submissions"),
+        ("POST", "/v1/contracts/{ord}/completion-submissions"),
+        (
+            "GET",
+            "/v1/contracts/{ord}/completion-submissions/{request_id}",
+        ),
         ("GET", "/v1/contracts/{ord}/detail-submissions/{request_id}"),
         ("GET", "/v1/customers/{customer_id}/shipping-addresses"),
         ("GET", "/v1/contracts/{ord}/shipping-address"),

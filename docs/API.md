@@ -404,6 +404,20 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
 失败时 `parsed=0` 或 `failures>0` 都不会用残缺数据覆盖旧镜像；错误文案带计数与失败样例，
 排障见 [OPERATIONS.md](OPERATIONS.md#排障)。
 
+### POST /v1/contracts/{ord}/completion-submissions
+
+仅回环模拟支持 `completion-submission/v1`。除下方明细提交开关外，还要求合同读取、客户地址列表和模拟设址能力全部可用。先核对 `/v1/contracts/capabilities` 的 `completion.submission_schema`。`completion.write_guard` 和 `detail.write_guard` 保持 `none`。生产关闭。POST 和 GET 均需唯一 Bearer，响应 `Cache-Control: no-store`。
+
+```json
+{"request_id":"61b10ac5-0279-46ef-93f0-f48faf8d4494","customer_id":7,"expected_number":"DEMO","expected_contract_version":"r1","expected_non_address_digest":"bill1_示意","rows":[{"row_id":64,"business_type":"正常","fields":{"sysIcusIInheritIdIidI4023":"模拟物流"},"expected_fields":{"sysIcusIInheritIdIidI4102":"","sysIcusIInheritIdIidI4023":""}}],"shipping_selection":{"address_id":"sa_示意","expected_address_version":"v1_示意"}}
+```
+
+冻结同一份 `shipping-observation` 的 `contract_version`、`non_address_digest` 和经详情核实的行原值。`rows` 非空，`business_type` 对应 4102，`fields` 只接受完整字段名的 4023、4089、4090、4091。`expected_fields` 用完整字段名逐项给出字符串原值，键集合必须与更新目标相同。缺列与空字符串有别。仅支持空址、无需审批且无当前审批人的合同。省略 `shipping_selection` 时保留空址。提供时从同客列表冻结地址键及版本。按原值、行集合与版本校验，一张表单单发。请求摘要沿用下方算法，首行改为 `completion-submission/v1`。
+
+### GET /v1/contracts/{ord}/completion-submissions/{request_id}
+
+仅查本地记录，404 不能证明未发。与明细提交共用合同锁、请求键及未决阻断。旧接口入参不变，禁止降级重发。响应沿用明细提交报告，并有 `contract_version`、`approval_status`、`approver_present`，未核实时为 null。只有 200 `confirmed` 可继续。首次保存后若整单与地址回读匹配且进入待审批，返回 202 `approval_pending`、`ok=false`、`upstream_report=saved`、`independently_verified=true`、`approval_status=待审批`、`approver_present=true`。仅证明当前审批人非空，不证明身份或审批通过。断开或回读异常返回 202 `pending`。所有 202 均停写，仅查证，不换键、不重发。
+
 ### POST /v1/contracts/{ord}/detail-submissions
 
 隔离协议 `detail-submission/v1`。仅在 `shipping-simulator` 构建加 `--shipping-simulator`、本机回环、`ZB_DETAIL_SUBMISSIONS_ENABLED=1`、配置保存和 OpenAPI 身份时可用。正式环境关闭。POST 与下述 GET 都必须配置并提供唯一 Bearer，所有响应 `Cache-Control: no-store`。先核对 `/v1/contracts/capabilities` 中 `detail.submission_schema` 与此协议一致。`detail.write_guard` 仍为 `none`，没有原子版本保护。旧 `detail-fields` 不接受 `request_id`，不得用于降级重发。

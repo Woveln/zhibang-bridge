@@ -246,15 +246,18 @@ fn check_modify(page: &ContractPage) -> Result<(), SaveError> {
 }
 
 #[derive(Debug)]
-struct PreparedSave {
-    row_ids: BTreeSet<i64>,
+pub(crate) struct PreparedSave {
+    pub(crate) row_ids: BTreeSet<i64>,
     form: Vec<(String, String)>,
     rows: Vec<RowOutcome>,
-    notes: Vec<String>,
+    pub(crate) notes: Vec<String>,
     logistics_skip_reason: Option<logistics_skip::Reason>,
 }
 
-fn build_save_form(page: &ContractPage, updates: &[RowUpdate]) -> Result<PreparedSave, SaveError> {
+pub(crate) fn build_save_form(
+    page: &ContractPage,
+    updates: &[RowUpdate],
+) -> Result<PreparedSave, SaveError> {
     let listviews = listview_ids(&page.root);
     let mut form = collect_header_fields(&page.root).map_err(as_upstream)?;
     // listview 字段在页面模型里的 value 是空串，真实数据要序列化成自定义表格参数；
