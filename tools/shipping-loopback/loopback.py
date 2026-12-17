@@ -239,6 +239,7 @@ class LoopbackState:
             "contract_detail": 0,
         }
         self.save_counts = {}
+        self.detail_applied = {}
         self.corrupted_header_fields = []
         self.corrupted_contractlist = []
         # 预置一张合同：ord=48，客户 7，空地址表。
@@ -276,7 +277,7 @@ class LoopbackState:
         contract['details'].update(Title=payload.get('Title', ''), Money1=total, FkDays='0',
                                    Intro2=remark, Intro4=payload.get('DeliveryAddress', ''),
                                    Intro5=payload.get('DeliveryWay', ''), contractlist=items)
-        contract['columns'] = sorted(set().union(*(line.keys() for line in items)))
+        contract['columns'] = sorted({'sysIcusIInheritIdIidI4102', 'sysIcusIInheritIdIidI4023'}.union(*(line.keys() for line in items)))
         contract['contract_rows'] = [[str(line.get(k, '')) for k in contract['columns']] for line in items]
         return contract
 
@@ -292,6 +293,7 @@ class LoopbackState:
 def contract_page_root(contract):
     rows = [list(row) for row in contract["address_rows"]]
     return {
+        "ord": contract['ord'],
         "uistate": contract["uistate"],
         "uistatetext": "修改" if contract["uistate"] == "modify" else "查看",
         "savetimestamp": contract["savetimestamp"],
@@ -329,7 +331,9 @@ def contract_page_root(contract):
                     {
                         "id": "contractlist",
                         "headers": [
-                            {"dbname": name, "cansave": True}
+                            {"dbname": 'id' if name == 'Id' else name, "cansave": True,
+                             **({'source': {'options': [{'v': '正常'}, {'v': '赠送'}]}}
+                                if name == 'sysIcusIInheritIdIidI4102' else {})}
                             for name in contract['columns']
                         ],
                         "rows": [list(row) for row in contract["contract_rows"]],
@@ -613,17 +617,32 @@ class LoopbackHandler(BaseHTTPRequestHandler):
                 self.state.next_timestamp(contract)
             if mode == 'race_source':
                 self.state.addresses[7][1][1] = '变化'
-            conflict = save_conflict(contract, self.state.addresses, field)
+            detail = not field('__commit_version')
+            conflict = None if detail else save_conflict(contract, self.state.addresses, field)
             if conflict:
                 self._send(409, conflict, 'text/plain')
                 return
 
-            if apply_mode:
+            if detail and apply_mode:
+                columns, rows = parse_form_table(field('b_f_sv_contractlist'))
+                expected = ['id' if key == 'Id' else key for key in contract['columns']]
+                if (columns != expected or len(rows) != len(contract['contract_rows'])
+                        or any(len(row) != len(columns) for row in rows)):
+                    self._send(400)
+                    return
+                contract['contract_rows'] = rows
+                for item, row in zip(contract.get('details', {}).get('contractlist', []), rows):
+                    for name, value in zip(columns, row):
+                        if name.startswith('sysIcusIInheritIdIidI'):
+                            item[name] = value
+                self.state.next_timestamp(contract)
+                self.state.detail_applied[ord_value] = self.state.detail_applied.get(ord_value, 0) + 1
+            elif apply_mode:
                 if field("b_f_sv_remark") != contract["remark"]:
                     self.state.corrupted_header_fields.append(ord_value)
                 line_table = parse_form_table(field("b_f_sv_contractlist"))
                 expected_lines = (
-                    contract['columns'],
+                    ['id' if key == 'Id' else key for key in contract['columns']],
                     [list(row) for row in contract["contract_rows"]],
                 )
                 if line_table != expected_lines:
@@ -642,6 +661,9 @@ class LoopbackHandler(BaseHTTPRequestHandler):
                 if mode == 'race_after':
                     self.state.next_timestamp(contract)
 
+        if mode == 'disconnect_apply':
+            self.close_connection = True
+            return
         if mode == 'slow_apply':
             self.state.release_slow_save.wait(timeout=4)
         elif should_sleep:
@@ -900,6 +922,7 @@ class LoopbackRuntime:
                 "ZB_HTTP_TIMEOUT_SECONDS": "1",
                 "ZB_SHIPPING_ADDRESSES_ENABLED": "1",
                 "ZB_SHIPPING_OBSERVATION_ENABLED": "1",
+                "ZB_DETAIL_SUBMISSIONS_ENABLED": "1",
                 "ZB_SHIPPING_ADDRESS_WRITE_ENABLED": "1",
                 "RUST_LOG": "warn",
             }
@@ -957,12 +980,12 @@ class Client:
         )
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                if path.endswith('/shipping-observation'):
+                if path.endswith('/shipping-observation') or '/detail-submissions' in path:
                     assert resp.headers['Cache-Control'] == 'no-store'
                 raw = resp.read()
                 return resp.status, parse_response(raw)
         except urllib.error.HTTPError as exc:
-            if path.endswith('/shipping-observation'):
+            if path.endswith('/shipping-observation') or '/detail-submissions' in path:
                 assert exc.headers['Cache-Control'] == 'no-store'
             raw = exc.read()
             return exc.code, parse_response(raw)
@@ -1141,6 +1164,14 @@ def run_self_test(bridge_bin):
     import approval_evidence
     step('离线审批人员观测比对，未获实时提交凭证始终拒写')
     approval_evidence.self_test()
+    from detail_submissions import exercise
+    step('明细单发、断开、双进程重启及损坏账本')
+    with tempfile.TemporaryDirectory(prefix='zb-detail-') as directory:
+        runtime = LoopbackRuntime(bridge_bin, directory)
+        try:
+            exercise(runtime, Client, capabilities, pick_free_port, json_bytes)
+        finally:
+            runtime.close()
     with tempfile.TemporaryDirectory(prefix="zb-shipping-loopback-") as state_dir:
         runtime = LoopbackRuntime(bridge_bin, state_dir)
         try:

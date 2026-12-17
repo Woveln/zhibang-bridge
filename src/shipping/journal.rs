@@ -11,7 +11,7 @@ pub(super) struct Record {
     pub digest: [u8; 32],
 }
 
-pub(super) struct Slot {
+pub(crate) struct Slot {
     _lock: File,
     directory: File,
     path: PathBuf,
@@ -101,12 +101,28 @@ impl Slot {
         })
     }
 
-    pub(super) fn begin(cfg: &Config, ord: u64) -> ApiResult<Self> {
+    pub(crate) fn begin(cfg: &Config, ord: u64) -> ApiResult<Self> {
+        let slot = Self::for_detail(cfg, ord)?;
+        slot.check_detail_idle()?;
+        Ok(slot)
+    }
+
+    pub(crate) fn for_detail(cfg: &Config, ord: u64) -> ApiResult<Self> {
         let slot = Self::lock(cfg, ord)?;
         if slot.read()?.is_some() {
             return Err(busy());
         }
         Ok(slot)
+    }
+
+    pub(crate) fn detail_path(&self) -> PathBuf {
+        self.path.with_extension("detail-v1")
+    }
+
+    pub(crate) fn sync_directory(&self) -> ApiResult<()> {
+        self.directory
+            .sync_all()
+            .map_err(|_| ApiError::config("无法同步合同状态目录"))
     }
 
     // GET 即使遇到占用或损坏也可只读上游，但不能据此解除待对账状态。

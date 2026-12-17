@@ -52,6 +52,14 @@ pub fn router(state: Arc<AppState>) -> Router {
             post(contract_detail_fields),
         )
         .route(
+            "/v1/contracts/{ord}/detail-submissions",
+            post(contracts::submissions::submit),
+        )
+        .route(
+            "/v1/contracts/{ord}/detail-submissions/{request_id}",
+            get(contracts::submissions::lookup),
+        )
+        .route(
             "/v1/customers/{customer_id}/shipping-addresses",
             get(customer_shipping_addresses),
         )
@@ -79,7 +87,8 @@ pub fn router(state: Arc<AppState>) -> Router {
 }
 
 async fn observation_cache_policy(request: axum::extract::Request, next: Next) -> Response {
-    let observation = request.uri().path().ends_with("/shipping-observation");
+    let observation = request.uri().path().ends_with("/shipping-observation")
+        || request.uri().path().contains("/detail-submissions");
     let mut response = next.run(request).await;
     if observation {
         response.headers_mut().insert(
@@ -106,6 +115,16 @@ async fn guard(
 ) -> Response {
     if auth_exempt(request.uri().path()) {
         return next.run(request).await;
+    }
+    if request.uri().path().contains("/detail-submissions")
+        && (state
+            .cfg
+            .access_token
+            .as_deref()
+            .is_none_or(|token| token.trim().is_empty())
+            || headers.get_all("authorization").iter().count() != 1)
+    {
+        return ApiError::unauthorized("明细提交需要唯一 Bearer 鉴权").into_response();
     }
     let Some(expected) = &state.cfg.access_token else {
         return next.run(request).await;
@@ -160,7 +179,8 @@ async fn contract_capabilities(State(state): State<Arc<AppState>>) -> ApiResult<
         "create":{"mode":if simulator {"receipt_ord"} else {"none"}},
         "customer":if simulator {json!({"namespace":"mobile.customer.ord","selector":"CompanyId","receipt_id":"Data.CompanyId","detail_id":"Data.CompanyId"})} else {json!({"namespace":"","selector":"","receipt_id":"","detail_id":""})},
         "approval":{"source":"Data.SpStatus","status_map_version":if simulator {"approval/v1"} else {""}},
-        "detail":{"read_schema":if simulator {"contract-detail/v1"} else {""},"write_guard":"none","proof_ref":""},
+        "detail":{"read_schema":if simulator {"contract-detail/v1"} else {""},"write_guard":"none","proof_ref":"",
+            "submission_schema":if contracts::submissions::enabled(&state) {contracts::submissions::SCHEMA} else {""}},
         "shipping":{"version":shipping::CONTRACT_VERSION,"list":simulator && state.cfg.shipping_customer_list_read_enabled(),"read":simulator && state.cfg.shipping_contract_read_enabled(),"write_guard":if simulator && state.cfg.shipping_write_available() {"atomic_version"} else {"none"},"proof_ref":if simulator && state.cfg.shipping_write_available() {"loopback/shipping/atomic/v1"} else {""}}
     });
     Ok((
@@ -522,14 +542,14 @@ struct DetailFieldsRequest {
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct DetailRowRequest {
+pub(crate) struct DetailRowRequest {
     /// 智邦合同明细行 Id（合同详情 contractlist[].Id）。
-    row_id: i64,
+    pub(crate) row_id: i64,
     #[serde(default)]
-    business_type: Option<String>,
+    pub(crate) business_type: Option<String>,
     /// 其它明细列：页面 dbname → 文本值；数值列也按字符串原样提交。
     #[serde(default)]
-    fields: std::collections::BTreeMap<String, String>,
+    pub(crate) fields: std::collections::BTreeMap<String, String>,
 }
 
 /// 合同明细自定义字段写入（业务类型 / 销售行为）。
@@ -558,6 +578,11 @@ async fn contract_detail_fields(
             fields: row.fields,
         })
         .collect();
+    let _slot = state
+        .cfg
+        .shipping_simulator()
+        .then(|| shipping::journal::Slot::begin(&state.cfg, ord))
+        .transpose()?;
     let report = contracts::save_business_types(&state.upstream, session, ord, &updates)
         .await
         .map_err(ApiError::from)?;
@@ -573,7 +598,7 @@ async fn contract_detail_fields(
 }
 
 /// 路径里的客户/合同 ID：只接受规范的十进制正整数（不含前导零）。
-fn path_positive_id(name: &str, raw: &str) -> ApiResult<u64> {
+pub(crate) fn path_positive_id(name: &str, raw: &str) -> ApiResult<u64> {
     if raw.is_empty()
         || (raw.len() > 1 && raw.starts_with('0'))
         || !raw.bytes().all(|byte| byte.is_ascii_digit())
@@ -843,6 +868,8 @@ pub fn route_list() -> Vec<(&'static str, &'static str)> {
         ("GET", "/v1/price-schemes/{id}"),
         ("POST", "/v1/price-schemes/refresh"),
         ("POST", "/v1/contracts/{ord}/detail-fields"),
+        ("POST", "/v1/contracts/{ord}/detail-submissions"),
+        ("GET", "/v1/contracts/{ord}/detail-submissions/{request_id}"),
         ("GET", "/v1/customers/{customer_id}/shipping-addresses"),
         ("GET", "/v1/contracts/{ord}/shipping-address"),
         ("PUT", "/v1/contracts/{ord}/shipping-address"),

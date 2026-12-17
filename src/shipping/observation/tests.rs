@@ -22,6 +22,19 @@ fn observe(doc: &Value, baseline: Option<&str>) -> Result<Value> {
 }
 
 #[test]
+fn company_name_is_not_a_key_and_numeric_conflicts_fail() {
+    let mut doc = native();
+    doc["Data"]["Company"] = json!("样例客户");
+    assert!(observe(&doc, None).unwrap()["reported_customer_id"].is_null());
+    doc["Data"]["CompanyId"] = json!(7);
+    assert_eq!(observe(&doc, None).unwrap()["reported_customer_id"], 7);
+    for value in [json!(8), json!("8"), json!("07")] {
+        doc["Data"]["Company"] = value;
+        assert!(observe(&doc, None).is_err());
+    }
+}
+
+#[test]
 fn error_envelopes_never_produce_a_digest_or_match() {
     let mut request: Request =
         serde_json::from_value(json!({"expected_number":"SAMPLE-A"})).unwrap();

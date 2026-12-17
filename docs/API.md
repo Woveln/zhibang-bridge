@@ -404,6 +404,26 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
 失败时 `parsed=0` 或 `failures>0` 都不会用残缺数据覆盖旧镜像；错误文案带计数与失败样例，
 排障见 [OPERATIONS.md](OPERATIONS.md#排障)。
 
+### POST /v1/contracts/{ord}/detail-submissions
+
+隔离协议 `detail-submission/v1`。仅在 `shipping-simulator` 构建加 `--shipping-simulator`、本机回环、`ZB_DETAIL_SUBMISSIONS_ENABLED=1`、配置保存和 OpenAPI 身份时可用。正式环境关闭。POST 与下述 GET 都必须配置并提供唯一 Bearer，所有响应 `Cache-Control: no-store`。先核对 `/v1/contracts/capabilities` 中 `detail.submission_schema` 与此协议一致。`detail.write_guard` 仍为 `none`，没有原子版本保护。旧 `detail-fields` 不接受 `request_id`，不得用于降级重发。
+
+```json
+{"request_id":"61b10ac5-0279-46ef-93f0-f48faf8d4494","business_type":"正常","rows":[{"row_id":64,"fields":{"sysIcusIInheritIdIidI4023":"模拟物流"}}]}
+```
+
+`application/json`，请求键为小写 UUIDv4。`rows` 非空，正整数行号唯一，行级业务类型可覆盖可选默认值。仅允许自定义明细列 `sysIcusIInheritIdIidI` 加数字，4102 用 `business_type`。重复 JSON 键、跳过列、未校验下拉、空操作均拒绝。首次发送前冻结完整 UTF-8 请求字节。`request_digest` 是 `SHA256(b"detail-submission/v1\n" + ascii(ord) + b"\n" + 原始请求字节)` 的 64 位小写十六进制，ord 为规范十进制。含请求键，不重排或补换行。
+
+返回直接 JSON 对象，含 `schema`、`tenant`（`loopback`）、`ord`、`request_id`、`request_digest`、`ok`、`state` 和下列证据。HTTP 200 `confirmed` 要求 `upstream_report="saved"` 且独立详情核对成功。HTTP 202 `pending` 返回 `ok=false`，禁止接续写入。
+
+- `attempted` 为 `true` 表示调用过单发保存，发送阶段中断且无法确定时为 `null`。`upstream_report` 为 `saved` 或 `unknown`。
+- `readback_matches` 为 `true`、`false` 或 `null`（无可靠回读）。`independently_verified` 仅表示独立详情的合同、客户、请求行和指定字段匹配。即使匹配，也不能单凭回读认领超时提交。
+- `actual_save_count` 恒为 `null`，`retry_allowed` 恒为 `false`。调用方关闭 POST 重试及跳转，超时、断开或异常只查证。
+
+### GET /v1/contracts/{ord}/detail-submissions/{request_id}
+
+只读本地已持久化证据，200/202 与 POST 同结构。404 `not_found` 不证明未发送。409 `state_conflict` 包括并发占用、同键异体、跨合同复用、未决换键、记录损坏。同键同体已有记录只读返回。抢占成功后即使修改页校验失败，键也不可复用。相同来源、账套与 `ZB_STATE_DIR` 下跨重启不自动过期。不得删除、回滚或切换目录解除未决。
+
 ### POST /v1/contracts/{ord}/detail-fields
 
 经老版 WebForms「合同修改」页补写合同**明细自定义字段**。常用值是业务类型

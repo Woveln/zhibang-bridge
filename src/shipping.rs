@@ -1055,7 +1055,7 @@ fn field_dbname(field: &Value) -> &str {
         .unwrap_or_default()
 }
 
-fn parse_contract_customer_id(root: &Value) -> Result<u64> {
+pub(crate) fn parse_contract_customer_id(root: &Value) -> Result<u64> {
     let mut values = Vec::new();
     for field in header_leaf_fields(root) {
         let dbname = field_dbname(field);
@@ -1463,7 +1463,7 @@ fn verify_contract_has_snapshot_grids(root: &Value) -> ApiResult<()> {
     Ok(())
 }
 
-mod journal;
+pub(crate) mod journal;
 pub(crate) mod observation;
 mod preserve;
 pub(crate) mod readonly;

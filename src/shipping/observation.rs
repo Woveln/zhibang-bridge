@@ -103,7 +103,7 @@ fn field_types(line: &Value) -> Result<Value> {
     )
 }
 
-pub(super) struct UniqueKeys;
+pub(crate) struct UniqueKeys;
 
 impl<'de> serde::de::Visitor<'de> for UniqueKeys {
     type Value = ();
@@ -154,7 +154,7 @@ impl<'de> Deserialize<'de> for UniqueKeys {
     }
 }
 
-pub(crate) fn parse(bytes: &[u8], ord: u64, request: &Request, simulator: bool) -> Result<Value> {
+pub(crate) fn detail_data(bytes: &[u8]) -> Result<Value> {
     serde_json::from_slice::<UniqueKeys>(bytes)?;
     let mut envelope: Value = serde_json::from_slice(bytes).context("详情非 JSON")?;
     let fields = envelope.as_object().context("详情信封不是对象")?;
@@ -177,7 +177,38 @@ pub(crate) fn parse(bytes: &[u8], ord: u64, request: &Request, simulator: bool) 
             )),
         "详情信封异常或未成功"
     );
-    let data = envelope["Data"].as_object_mut().context("缺少 Data")?;
+    let data = envelope["Data"].as_object().context("缺少 Data")?;
+    let owner = data.get("CompanyId").and_then(Value::as_u64);
+    for (name, value) in data {
+        let alias = name.trim().to_ascii_lowercase();
+        if matches!(alias.as_str(), "companyid" | "ord" | "contractlist") {
+            ensure!(
+                matches!(name.as_str(), "CompanyId" | "ord" | "contractlist"),
+                "主键或明细别名冲突"
+            );
+        }
+        if matches!(alias.as_str(), "company" | "customerid") && owner.is_some() {
+            if alias == "company"
+                && value.as_str().is_some_and(|text| {
+                    !text.trim().is_empty()
+                        && !text.trim().bytes().all(|byte| byte.is_ascii_digit())
+                })
+            {
+                continue;
+            }
+            ensure!(
+                value.as_u64() == owner
+                    || value.as_str() == owner.map(|key| key.to_string()).as_deref(),
+                "客户主键冲突"
+            );
+        }
+    }
+    Ok(envelope["Data"].take())
+}
+
+pub(crate) fn parse(bytes: &[u8], ord: u64, request: &Request, simulator: bool) -> Result<Value> {
+    let mut document = detail_data(bytes)?;
+    let data = document.as_object_mut().context("缺少 Data")?;
     let number = data
         .get("Htid")
         .and_then(Value::as_str)

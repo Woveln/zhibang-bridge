@@ -19,6 +19,7 @@ mod logistics_skip;
 
 /// 合同明细「业务类型」自定义字段（原点实例：正常/赠送/样品/…）。
 pub const BUSINESS_TYPE_DBNAME: &str = "sysIcusIInheritIdIidI4102";
+pub(crate) mod submissions;
 /// 单据自定义表格的字段分隔符：控制字符 01 03。
 pub(crate) const FIELD_SEP: &str = "\u{1}\u{3}";
 /// 单据自定义表格的行分隔符：控制字符 02 04。
@@ -28,7 +29,7 @@ const SAVE_ATTEMPTS: usize = 2;
 pub(crate) const CONTRACT_LIST: &str = "contractlist";
 
 /// 一行要写入的明细字段。
-#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Deserialize, Serialize)]
 pub struct RowUpdate {
     /// 智邦合同明细行 Id（合同详情 contractlist[].Id）。
     pub row_id: i64,

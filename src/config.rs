@@ -44,6 +44,7 @@ pub struct Config {
     pub shipping_addresses_enabled: bool,
     /// 只读 OpenAPI 对账，与 Web 列表和写入能力独立。
     pub shipping_observation_enabled: bool,
+    pub detail_submissions_enabled: bool,
     /// 收货地址写入开关：默认关闭；仅在离线模拟器（测试）中生效，
     /// 真实上游整单写入因未验证锁/条件更新而被代码硬拒绝。
     pub shipping_write_enabled: bool,
@@ -148,6 +149,7 @@ impl Config {
             logistics_ttl: seconds("ZB_LOGISTICS_TTL_SECONDS", 300),
             shipping_addresses_enabled: flag("ZB_SHIPPING_ADDRESSES_ENABLED"),
             shipping_observation_enabled: flag("ZB_SHIPPING_OBSERVATION_ENABLED"),
+            detail_submissions_enabled: flag("ZB_DETAIL_SUBMISSIONS_ENABLED"),
             shipping_write_enabled: flag("ZB_SHIPPING_ADDRESS_WRITE_ENABLED"),
             shipping_simulator: false,
             forward_cache_paths: var("ZB_FORWARD_CACHE_PATHS")
@@ -260,6 +262,7 @@ impl Config {
             logistics_ttl: Duration::from_secs(300),
             shipping_addresses_enabled: false,
             shipping_observation_enabled: false,
+            detail_submissions_enabled: false,
             shipping_write_enabled: false,
             shipping_simulator: false,
             forward_cache_paths: vec!["/webapi/v3/".into()],
