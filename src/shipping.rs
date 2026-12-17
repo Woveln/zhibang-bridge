@@ -203,7 +203,14 @@ struct ParsedContractRow {
     remark: Option<String>,
     unknown_nonempty: bool,
     has_known: bool,
-    has_reference: bool,
+    address_key: Option<String>,
+    area_key: Option<String>,
+}
+
+impl ParsedContractRow {
+    fn has_reference(&self) -> bool {
+        self.address_key.is_some() || self.area_key.is_some()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -408,6 +415,53 @@ fn cell_optional(value: &Value) -> Result<Option<String>> {
         bail!("__json 单元格缺少可用值");
     }
     Ok(normalize_text(&raw))
+}
+
+// 仅合同 receiver 使用 linkbox 显示名，不把链接标题当成其他列的值。
+fn contract_recipient(cell: &Value) -> Result<Option<String>> {
+    let decoded;
+    let value = match cell {
+        Value::Object(_) => cell,
+        Value::String(raw) if raw.starts_with("__json:") => {
+            decoded = serde_json::from_str::<Value>(&raw[7..])?;
+            &decoded
+        }
+        _ => return cell_optional(cell),
+    };
+    let obj = value.as_object().context("收件人控件结构异常")?;
+    if obj
+        .keys()
+        .any(|k| !matches!(k.as_str(), "fieldvalue" | "value" | "defvalue" | "links"))
+        || ["value", "defvalue"]
+            .iter()
+            .any(|k| obj.get(*k).is_some_and(|v| v != ""))
+    {
+        bail!("收件人控件存在额外内容");
+    }
+    let name = normalize_text(value["fieldvalue"].as_str().context("缺少收件人值")?);
+    match value["links"]
+        .as_array()
+        .context("缺少收件人链接")?
+        .as_slice()
+    {
+        [] => Ok(name),
+        [link] => {
+            let keys = link.as_object().context("收件人链接结构异常")?;
+            let title = normalize_text(link["title"].as_str().context("收件人链接缺少标题")?);
+            if keys
+                .keys()
+                .any(|key| !matches!(key.as_str(), "title" | "url"))
+                || link
+                    .get("url")
+                    .is_some_and(|v| !v.is_string() || (title.is_none() && v != ""))
+                || (name.is_some() && name != title)
+            {
+                bail!("收件人链接内容不明确");
+            }
+            Ok(title)
+        }
+        _ => bail!("收件人链接不唯一"),
+    }
 }
 
 fn field_raw_text(value: Option<&Value>) -> Result<Option<String>> {
@@ -1069,7 +1123,8 @@ fn parse_contract_address_info(root: &Value) -> Result<ContractAddressInfo> {
                 .with_context(|| format!("{position} {role} 解析失败"))
         };
         let snapshot = ShippingSnapshot {
-            recipient: pick(&columns.recipient, "收件人姓名")?,
+            recipient: contract_recipient(&cells[columns.recipient.index])
+                .with_context(|| format!("{position} 收件人姓名解析失败"))?,
             mobile: pick(&columns.mobile, "收件人手机")?,
             phone: pick(&columns.phone, "收件人电话")?,
             address: pick(&columns.address, "收件人地址")?,
@@ -1079,15 +1134,12 @@ fn parse_contract_address_info(root: &Value) -> Result<ContractAddressInfo> {
             Some(column) => pick(column, "备注")?,
             None => None,
         };
-        let has_reference = |column: &Option<ContractColumn>, role: &str| -> Result<bool> {
+        let reference = |column: &Option<ContractColumn>, role: &str| -> Result<Option<String>> {
             let Some(column) = column else {
-                return Ok(false);
+                return Ok(None);
             };
-            let value = pick(column, role)?;
-            Ok(value.as_deref().is_some_and(|text| text != "0"))
+            Ok(pick(column, role)?.filter(|text| text != "0"))
         };
-        let has_reference = has_reference(&columns.address_id, "addressId")?
-            || has_reference(&columns.area_id, "Areaid")?;
         let has_known = !snapshot.is_empty();
         let mut unknown_nonempty = false;
         for index in 0..grid.headers.len() {
@@ -1104,14 +1156,15 @@ fn parse_contract_address_info(root: &Value) -> Result<ContractAddressInfo> {
             remark,
             unknown_nonempty,
             has_known,
-            has_reference,
+            address_key: reference(&columns.address_id, "addressId")?,
+            area_key: reference(&columns.area_id, "Areaid")?,
         });
     }
     let content_rows: Vec<usize> = rows
         .iter()
         .enumerate()
         .filter(|(_, row)| {
-            row.has_known || row.remark.is_some() || row.has_reference || row.unknown_nonempty
+            row.has_known || row.remark.is_some() || row.has_reference() || row.unknown_nonempty
         })
         .map(|(index, _)| index)
         .collect();
@@ -1119,7 +1172,9 @@ fn parse_contract_address_info(root: &Value) -> Result<ContractAddressInfo> {
         0 => TargetAddressState::Empty,
         1 => {
             let row = &rows[content_rows[0]];
-            if !row.has_known && row.remark.is_none() && (row.unknown_nonempty || row.has_reference)
+            if !row.has_known
+                && row.remark.is_none()
+                && (row.unknown_nonempty || row.has_reference())
             {
                 TargetAddressState::UnknownContent
             } else {
@@ -1391,16 +1446,19 @@ fn error_is_timeout(err: &anyhow::Error) -> bool {
     })
 }
 
-fn target_matches_desired(state: &TargetAddressState, desired: &ShippingSnapshot) -> bool {
-    matches!(
-        state,
-        TargetAddressState::Occupied {
-            snapshot,
-            remark: None,
-            unknown_extra: false,
-            ..
-        } if snapshot == desired
-    )
+fn target_matches_desired(info: &ContractAddressInfo, desired: &ShippingSnapshot) -> bool {
+    // 模拟快照协议不写引用，不能把另一来源的同文地址当成幂等成功。
+    info.rows.len() == 1
+        && !info.rows[0].has_reference()
+        && matches!(
+            &info.state,
+            TargetAddressState::Occupied {
+                snapshot,
+                remark: None,
+                unknown_extra: false,
+                ..
+            } if snapshot == desired
+        )
 }
 
 struct ShippingWriteGuard<'a> {
@@ -1429,13 +1487,14 @@ async fn readback_after_submit(
     upstream: &Upstream,
     session: &SessionManager,
     ord: u64,
-    customer_id: u64,
+    before: &ContractContext,
     desired: &ShippingSnapshot,
 ) -> Option<ContractContext> {
     match fetch_contract_context(upstream, session, ord).await {
         Ok(context)
-            if context.customer_id == customer_id
-                && target_matches_desired(&context.address.state, desired) =>
+            if context.customer_id == before.customer_id
+                && target_matches_desired(&context.address, desired)
+                && preserve::unchanged(&before.page.root, &context.page.root) =>
         {
             Some(context)
         }
@@ -1509,7 +1568,7 @@ pub async fn set_contract_shipping_address(
     }
 
     // 目标已一致（含无备注、无未知列内容）：幂等成功、零提交（不触碰审批/反审）。
-    if target_matches_desired(&first_page.address.state, &desired) {
+    if target_matches_desired(&first_page.address, &desired) {
         tracing::info!(
             target: "shipping",
             ord,
@@ -1558,7 +1617,10 @@ pub async fn set_contract_shipping_address(
             "提交前复读发现合同客户归属变化，拒绝写入；未提交",
         ));
     }
-    if target_matches_desired(&second_page.address.state, &desired) {
+    if target_matches_desired(&second_page.address, &desired) {
+        if !preserve::unchanged(&first_page.page.root, &second_page.page.root) {
+            return Err(conflict("state_conflict", "复读发现非地址内容变化，未提交"));
+        }
         return reply_from_context(ord, &second_page);
     }
     match &second_page.address.state {
@@ -1595,7 +1657,7 @@ pub async fn set_contract_shipping_address(
         ));
     }
     let form = build_shipping_form(&second_page.page, &second_page.address, &desired)?;
-    if form != initial_form {
+    if form != initial_form || !preserve::unchanged(&first_page.page.root, &second_page.page.root) {
         return Err(conflict("state_conflict", "合同表单在复读期间变化，未提交"));
     }
 
@@ -1613,7 +1675,7 @@ pub async fn set_contract_shipping_address(
         Ok(response) => {
             let outcome = classify_shipping_save(&response.body);
             if let Some(context) =
-                readback_after_submit(upstream, session, ord, customer_id, &desired).await
+                readback_after_submit(upstream, session, ord, &second_page, &desired).await
             {
                 tracing::info!(
                     target: "shipping",
@@ -1627,7 +1689,7 @@ pub async fn set_contract_shipping_address(
             }
             match outcome {
                 ShippingSaveOutcome::Saved => Err(ApiError::readback_mismatch(
-                    "智邦保存响应成功，但回读的收货地址与目标快照不符",
+                    "智邦保存响应成功，但未能确认目标地址和合同其他内容均符合预期",
                 )
                 .with_hint("保存请求已提交；请先 GET /v1/contracts/{ord}/shipping-address 对账，不要自动重发")),
                 ShippingSaveOutcome::Rejected(message) => Err(conflict(
@@ -1653,7 +1715,7 @@ pub async fn set_contract_shipping_address(
         Err(err) => {
             let timeout = error_is_timeout(&err);
             if let Some(context) =
-                readback_after_submit(upstream, session, ord, customer_id, &desired).await
+                readback_after_submit(upstream, session, ord, &second_page, &desired).await
             {
                 tracing::info!(
                     target: "shipping",
@@ -2403,6 +2465,112 @@ mod tests {
         .await;
         expect_error(result, 502, "upstream_error");
         assert_eq!(shared.lock().unwrap().save_count, 0);
+    }
+
+    #[tokio::test]
+    async fn pending_linkbox_snapshot_is_readable_but_not_writable() {
+        let mut root = contract_root(
+            vec![cells_for(&sample_snapshot_other(), "合成备注")],
+            "待审批",
+            "modify",
+            7,
+        );
+        let grid = &mut root["layers"][0]["children"][0];
+        let link = json!({"fieldvalue":"", "links":[{"title":"李四","url":""}]});
+        grid["rows"][0][0] = json!(731);
+        grid["rows"][0][1] = link.clone();
+        grid["rows"][0][7] = json!(23);
+        for i in 2..=6 {
+            grid["headers"][i]["cansave"] = json!(false);
+        }
+        let info = parse_contract_address_info(&root).unwrap();
+        assert_eq!(info.rows[0].address_key.as_deref(), Some("731"));
+        assert_eq!(info.rows[0].area_key.as_deref(), Some("23"));
+        assert_eq!(info.rows[0].remark.as_deref(), Some("合成备注"));
+        assert_eq!(
+            contract_recipient(&json!(format!("__json:{link}"))).unwrap(),
+            Some("李四".into())
+        );
+        assert!(!target_matches_desired(&info, &sample_snapshot_other()));
+        let (base, shared) = shipping_mock(MockState::new(vec![root])).await;
+        let (cfg, session, upstream) = mock_runtime(&base);
+        let read = get_contract_shipping_address(&cfg, &upstream, Some(&session), 48)
+            .await
+            .unwrap();
+        assert_eq!(read.shipping_address, Some(sample_snapshot_other()));
+        let result = set_contract_shipping_address(
+            &cfg,
+            &upstream,
+            Some(&session),
+            48,
+            request_for(7, "row-2", &sample_snapshot_other()),
+        )
+        .await;
+        expect_error(result, 409, "address_conflict");
+        assert_eq!(shared.lock().unwrap().save_count, 0);
+    }
+
+    #[tokio::test]
+    async fn unexpected_reference_alone_blocks_success_after_save() {
+        let mut cells = cells_for(&sample_snapshot_other(), "");
+        cells[0] = "731".into();
+        let after = contract_root(vec![cells], "未审核", "modify", 7);
+        let mut state = MockState::new(vec![empty_contract_root(), empty_contract_root(), after]);
+        state.save.apply = false;
+        let (result, shared) =
+            run_set(state, 48, request_for(7, "row-2", &sample_snapshot_other())).await;
+        expect_error(result, 502, "readback_mismatch");
+        assert_eq!(shared.lock().unwrap().save_count, 1);
+    }
+
+    #[test]
+    fn ambiguous_receiver_is_never_treated_as_blank() {
+        for value in [
+            json!({"fieldvalue":"甲","links":[{"title":"乙"}]}),
+            json!({"fieldvalue":"","links":[{"title":"甲"},{"title":"乙"}]}),
+            json!({"fieldvalue":"","links":[{"url":"ref"}]}),
+            json!({"fieldvalue":"","links":[{"title":"","url":"ref"}]}),
+            json!({"fieldvalue":"","links":[],"extra":true}),
+        ] {
+            assert!(contract_recipient(&value).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn matching_address_does_not_hide_other_saved_changes() {
+        let mut before = empty_contract_root();
+        let fields = before["groups"][0]["fields"].as_array_mut().unwrap();
+        fields.push(json!({"dbname":"FkDays","value":0}));
+        fields.push(json!({"dbname":"Intro2","value":"样例"}));
+        let grid = &mut before["layers"][0]["children"][1];
+        for id in [4093, 4103, 4091, 4955, 4962] {
+            grid["headers"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"dbname":format!("sysIcusIInheritIdIidI{id}"),"cansave":true}));
+            grid["rows"][0].as_array_mut().unwrap().push(json!(""));
+        }
+        for (path, value) in [
+            ("/groups/0/fields/1/value", json!("待审批")),
+            ("/groups/0/fields/5/value", json!("0")),
+            ("/groups/0/fields/6/value", json!("<p>样例</p>")),
+            ("/layers/0/children/1/rows/0/2", json!("0")),
+            ("/layers/0/children/1/rows/0/3", json!(0)),
+            ("/layers/0/children/1/rows/0/4", json!("0")),
+            ("/layers/0/children/1/rows/0/5", json!(0)),
+            ("/layers/0/children/1/rows/0/6", json!("0")),
+        ] {
+            let mut after = before.clone();
+            *after.pointer_mut(path).unwrap() = value;
+            let (result, shared) = run_set(
+                MockState::new(vec![before.clone(), before.clone(), after]),
+                48,
+                request_for(7, "row-2", &sample_snapshot_other()),
+            )
+            .await;
+            expect_error(result, 502, "readback_mismatch");
+            assert_eq!(shared.lock().unwrap().save_count, 1);
+        }
     }
 
     #[tokio::test]

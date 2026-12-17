@@ -105,6 +105,37 @@ impl<'a> Layout<'a> {
     }
 }
 
+// 只排除保存时间戳和唯一地址表的行。保留字段是否存在及 JSON 类型，
+// 不用表单字符串比较，避免将数值 0、字符串 "0" 等视为相同。
+pub(super) fn unchanged(before: &Value, after: &Value) -> bool {
+    fn clear_rows(node: &mut Value) -> usize {
+        match node {
+            Value::Object(obj) => {
+                let grid = obj.get("id").is_some_and(|id| id == ADDRESS_LIST_ID)
+                    && obj.get("headers").is_some_and(Value::is_array)
+                    && obj.get("rows").is_some_and(Value::is_array);
+                let nested: usize = obj.values_mut().map(clear_rows).sum();
+                if grid {
+                    obj.remove("rows");
+                }
+                nested + usize::from(grid)
+            }
+            Value::Array(items) => items.iter_mut().map(clear_rows).sum(),
+            _ => 0,
+        }
+    }
+    let (mut left, mut right) = (before.clone(), after.clone());
+    for root in [&mut left, &mut right] {
+        if clear_rows(root) != 1 {
+            return false;
+        }
+        if let Some(obj) = root.as_object_mut() {
+            obj.remove("savetimestamp");
+        }
+    }
+    left == right
+}
+
 pub(super) fn form(
     root: &Value,
     info: &ContractAddressInfo,

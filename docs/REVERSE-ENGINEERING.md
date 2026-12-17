@@ -366,14 +366,15 @@ GET /SYSN/view/sales/contract/contract.ashx?view=Add
 
 **2026-12-17 补测**（脱敏细节见 [SHIPPING-ADDRESSES.md](SHIPPING-ADDRESSES.md) §1）
 
-限定客户的本地只读候选验证了 `MainList/keyfield=id` 与一次列表 POST，12 列、`id` 首列、单页两行。浏览器加载后的模型有 14 列，正整数 `id` 为第十列。解析按列名匹配，`AllAddress` 含地区和详细地址。网页重复加载及独立候选的主键和五字段均一致。隐藏 `IsTelDefault` 的空串不推断为布尔。未保存合同选址后 `addressId=id`，`receiver.links[0].title` 为显示名，`fieldvalue` 为空。此形态仅在未保存界面观察到，不证明持久化方式。正式旧网关无此路由。
+限定客户的本地只读候选验证了 `MainList/keyfield=id` 与一次列表 POST，12 列、`id` 首列、单页两行。浏览器加载后的模型有 14 列，正整数 `id` 为第十列。解析按列名匹配，`AllAddress` 含地区和详细地址。网页重复加载及独立候选的主键和五字段均一致。隐藏 `IsTelDefault` 的空串不推断为布尔。未保存合同选址后 `addressId=id`，`receiver.links[0].title` 为显示名，`fieldvalue` 为空。正式旧网关无此路由。
+
+后续授权的专用零元单经 Web 选择地址、补齐明细必填物流说明，并在 `newApprovers_0` 选择本人后提交一次。候选由共享审批节点决定，个人审批权限不足以保证入选。网页详情通过 `receiver.links[0].title` 确认显示名，Bridge 转发 OpenAPI 详情中 `addresslist` 从空数组变一行，主键和五项、配送备注均与来源匹配，`SpStatus` 为待审批，`CurSp` 与指定人相符。账期、备注及五项计算字段亦有差异，前值类型未留存。详见 [脱敏差异表](SHIPPING-ADDRESSES.md)。Bridge 保存身份未执行此次提交。
 
 **仍未验证（不得当成已证实）：**
 
 - `sendaddresslist.ashx?company={id}&jax=zb` 多页和空列表、默认标记及 `company` 参数服务端过滤隔离性；
   在过滤隔离性验证前真实进程列表读取硬禁用，不能仅凭请求参数返回地址。
-- 非空合同 `addresslist` 的单元格形态（linkbox 非空 `fieldvalue/links`、`addressId` 与客户地址
-  `id` 关系、`Areaid` 含义、备注/邮编格式）。
+- 非空合同 `addresslist` 原始 HTML 中 linkbox 包装、`fieldvalue` 与显示名的关系、跨单和审批后的快照稳定性。
 - 合同详情/修改页的加锁与释放、审批状态实际枚举与保存是否重审、是否存在专用设址入口、
   `cansave` 限制下如何安全写入；真实写入当前硬禁用。
 - 测试夹具中的 `row-1`/`row-2` 仍是合成行主键；`address_id`/`address_version` 是绑定客户+
