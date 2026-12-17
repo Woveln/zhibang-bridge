@@ -248,7 +248,7 @@ fn check_modify(page: &ContractPage) -> Result<(), SaveError> {
 #[derive(Debug)]
 pub(crate) struct PreparedSave {
     pub(crate) row_ids: BTreeSet<i64>,
-    form: Vec<(String, String)>,
+    pub(crate) form: Vec<(String, String)>,
     rows: Vec<RowOutcome>,
     pub(crate) notes: Vec<String>,
     logistics_skip_reason: Option<logistics_skip::Reason>,
@@ -342,6 +342,20 @@ struct GridBuild {
     logistics_skip_reason: Option<logistics_skip::Reason>,
 }
 
+pub(crate) fn canonical_row_id(raw: &Value) -> Option<i64> {
+    let id = match raw {
+        Value::String(text) => {
+            let id = text.parse::<i64>().ok()?;
+            if id.to_string() != *text {
+                return None;
+            }
+            id
+        }
+        _ => raw.as_i64()?,
+    };
+    (id > 0).then_some(id)
+}
+
 fn grid_rows(grid: GridView<'_>, updates: &[RowUpdate]) -> Result<GridBuild, SaveError> {
     validate_updates(updates)?;
     let columns = save_columns(grid);
@@ -422,14 +436,11 @@ fn grid_rows(grid: GridView<'_>, updates: &[RowUpdate]) -> Result<GridBuild, Sav
             .as_array()
             .ok_or_else(|| SaveError::Upstream("明细行不是数组".into()))?;
         let mut values = row_values(cells, &columns);
-        let row_id = values[id_pos]
-            .parse::<i64>()
-            .map_err(|_| SaveError::Upstream(format!("明细行 Id 不是数字：{}", values[id_pos])))?;
-        let raw = &cells[columns[id_pos].1];
-        if row_id <= 0
-            || (raw.as_i64() != Some(row_id) && raw.as_str() != Some(row_id.to_string().as_str()))
-            || !row_ids.insert(row_id)
-        {
+        let row_id = cells
+            .get(columns[id_pos].1)
+            .and_then(canonical_row_id)
+            .ok_or_else(|| SaveError::Upstream("明细行键重复或格式异常".into()))?;
+        if !row_ids.insert(row_id) {
             return Err(SaveError::Upstream("明细行键重复或格式异常".into()));
         }
         if let Some((update_index, update)) = updates

@@ -171,7 +171,7 @@ impl Request {
         }
         let mut lines = BTreeMap::new();
         for line in detail["contractlist"].as_array_mut().ok_or_else(mismatch)? {
-            let id = line["Id"].as_i64().ok_or_else(mismatch)?;
+            let id = contracts::canonical_row_id(&line["Id"]).ok_or_else(mismatch)?;
             if line
                 .as_object()
                 .ok_or_else(mismatch)?
@@ -197,11 +197,7 @@ impl Request {
         let mut patched = grid.rows.to_vec();
         let mut seen = BTreeSet::new();
         for cells in &mut patched {
-            let id = cells[id_col]
-                .as_str()
-                .and_then(|text| text.parse::<i64>().ok())
-                .or_else(|| cells[id_col].as_i64())
-                .ok_or_else(mismatch)?;
+            let id = contracts::canonical_row_id(&cells[id_col]).ok_or_else(mismatch)?;
             let line = lines.get_mut(&id).ok_or_else(mismatch)?;
             if !seen.insert(id) {
                 return Err(mismatch());
@@ -214,7 +210,12 @@ impl Request {
                         .ok_or_else(mismatch)?
                         .1;
                     let old = &row.expected_fields[&key];
-                    if cells[index].as_str() != Some(old) || line[&key].as_str() != Some(old) {
+                    let web_zero = key == "sysIcusIInheritIdIidI4091"
+                        && old == "0"
+                        && cells[index].as_u64() == Some(0);
+                    if (!web_zero && cells[index].as_str() != Some(old))
+                        || line[&key].as_str() != Some(old)
+                    {
                         return Err(mismatch());
                     }
                     changed |= old != &value;
@@ -248,11 +249,30 @@ impl Request {
             address: None,
             postal_code: None,
         };
-        let mut form = build_shipping_form(
+        let strict = build_shipping_form(
             &context.page,
             &context.address,
             address.as_ref().unwrap_or(&empty),
         )?;
+        let mut form = prepared.form;
+        if form.len() != strict.len() {
+            return Err(mismatch());
+        }
+        let mut keys = HashSet::new();
+        for (name, value) in &mut form {
+            if !keys.insert(name.as_str()) {
+                return Err(mismatch());
+            }
+            let (_, expected) = strict
+                .iter()
+                .find(|(key, _)| key == name)
+                .ok_or_else(mismatch)?;
+            if name == "b_f_sv_addresslist" && address.is_some() {
+                value.clone_from(expected);
+            } else if value != expected {
+                return Err(mismatch());
+            }
+        }
         let version = format!("r{:032x}", rand::random::<u128>());
         form.extend([
             ("__customer".into(), self.customer_id.to_string()),

@@ -414,6 +414,8 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
 
 冻结同一份 `shipping-observation` 的 `contract_version`、`non_address_digest` 和经详情核实的行原值。`rows` 非空，`business_type` 对应 4102，`fields` 只接受完整字段名的 4023、4089、4090、4091。`expected_fields` 用完整字段名逐项给出字符串原值，键集合必须与更新目标相同。缺列与空字符串有别。仅支持空址、无需审批且无当前审批人的合同。省略 `shipping_selection` 时保留空址。提供时从同客列表冻结地址键及版本。按原值、行集合与版本校验，一张表单单发。请求摘要沿用下方算法，首行改为 `completion-submission/v1`。
 
+请求 `row_id` 始终为正整数。上游详情 `Id` 可为正整数或等值规范十进制字符串，拒绝前导零、符号、空白、浮点数、超出有符号 64 位范围及转换后重复。缺失原值不可用空串代替。仅对 Web 模型 4091 的整数零允许与详情字符串 `"0"` 对照。
+
 ### GET /v1/contracts/{ord}/completion-submissions/{request_id}
 
 仅查本地记录，404 不能证明未发。与明细提交共用合同锁、请求键及未决阻断。旧接口入参不变，禁止降级重发。响应沿用明细提交报告，并有 `contract_version`、`approval_status`、`approver_present`，未核实时为 null。只有 200 `confirmed` 可继续。首次保存后若整单与地址回读匹配且进入待审批，返回 202 `approval_pending`、`ok=false`、`upstream_report=saved`、`independently_verified=true`、`approval_status=待审批`、`approver_present=true`。仅证明当前审批人非空，不证明身份或审批通过。断开或回读异常返回 202 `pending`。所有 202 均停写，仅查证，不换键、不重发。

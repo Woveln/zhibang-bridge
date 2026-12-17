@@ -548,7 +548,7 @@ async fn readback(
         {
             return None;
         }
-        let id = line["Id"].as_i64()?;
+        let id = super::canonical_row_id(&line["Id"])?;
         if id <= 0 || lines.insert(id, line).is_some() {
             return None;
         }

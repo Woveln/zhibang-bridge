@@ -227,6 +227,7 @@ class LoopbackState:
             ],
         }
         self.contracts = {}
+        self.string_line_fixture = False
         self.release_slow_save = threading.Event()
         self.next_ord = 49
         self.next_line_id = 65
@@ -276,6 +277,10 @@ class LoopbackState:
         contract = self.contracts[ord_value]
         for item in items:
             item.update(Id=self.next_line_id, Ord=ord_value)
+            if self.string_line_fixture:
+                item['Id'] = str(item['Id'])
+                for suffix, value in [('4102', '正常'), ('4023', '模拟原物流'), ('4089', ''), ('4090', '')]:
+                    item.setdefault('sysIcusIInheritIdIidI' + suffix, value)
             self.next_line_id += 1
         contract['details'] = {k: v for k, v in payload.items() if k not in ('contractList', 'addresslist')}
         contract['details'].update(Title=payload.get('Title', ''), Money1=total, FkDays='0',
@@ -1284,6 +1289,14 @@ def run_self_test(bridge_bin):
     approval_evidence.self_test()
     from detail_submissions import exercise, upgrade
     from completion import exercise as check_completion
+    from completion import string_line_fixture
+    step('新增不预填五项，按详情字符串行键与原值补全')
+    with tempfile.TemporaryDirectory(prefix='zb-string-lines-') as directory:
+        runtime = LoopbackRuntime(bridge_bin, directory)
+        try:
+            string_line_fixture(runtime, Client)
+        finally:
+            runtime.close()
     step('一次补全、首次保存送审、版本漂移和断开重启')
     with tempfile.TemporaryDirectory(prefix='zb-completion-') as directory:
         runtime = LoopbackRuntime(bridge_bin, directory)
@@ -1919,9 +1932,10 @@ def run_self_test(bridge_bin):
             runtime.close()
 
 
-def run_serve(bridge_bin):
+def run_serve(bridge_bin, string_lines=False):
     state_dir = tempfile.mkdtemp(prefix="zb-shipping-loopback-serve-")
     runtime = LoopbackRuntime(bridge_bin, state_dir)
+    runtime.state.string_line_fixture = string_lines
     manifest = {
         "bridge": runtime.bridge_url,
         "instance": capabilities(runtime.bridge_url)['instance'],
@@ -1965,6 +1979,7 @@ def main():
         action="store_true",
         help="启动后打印 JSON manifest 并常驻，直到 SIGINT/SIGTERM",
     )
+    parser.add_argument('--string-lines', action='store_true', help='常驻回环使用字符串行键和模拟上游五项默认值')
     args = parser.parse_args()
     class NoRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, *args):
@@ -1980,7 +1995,7 @@ def main():
         return 2
     try:
         if args.serve:
-            run_serve(bridge_bin)
+            run_serve(bridge_bin, args.string_lines)
         else:
             run_self_test(bridge_bin)
     except Exception as exc:
