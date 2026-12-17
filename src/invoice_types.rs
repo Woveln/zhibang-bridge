@@ -5,9 +5,13 @@ pub fn parse(html: &str) -> Option<Vec<String>> {
     if after.contains(LABEL) || html.contains('�') || html.contains("无权限") {
         return None;
     }
-    let cell = after
-        .trim_start()
-        .strip_prefix(r#"<td class="gray""#)?
+    let attributes = after.trim_start().strip_prefix("<td")?;
+    if !attributes.as_bytes().first()?.is_ascii_whitespace() {
+        return None;
+    }
+    let cell = attributes
+        .trim_ascii_start()
+        .strip_prefix(r#"class="gray""#)?
         .trim_start()
         .strip_prefix('>')?;
     let (text, _) = cell.split_once("</td>")?;
@@ -57,6 +61,28 @@ mod tests {
                 "增值税专用发票（6%）"
             ]
         );
+    }
+
+    #[test]
+    fn reads_indented_product_cells_with_multiple_spaces() {
+        let page = |value: &str| {
+            format!(
+            "<td><div align=\"right\">可开具票据类型：</div></td>\r\n                  <td  class=\"gray\"  >\r\n                              {value}\r\n                      </td>"
+        )
+        };
+        assert_eq!(parse(&page("")), Some(vec![]));
+        let types = [
+            "增值税专用发票（13%）",
+            "增值税专用发票（9%）",
+            "增值税专用发票（6%）",
+        ];
+        let html = page(&format!("&nbsp;{}", types.join("&nbsp;")));
+        assert_eq!(parse(&html).unwrap(), types);
+        assert_eq!(
+            parse(&html.replace("td  class", "td\tclass")).unwrap(),
+            types
+        );
+        assert!(parse(&html.replace("td  class", "tdclass")).is_none());
     }
 
     #[test]
