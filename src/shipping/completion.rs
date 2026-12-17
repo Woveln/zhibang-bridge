@@ -83,25 +83,40 @@ async fn read(
 
 fn check_header(root: &Value, detail: &Value) -> ApiResult<()> {
     let fields = header_leaf_fields(root);
-    for (name, expected) in [
-        ("SpStatus", "SpStatus"),
-        ("CurSp", "CurSp"),
-        ("remark", "Remark"),
-    ] {
-        let mut matches = fields
-            .iter()
-            .filter(|field| field_dbname(field).eq_ignore_ascii_case(name));
-        let field = matches.next().ok_or_else(mismatch)?;
-        if matches.next().is_some()
-            || field["dbname"] != name
-            || !detail[expected].is_string()
-            || field["value"] != detail[expected]
-        {
-            return Err(mismatch());
-        }
+    let mut remarks = fields
+        .iter()
+        .filter(|field| field_dbname(field).eq_ignore_ascii_case("remark"));
+    let remark = remarks.next().ok_or_else(mismatch)?;
+    if remarks.next().is_some()
+        || remark["dbname"] != "remark"
+        || detail["Remark"].as_str().is_none()
+        || remark["value"] != detail["Remark"]
+    {
+        return Err(mismatch());
     }
     if detail["Intro2"] != detail["Remark"] {
         return Err(mismatch());
+    }
+    // 上游是否保留审批字段不再决定能否修改；但页面和详情同时给出时仍须一致，
+    // 防止读取到两份不同快照后用旧表头整单保存。字段省略也属于有效的新协议形态。
+    for name in ["SpStatus", "CurSp"] {
+        let mut page_values = fields
+            .iter()
+            .filter(|field| field_dbname(field).eq_ignore_ascii_case(name));
+        let Some(field) = page_values.next() else {
+            continue;
+        };
+        if page_values.next().is_some() {
+            return Err(mismatch());
+        }
+        if let Some(detail_value) = detail.get(name) {
+            if field["dbname"] != name
+                || (!detail_value.is_null() && !detail_value.is_string())
+                || field["value"] != *detail_value
+            {
+                return Err(mismatch());
+            }
+        }
     }
     Ok(())
 }
@@ -207,8 +222,6 @@ impl Request {
         )
         .await?;
         if report["reported_customer_id"] != self.customer_id
-            || detail["SpStatus"] != "无需审批"
-            || detail["CurSp"] != ""
             || report["non_address_digest"] != self.expected_non_address_digest
             || !report["shipping_address"].is_null()
         {
@@ -223,7 +236,6 @@ impl Request {
         {
             return Err(mismatch());
         }
-        approval_allows_write(context.approval)?;
         check_header(&context.page.root, &detail)?;
         let prepared =
             contracts::build_save_form(&context.page, updates).map_err(|_| mismatch())?;
@@ -377,7 +389,7 @@ fn replace_rows(root: &mut Value, rows: &[Value]) -> ApiResult<()> {
 }
 
 impl Plan {
-    pub async fn verify(mut self, state: &AppState, ord: u64) -> ApiResult<(bool, bool)> {
+    pub async fn verify(self, state: &AppState, ord: u64) -> ApiResult<bool> {
         let (detail, report) = read(
             state,
             ord,
@@ -402,28 +414,10 @@ impl Plan {
         } else {
             shipping.is_null()
         };
-        let pending = detail["SpStatus"] == "待审批";
-        if pending {
-            self.detail["SpStatus"] = json!("待审批");
-            self.detail["CurSp"] = detail["CurSp"].clone();
-            for group in self.page["groups"].as_array_mut().ok_or_else(mismatch)? {
-                for field in group["fields"].as_array_mut().ok_or_else(mismatch)? {
-                    if field["dbname"] == "CurSp" && field["value"] == "" {
-                        field["value"] = detail["CurSp"].clone();
-                    }
-                    if field["dbname"] == "SpStatus" && field["value"] == "无需审批" {
-                        field["value"] = json!("待审批");
-                    }
-                }
-            }
-        }
-        Ok((
-            detail == self.detail
-                && address_matches
-                && snapshot_from_state(&context.address.state)? == self.address
-                && context.page.savetimestamp == self.version
-                && preserve::unchanged(&self.page, &context.page.root),
-            pending,
-        ))
+        Ok(detail == self.detail
+            && address_matches
+            && snapshot_from_state(&context.address.state)? == self.address
+            && context.page.savetimestamp == self.version
+            && preserve::unchanged(&self.page, &context.page.root))
     }
 }

@@ -247,23 +247,14 @@ pub(crate) fn parse(bytes: &[u8], ord: u64, request: &Request, simulator: bool) 
         .transpose()?;
     ensure!(
         data.get("SpStatus")
-            .and_then(Value::as_str)
-            .is_some_and(|v| !v.trim().is_empty()),
-        "审批状态缺失"
+            .is_none_or(|v| v.is_null() || v.is_string()),
+        "审批状态类型异常"
     );
     ensure!(
         data.get("CurSp")
             .is_none_or(|v| v.is_null() || v.is_string()),
         "审批人类型异常"
     );
-    if data["SpStatus"].as_str().map(str::trim) == Some("待审批") {
-        ensure!(
-            data.get("CurSp")
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.trim().is_empty()),
-            "待审批缺少审批人"
-        );
-    }
     let rows = data.remove("addresslist").context("缺少地址列表")?;
     let shipping = match rows.as_array().context("地址列表类型变化")?.as_slice() {
         [] => Value::Null,
@@ -330,7 +321,7 @@ pub(crate) fn parse(bytes: &[u8], ord: u64, request: &Request, simulator: bool) 
         "number": request.expected_number,
         "ownership_verified": false,
         "shipping_address": shipping,
-        "approval_status": data["SpStatus"],
+        "approval_status": data.get("SpStatus"),
         "current_approver": data.get("CurSp"),
         "non_address_digest": digest,
         "non_address_matches": same,

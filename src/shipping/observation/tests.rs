@@ -114,7 +114,7 @@ fn production_retains_unknown_fields_and_simulator_checks_commit() {
 }
 
 #[test]
-fn unicode_aliases_and_padded_pending_status() {
+fn unicode_aliases_and_approval_fields_are_observational_only() {
     let mut doc = native();
     doc["Data"]["contractlist"][0]["别名-4091"] = json!("0");
     let report = observe(&doc, None).unwrap();
@@ -124,7 +124,16 @@ fn unicode_aliases_and_padded_pending_status() {
     );
     doc["Data"]["SpStatus"] = json!("待审批 ");
     doc["Data"]["CurSp"] = Value::Null;
-    assert!(observe(&doc, None).is_err());
+    let report = observe(&doc, None).unwrap();
+    assert_eq!(report["approval_status"], "待审批 ");
+    assert!(report["current_approver"].is_null());
+
+    let mut absent = native();
+    absent["Data"].as_object_mut().unwrap().remove("SpStatus");
+    absent["Data"].as_object_mut().unwrap().remove("CurSp");
+    let report = observe(&absent, None).unwrap();
+    assert!(report["approval_status"].is_null());
+    assert!(report["current_approver"].is_null());
 }
 
 #[test]
@@ -210,8 +219,8 @@ fn reject_ambiguous_or_incomplete_details() {
         ("address", json!({"receiver":"other"})),
         ("ord", json!(49)),
         ("CompanyId", json!(false)),
-        ("SpStatus", json!(null)),
-        ("CurSp", json!("")),
+        ("SpStatus", json!(false)),
+        ("CurSp", json!(false)),
         ("AddressList", json!([])),
         ("contractlist", json!([])),
         ("addresslist", json!(null)),

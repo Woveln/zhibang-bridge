@@ -283,18 +283,16 @@ async fn missing_key_with_complete_titles_uses_only_the_selected_grid() {
 }
 
 #[tokio::test]
-async fn retries_report_only_the_attempt_that_supplied_notes() {
+async fn uncertain_save_stops_after_one_post_without_skip_events() {
     let missing = page(json!([]));
-    let excluded = page(json!([{"dbname":KEY,"cansave":false}]));
-    let writable = page(json!([{"dbname":KEY,"cansave":true}]));
-    for (last, reason) in [(&excluded, Some("CansaveFalse")), (&writable, None)] {
-        let attempts = [(&missing, Some("重复提交")), (last, Some(SAVED))];
-        let result = compare_attempts(&attempts, &request(), StatusCode::OK, reason).await;
-        assert_eq!(result.response["report"]["attempts"], 2);
-        assert_eq!(
-            result.response["report"].get("notes").is_some(),
-            reason.is_some()
-        );
+    for reply in ["重复提交", "选择审批人", "保存失败 ContractSimpleList.ashx"] {
+        compare_attempts(
+            &[(&missing, Some(reply))],
+            &request(),
+            StatusCode::BAD_GATEWAY,
+            None,
+        )
+        .await;
     }
     compare_attempts(
         &[(&missing, Some("PopMessage(\"PRIVATE_REJECTION\")"))],

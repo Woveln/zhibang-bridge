@@ -154,7 +154,7 @@ def save_conflict(contract, addresses, field):
     customer = contract['customer_id']
     if field('__customer') != str(customer):
         return 'customer_mismatch'
-    if (contract['approval'] != '无需审批' or field('__billsavetimestamp') != contract['savetimestamp']
+    if (field('__billsavetimestamp') != contract['savetimestamp']
             or not field('__commit_version') or field('__commit_version') == contract['savetimestamp']):
         return 'state_conflict'
     if contract['address_rows'] != [blank_contract_address()]:
@@ -326,6 +326,31 @@ class LoopbackState:
 
 def contract_page_root(contract):
     rows = [list(row) for row in contract["address_rows"]]
+    fields = [
+        {
+            "dbname": "Company",
+            "title": "关联主客户",
+            "value": str(contract["customer_id"]),
+        },
+    ]
+    if not contract.get('omit_approval', False):
+        fields.extend([
+            {
+                "dbname": "SpStatus",
+                "title": "审批状态",
+                "value": contract["approval"],
+            },
+            {"dbname": "CurSp", "value": contract.get('approver', '')},
+        ])
+    fields.extend([
+        {
+            "dbname": "remark",
+            "title": "备注",
+            "value": contract["remark"],
+        },
+        {"dbname": "addresslist", "uitype": "listview"},
+        {"dbname": "contractlist", "uitype": "listview"},
+    ])
     return {
         "ord": contract['ord'],
         "uistate": contract["uistate"],
@@ -333,26 +358,7 @@ def contract_page_root(contract):
         "savetimestamp": contract["savetimestamp"],
         "groups": [
             {
-                "fields": [
-                    {
-                        "dbname": "Company",
-                        "title": "关联主客户",
-                        "value": str(contract["customer_id"]),
-                    },
-                    {
-                        "dbname": "SpStatus",
-                        "title": "审批状态",
-                        "value": contract["approval"],
-                    },
-                    {
-                        "dbname": "remark",
-                        "title": "备注",
-                        "value": contract["remark"],
-                    },
-                    {"dbname": "addresslist", "uitype": "listview"},
-                    {"dbname": "CurSp", "value": contract.get('approver', '')},
-                    {"dbname": "contractlist", "uitype": "listview"},
-                ]
+                "fields": fields
             }
         ],
         "layers": [
@@ -905,7 +911,9 @@ class LoopbackHandler(BaseHTTPRequestHandler):
             detail = contract.get('observation_fixture', {**contract.get('details', {}), 'ord': ord_value, **data, 'address': snapshot,
                 'addresslist': [] if address == blank_contract_address() else [dict(
                     zip(CONTRACT_ADDRESS_COLUMNS, address), addressId=contract.get('address_row_id', address[0]))],
-                'SpStatus': contract['approval'], 'CurSp': contract.get('approver', ''), 'contract_version': contract['savetimestamp'],
+                **({'SpStatus': contract['approval'], 'CurSp': contract.get('approver', '')}
+                   if not contract.get('omit_approval', False) else {}),
+                'contract_version': contract['savetimestamp'],
                 'contractlist': contract.get('details', {}).get('contractlist', [])})
             envelope = {'Code': 200, 'Msg': 'OK', 'Data': detail, **contract.get('detail_status', {})}
         self._send_json(200, envelope)
@@ -1659,14 +1667,27 @@ def run_self_test(bridge_bin):
             expect_error(status, body, 409, "customer_mismatch")
             assert_true(state.counters["contract_save"] == before_save, "客户不符不得提交", state.counters)
 
-            step("审批通过 -> state_conflict，未提交")
+            desired2 = expected_five("李四", "13900000000", "010-0", "示例路 2 号", "100000")
+            step("审批通过合同可直接修改，不再由审批状态阻断")
             ord_approved = create_and_receipt(client, state, "LOOP-APPROVED")
             with state.lock:
                 state.contracts[ord_approved]["approval"] = "审批通过"
-            before_save = state.counters["contract_save"]
             status, body = client.put("/v1/contracts/%s/shipping-address" % ord_approved, set_payload(7, addr2))
-            expect_error(status, body, 409, "state_conflict")
-            assert_true(state.counters["contract_save"] == before_save, "审批通过不得提交", state.counters)
+            reply = assert_ok_status(status, body, 200, "审批通过合同修改")
+            assert_true(five_fields(reply["shipping_address"]) == desired2, "审批通过合同五字段不符", reply)
+            assert_true(state.save_count_for(ord_approved) == 1, "审批通过合同应只提交一次", state.save_counts)
+
+            step("详情和修改页省略审批字段时仍可直接修改")
+            ord_no_approval_fields = create_and_receipt(client, state, "LOOP-NO-APPROVAL-FIELDS")
+            with state.lock:
+                state.contracts[ord_no_approval_fields]["omit_approval"] = True
+            status, body = client.put(
+                "/v1/contracts/%s/shipping-address" % ord_no_approval_fields,
+                set_payload(7, addr2),
+            )
+            reply = assert_ok_status(status, body, 200, "无审批字段合同修改")
+            assert_true(five_fields(reply["shipping_address"]) == desired2, "无审批字段合同五字段不符", reply)
+            assert_true(state.save_count_for(ord_no_approval_fields) == 1, "无审批字段合同应只提交一次", state.save_counts)
 
             step("目标已有备注/人工信息 -> address_conflict，未提交")
             ord_manual = create_and_receipt(client, state, "LOOP-MANUAL")
@@ -1679,7 +1700,6 @@ def run_self_test(bridge_bin):
             expect_error(status, body, 409, "address_conflict")
             assert_true(state.counters["contract_save"] == before_save, "人工备注不得覆盖", state.counters)
 
-            desired2 = expected_five("李四", "13900000000", "010-0", "示例路 2 号", "100000")
 
             step("提交后拒绝/重复/不确定/回读不一致语义")
             class Sink(BaseHTTPRequestHandler):

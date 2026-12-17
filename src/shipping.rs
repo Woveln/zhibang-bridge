@@ -236,18 +236,10 @@ struct ContractAddressInfo {
     state: TargetAddressState,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ApprovalState {
-    Allowed,
-    Approved,
-    Unknown,
-}
-
 #[derive(Debug, Clone)]
 struct ContractContext {
     page: ContractPage,
     customer_id: u64,
-    approval: ApprovalState,
     address: ContractAddressInfo,
 }
 
@@ -379,23 +371,6 @@ fn json_cell_text(value: &Value) -> Option<String> {
     None
 }
 
-fn json_cell_display(value: &Value) -> Option<String> {
-    let selected = normalize_text(&json_cell_text(value)?)?;
-    let Some(source) = value.get("source") else {
-        return Some(selected);
-    };
-    let mut matches = source
-        .get("options")?
-        .as_array()?
-        .iter()
-        .filter(|option| scalar_trim(option.get("v")).as_ref() == Some(&selected));
-    let label = matches.next()?.get("n")?.as_str()?;
-    if matches.next().is_some() {
-        return None;
-    }
-    normalize_text(label)
-}
-
 fn cell_optional(value: &Value) -> Result<Option<String>> {
     let Some(raw) = scalar_raw(value)? else {
         return Ok(None);
@@ -479,21 +454,6 @@ fn field_raw_text(value: Option<&Value>) -> Result<Option<String>> {
         let parsed: Value =
             serde_json::from_str(rest).map_err(|_| anyhow!("字段值 __json 解析失败"))?;
         return Ok(scalar_raw(&parsed["fieldvalue"])?.and_then(|v| normalize_text(&v)));
-    }
-    Ok(normalize_text(&raw))
-}
-
-fn field_display_text(value: Option<&Value>) -> Result<Option<String>> {
-    let Some(value) = value else {
-        return Ok(None);
-    };
-    let Some(raw) = scalar_raw(value)? else {
-        return Ok(None);
-    };
-    if let Some(rest) = raw.strip_prefix("__json:") {
-        let parsed: Value =
-            serde_json::from_str(rest).map_err(|_| anyhow!("字段值 __json 解析失败"))?;
-        return Ok(json_cell_display(&parsed).and_then(|text| normalize_text(&text)));
     }
     Ok(normalize_text(&raw))
 }
@@ -1076,27 +1036,6 @@ pub(crate) fn parse_contract_customer_id(root: &Value) -> Result<u64> {
     }
 }
 
-fn parse_approval_state(root: &Value) -> ApprovalState {
-    let mut values = Vec::new();
-    for field in header_leaf_fields(root) {
-        if !field_dbname(field).eq_ignore_ascii_case("SpStatus") {
-            continue;
-        }
-        match field_display_text(field.get("value")) {
-            Ok(Some(text)) => values.push(text),
-            _ => return ApprovalState::Unknown,
-        }
-    }
-    if values.len() != 1 {
-        return ApprovalState::Unknown;
-    }
-    match values[0].as_str() {
-        "无需审批" | "未审核" => ApprovalState::Allowed,
-        "通过" | "审批通过" | "已审核" | "已审批" => ApprovalState::Approved,
-        _ => ApprovalState::Unknown,
-    }
-}
-
 fn find_contract_column(
     headers: &[Value],
     role: &str,
@@ -1281,13 +1220,11 @@ fn parse_contract_address_info(root: &Value) -> Result<ContractAddressInfo> {
 fn build_contract_context(page: ContractPage) -> ApiResult<ContractContext> {
     let customer_id = parse_contract_customer_id(&page.root)
         .map_err(|err| upstream_err(format!("解析合同客户归属失败：{err}")))?;
-    let approval = parse_approval_state(&page.root);
     let address = parse_contract_address_info(&page.root)
         .map_err(|err| upstream_err(format!("解析合同收货地址失败：{err}")))?;
     Ok(ContractContext {
         page,
         customer_id,
-        approval,
         address,
     })
 }
@@ -1439,20 +1376,6 @@ pub async fn get_contract_shipping_address(
         customer_id: context.customer_id,
         shipping_address,
     })
-}
-
-fn approval_allows_write(state: ApprovalState) -> ApiResult<()> {
-    match state {
-        ApprovalState::Allowed => Ok(()),
-        ApprovalState::Approved => Err(conflict(
-            "state_conflict",
-            "合同已审批通过，禁止设址（不自动反审/重审，也不改变审批状态）",
-        )),
-        ApprovalState::Unknown => Err(conflict(
-            "state_conflict",
-            "无法确认合同审批状态（页面缺少可唯一解析的审批状态），禁止写入",
-        )),
-    }
 }
 
 fn writable_address_columns(columns: &ContractColumns) -> ApiResult<()> {
@@ -1677,7 +1600,7 @@ pub async fn set_contract_shipping_address(
         ));
     }
 
-    // 目标已一致（含无备注、无未知列内容）：幂等成功、零提交（不触碰审批/反审）。
+    // 目标已一致（含无备注、无未知列内容）：幂等成功、零提交。
     if target_matches_desired(&first_page.address, &desired) {
         tracing::info!(
             target: "shipping",
@@ -1703,7 +1626,6 @@ pub async fn set_contract_shipping_address(
         }
         TargetAddressState::Empty => {}
     }
-    approval_allows_write(first_page.approval)?;
     if first_page.address.rows.len() > 1 {
         return Err(conflict(
             "state_conflict",
@@ -1750,7 +1672,6 @@ pub async fn set_contract_shipping_address(
         }
         TargetAddressState::Empty => {}
     }
-    approval_allows_write(second_page.approval)?;
     if second_page.address.rows.len() != first_page.address.rows.len() {
         return Err(conflict(
             "state_conflict",
@@ -2266,7 +2187,6 @@ mod tests {
         let page = contracts::parse_contract_page(&synthetic_page(root)).unwrap();
         let context = build_contract_context(page).unwrap();
         assert_eq!(context.customer_id, 5890);
-        assert_eq!(context.approval, ApprovalState::Allowed);
         assert!(matches!(context.address.state, TargetAddressState::Empty));
         assert_eq!(snapshot_from_state(&context.address.state).unwrap(), None);
         let err = writable_address_columns(&context.address.columns).unwrap_err();
@@ -2362,7 +2282,7 @@ mod tests {
     }
 
     #[test]
-    fn contract_readback_state_and_approval_classification() {
+    fn contract_readback_state_is_parsed_without_approval_gate() {
         let page = contract_page(
             vec![json!([
                 "张三",
@@ -2377,28 +2297,10 @@ mod tests {
         );
         let context = build_contract_context(page).unwrap();
         assert_eq!(context.customer_id, 7);
-        assert_eq!(context.approval, ApprovalState::Allowed);
         assert!(matches!(
             context.address.state,
             TargetAddressState::Occupied { .. }
         ));
-
-        for (value, expected) in [
-            ("无需审批", ApprovalState::Allowed),
-            ("未审核", ApprovalState::Allowed),
-            ("待审批", ApprovalState::Unknown),
-            ("审批通过", ApprovalState::Approved),
-            ("通过", ApprovalState::Approved),
-            ("奇怪状态", ApprovalState::Unknown),
-        ] {
-            let root = json!({
-                "groups": [{"fields": [
-                    {"dbname": "company", "title": "关联客户", "value": "7"},
-                    {"dbname": "SpStatus", "title": "审批状态", "value": value}
-                ]}]
-            });
-            assert_eq!(parse_approval_state(&root), expected, "{value}");
-        }
     }
 
     #[test]
@@ -3642,7 +3544,7 @@ mod tests {
         expect_error(result, 409, "customer_mismatch");
         assert_eq!(shared.lock().unwrap().save_count, 0);
 
-        // 7) 多行空白行、列不可保存、非可编辑状态、审批通过/未知 -> state_conflict，零提交。
+        // 7) 多行空白行、列不可保存、非可编辑状态 -> state_conflict，零提交。
         let two_empty_rows =
             contract_root(vec![empty_cells(), empty_cells()], "未审核", "modify", 7);
         let mut no_cansave = empty_contract_root();
@@ -3669,8 +3571,6 @@ mod tests {
             two_empty_rows,
             no_cansave,
             contract_root(vec![empty_cells()], "未审核", "view", 7),
-            contract_root(vec![empty_cells()], "审批通过", "modify", 7),
-            contract_root(vec![empty_cells()], "神秘状态", "modify", 7),
         ];
         for root in cases {
             let (result, shared) =
@@ -3678,6 +3578,42 @@ mod tests {
             expect_error(result, 409, "state_conflict");
             assert_eq!(shared.lock().unwrap().save_count, 0);
         }
+    }
+
+    #[tokio::test]
+    async fn mock_contract_write_does_not_gate_on_approval_status() {
+        let desired = sample_snapshot();
+        let request = request_for(7, "101", &desired);
+        for approval in [
+            "无需审批",
+            "未审核",
+            "待审批",
+            "审批通过",
+            "通过",
+            "未知状态",
+        ] {
+            let root = contract_root(vec![empty_cells()], approval, "modify", 7);
+            let (result, shared) = run_set(MockState::new(vec![root]), 48, request.clone()).await;
+            let reply = result.expect("合同可编辑时不应因审批状态阻断写入");
+            assert_eq!(
+                reply.shipping_address.as_ref(),
+                Some(&desired),
+                "{approval}"
+            );
+            assert_eq!(shared.lock().unwrap().save_count, 1, "{approval}");
+        }
+
+        let mut root = contract_root(vec![empty_cells()], "无需审批", "modify", 7);
+        root["groups"][0]["fields"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|field| !matches!(field["dbname"].as_str(), Some("SpStatus" | "CurSp")));
+        let (result, shared) = run_set(MockState::new(vec![root]), 48, request).await;
+        assert_eq!(
+            result.expect("审批字段省略时仍应可写").shipping_address,
+            Some(desired)
+        );
+        assert_eq!(shared.lock().unwrap().save_count, 1);
     }
 
     #[tokio::test]
@@ -4206,38 +4142,6 @@ mod tests {
         assert_eq!(shared.lock().unwrap().save_count, 0);
     }
 
-    #[test]
-    fn approval_missing_duplicate_and_json_wrapper_values() {
-        let mut approval = json!({"fieldvalue":2,"source":{"options":[{"v":1,"n":"未审核"},{"v":2,"n":"已审批"}]}});
-        assert_eq!(json_cell_display(&approval).as_deref(), Some("已审批"));
-        approval["source"]["options"][0]["v"] = json!(2);
-        assert_eq!(json_cell_display(&approval), None);
-        let root_with = |fields: Value| json!({"groups": [{"fields": fields}]});
-        assert_eq!(
-            parse_approval_state(&root_with(json!([
-                {"dbname": "SpStatus", "title": "审批状态", "value": "__json:{\"fieldvalue\":\"未审核\",\"links\":[]}"}
-            ]))),
-            ApprovalState::Allowed
-        );
-        assert_eq!(
-            parse_approval_state(&root_with(json!([]))),
-            ApprovalState::Unknown
-        );
-        assert_eq!(
-            parse_approval_state(&root_with(json!([
-                {"dbname": "SpStatus", "title": "审批状态", "value": "未审核"},
-                {"dbname": "SpStatus", "title": "审批状态", "value": "审批通过"}
-            ]))),
-            ApprovalState::Unknown
-        );
-        assert_eq!(
-            parse_approval_state(&root_with(json!([
-                {"dbname": "SpStatus", "title": "审批状态", "value": "__json:{\"fieldvalue\":\"审批通过\",\"links\":[]}"}
-            ]))),
-            ApprovalState::Approved
-        );
-    }
-
     #[tokio::test]
     async fn mock_idempotent_same_snapshot_on_approved_is_read_only_success() {
         let desired = sample_snapshot();
@@ -4259,7 +4163,7 @@ mod tests {
     async fn mock_second_read_approval_change_and_duplicate_response_confirmed() {
         let desired = sample_snapshot();
         let request = request_for(7, "101", &desired);
-        // 第一次读未审核、第二次复读变成审批通过 -> state_conflict，零提交。
+        // 两次复读的合同页面不一致 -> 仍按并发变更停止，零提交。
         let approved = contract_root(vec![empty_cells()], "审批通过", "modify", 7);
         let (result, shared) = run_set(
             MockState::new(vec![empty_contract_root(), approved]),

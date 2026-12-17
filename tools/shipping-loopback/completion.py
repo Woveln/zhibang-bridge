@@ -190,6 +190,10 @@ def exercise(runtime, client_class, capabilities, free_port, encode):
             HTId=mode, Title=mode, CompanyId=7, CompanyName='样例客户', contractList=[line, line]))
         assert status == 200 and receipt['Code'] == 200
         ident = receipt['Data']['Ord']
+        if mode == 'normal':
+            state.contracts[ident].update(approval='审批通过', approver='')
+        elif mode == 'no_selection':
+            state.contracts[ident]['omit_approval'] = True
         base = f'/v1/contracts/{ident}'
         path = base + '/completion-submissions'
         status, observation = client.post(base + '/shipping-observation', dict(expected_number=mode))
@@ -206,9 +210,6 @@ def exercise(runtime, client_class, capabilities, free_port, encode):
         assert client.post(path, body, auth=False)[0] == client.get(lookup, auth=False)[0] == 401
         assert client.get(lookup)[0] == 404
         if mode == 'normal':
-            state.contracts[ident].update(approval='待审批', approver='模拟审批人')
-            assert client.post(path, dict(body, request_id=str(uuid.uuid4())))[0] == 409
-            state.contracts[ident].update(approval='无需审批', approver='')
             for wrong in [dict(customer_id=8), dict(expected_contract_version='old'),
                           dict(expected_non_address_digest='bad'), dict(expected_number='other'),
                           dict(rows=[dict(rows[0], expected_fields=dict.fromkeys(old, 'other'))]),
@@ -223,9 +224,11 @@ def exercise(runtime, client_class, capabilities, free_port, encode):
         assert state.save_count_for(ident) == state.detail_applied[ident] == 1
         assert all(row[prefix + '4102'] == '正常' and fields.items() <= row.items() for row in original)
         assert bool(state.contracts[ident]['address_rows'][0][1]) == (mode != 'no_selection')
+        if mode == 'normal':
+            assert reply['state'] == 'confirmed' and reply['approval_required'] is False
+            assert reply['approval_status'] is None and reply['approver_present'] is None
         if mode == 'submit_after':
-            assert reply['state'] == 'approval_pending' and reply['approval_status'] == '待审批'
-            assert reply['approver_present'] and reply['independently_verified'] and not reply['ok']
+            assert reply['state'] == 'pending' and not reply['independently_verified']
         if mode == 'disconnect_apply':
             assert reply['state'] == 'pending' and reply['upstream_report'] == 'unknown'
             runtime.proc.terminate()

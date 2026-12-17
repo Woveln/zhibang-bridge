@@ -81,6 +81,7 @@ impl Record {
             let Json(body) = &mut reply.1;
             body["schema"] = json!(COMPLETION);
             body["contract_version"] = json!((self.matched == Some(true)).then_some(version));
+            body["approval_required"] = json!(self.approval_pending == Some(true));
             body["approval_status"] = json!(self.approval_pending.map(|pending| if pending {
                 "待审批"
             } else {
@@ -490,16 +491,7 @@ pub(crate) async fn submit(
     };
     slot.commit_history(&history)?;
     let matched = match (plan, legacy) {
-        (Some(plan), _) => match plan.verify(&state, ord).await {
-            Ok((matches, pending)) => {
-                history
-                    .get_mut(&request_id)
-                    .ok_or_else(unavailable)?
-                    .approval_pending = matches.then_some(pending);
-                Some(matches)
-            }
-            Err(_) => None,
-        },
+        (Some(plan), _) => plan.verify(&state, ord).await.ok(),
         (_, Some((prepared, customer))) => {
             readback(&state, ord, &rows, customer, &prepared.row_ids).await
         }
