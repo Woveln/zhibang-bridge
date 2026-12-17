@@ -297,7 +297,7 @@ impl Request {
             return Err(mismatch());
         }
         let address = if let Some(selection) = &self.shipping_selection {
-            writable_address_columns(&context.address.columns)?;
+            writable_address_columns(&context.address.columns, false)?;
             Some(
                 resolve_source_address(
                     &state.upstream,
@@ -305,7 +305,8 @@ impl Request {
                     &selection.address_id,
                     &selection.expected_address_version,
                 )
-                .await?,
+                .await?
+                .snapshot,
             )
         } else {
             None
@@ -322,6 +323,7 @@ impl Request {
             &context.page,
             &context.address,
             address.as_ref().unwrap_or(&empty),
+            None,
         )?;
         let mut form = prepared.form;
         if form.len() != strict.len() {

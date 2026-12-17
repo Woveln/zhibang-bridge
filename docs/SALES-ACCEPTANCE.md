@@ -1,0 +1,31 @@
+# 销售开单接口验收
+
+|优先级|现有入口|下一步与失败处理|
+|---|---|---|
+|P0 创建|POST /v1/openapi/sale/contract/add|增加按请求 UUID 持久化单发与查询。Data=null、断线或重启转待核。需原生回执或审计流水绑定合同与客户。|
+|P0 对账|移动 billlist.asp 与 OpenAPI sales/contract/detail|合同号完整分页精确匹配，另按 datatype=tel 和客户数字 ord 交叉核对。重号、异客或审批变化转人工。|
+|P0 地址|客户 shipping-addresses 与合同 shipping-address|列表仅供选址。合同读取看 shipping.read。写入需可靠归属、条件保存和独立整单回读。未选跳过，冲突停写。|
+|P0 明细|detail-fields，隔离 detail-submissions|按行 Id、原值和版本核对 4102、4089、4090 至 4093、4023。验证重排、同品拆赠、零值、人工修改和重启。歧义行待核。4637 停用。|
+|P1 精度|新增 contractList 字符串及详情 Unit 数字键|销售端按主单位换算，验证数量两位、整数分单价和总额。无法保额时建单前拒绝。智邦实际精度待测。|
+|P1 字段|新增与详情|核对票据、税率、折扣、政策、交付、备注、账期及普通、促销、样品、赠送。缺字段或截断转待核。|
+|P1 档案|移动客户与商品、单位组、price-schemes、fields 选项、logistics-companies|分别验证读取身份、空集合、权限拒绝及失效选项。|
+
+## 隔离联调
+
+仓根执行 cargo build --locked --features shipping-simulator 后执行 python3 -B tools/shipping-loopback/loopback.py --bridge target/debug/zhibang-bridge --serve。使用首行 manifest 中的 bridge 与 Bearer token。合成客户 7 有两址，合同 48 初始空址。GET /v1/contracts/capabilities 核对 environment=simulator、create.mode=receipt_ord、shipping.list、shipping.read 和 shipping.write_guard=atomic_version。
+
+GET /v1/customers/7/shipping-addresses 取第一行，GET /v1/contracts/48/shipping-address 核对已冻结合同版本。PUT 同一地址路径传 customer_id、address_id、expected_address_version、expected_contract_version。独立 GET 后用最新版本改选第二址。以下依次为 healthz 节选、空址 GET 200、PUT 与回读 200、改选 409。
+
+    {"features":{"shipping_addresses":{"approval_submission_enabled":false,"contract_read_enabled":true,"contract_version":"shipping-addresses/v1","observation_enabled":true,"read_enabled":true,"simulator":true,"trusted_creation_enabled":false,"write_enabled":true}}}
+
+    {"ok":true,"ord":48,"customer_id":7,"contract_version":"TS-48-1","shipping_address":null}
+
+    {"ok":true,"ord":48,"customer_id":7,"contract_version":"rd01c7986bba6088e23f5273b46873b22","shipping_address":{"address":"示例路 1 号","mobile":"13800000000","phone":null,"postal_code":"310000","recipient":"张三"}}
+
+    {"ok":false,"error":{"code":"address_conflict","hint":null,"message":"目标合同已有不同或部分人工收货信息（或备注），拒绝覆盖；未提交写入"}}
+
+## 运维
+
+本批无库迁移。合同读取默认关闭，启用条件见 API.md。全局鉴权涉及既有客户端，先核对调用方。详情页锁与释放行为需现场窗口核实。回退关闭合同读取并恢复原镜像和配置，保留状态目录和待核记录。
+
+三列引用表单 addressId、receiver、Areaid 仅在本地合成上游验证。正式写入等待条件保存或排他锁证据、真实成功回执、地址来源绑定和跨渠道回读。两次页面读取之间可检测变化，最终读取至保存之间仍需上游保护。超时后匹配同文地址保留待核。

@@ -96,6 +96,7 @@ pub fn router(state: Arc<AppState>) -> Router {
 
 async fn observation_cache_policy(request: axum::extract::Request, next: Next) -> Response {
     let observation = request.uri().path().ends_with("/shipping-observation")
+        || request.uri().path().ends_with("/shipping-address")
         || request.uri().path().ends_with("/shipping-addresses")
         || request.uri().path().contains("/detail-submissions")
         || request.uri().path().contains("/completion-submissions");
@@ -235,7 +236,7 @@ async fn contract_capabilities(State(state): State<Arc<AppState>>) -> ApiResult<
         "completion":{"submission_schema":if contracts::submissions::completion_enabled(&state) {contracts::submissions::COMPLETION} else {""},"write_guard":"none"},
         "detail":{"read_schema":if simulator {"contract-detail/v1"} else {""},"write_guard":"none","proof_ref":"",
             "submission_schema":if contracts::submissions::enabled(&state) {contracts::submissions::SCHEMA} else {""}},
-        "shipping":{"version":shipping::CONTRACT_VERSION,"list":state.cfg.shipping_customer_list_read_enabled(),"read":simulator && state.cfg.shipping_contract_read_enabled(),"write_guard":if simulator && state.cfg.shipping_write_available() {"atomic_version"} else {"none"},"proof_ref":if simulator && state.cfg.shipping_write_available() {"loopback/shipping/atomic/v1"} else {""}}
+        "shipping":{"version":shipping::CONTRACT_VERSION,"list":state.cfg.shipping_customer_list_read_enabled(),"read":state.cfg.shipping_contract_read_enabled(),"write_guard":if simulator && state.cfg.shipping_write_available() {"atomic_version"} else {"none"},"proof_ref":if simulator && state.cfg.shipping_write_available() {"loopback/shipping/atomic/v1"} else {""}}
     });
     Ok((
         [(axum::http::header::CACHE_CONTROL, "no-store")],
@@ -275,6 +276,7 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
                 "contract_version": crate::shipping::CONTRACT_VERSION,
                 "simulator": state.cfg.shipping_simulator(),
                 "read_enabled": state.cfg.shipping_customer_list_read_enabled(),
+                "contract_read_enabled": state.cfg.shipping_contract_read_enabled(),
                 "write_enabled": state.cfg.shipping_write_available(),
                 "observation_enabled": state.cfg.shipping_observation_enabled,
                 "trusted_creation_enabled": false,
@@ -1928,7 +1930,7 @@ mod tests {
                         |hint| hint.contains(if path.ends_with("shipping-addresses") {
                             "ZB_SHIPPING_LIST_TOKEN_FILE"
                         } else {
-                            "模拟"
+                            "ZB_SHIPPING_CONTRACT_ENABLED"
                         })
                     ),
                 "{path}: {body}"
@@ -2220,7 +2222,7 @@ mod tests {
                         |hint| hint.contains(if path.ends_with("shipping-addresses") {
                             "ZB_SHIPPING_LIST_TOKEN_FILE"
                         } else {
-                            "模拟"
+                            "ZB_SHIPPING_CONTRACT_ENABLED"
                         })
                     ),
                 "{path}: {body}"

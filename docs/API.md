@@ -149,7 +149,7 @@ curl -s localhost:8099/healthz | jq
 
 能力探测以 `healthz.features.shipping_addresses` 为准，调用方需区分三种不可用形态：
 
-- **默认/生产进程或真实模式**：`features.shipping_addresses` 存在但 `read_enabled/write_enabled=false`；三条收货地址路由在访问上游前返回 `500 config_error`。
+- **普通构建**按配置分别报告列表和合同读取，写入始终关闭。
 - **隔离回环模拟器**：`contract_version="shipping-addresses/v1"`、`simulator=true`，且按环境开关得到 `read_enabled/write_enabled`；仅能连接本机回环 mock，不能指向真实智邦。
 - **旧版网关（未包含本能力）**：`/healthz` 没有 `features` 字段，三条收货地址路由返回 `404` 且响应体为空（不是 `500 config_error`）。调用方必须把缺 `features`、`404` 空体与 `500 config_error` 都视为能力不可用并降级，不要把能力不可用当作「没有地址」，也不要反复调用新接口。
 
@@ -576,11 +576,12 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
 | --- | --- | --- |
 | `ZB_SHIPPING_ADDRESSES_ENABLED` | 关 | 普通构建可启用客户列表，需配置 Web 读取身份及 `ZB_ACCESS_TOKEN` 或 `ZB_SHIPPING_LIST_TOKEN_FILE` |
 | `ZB_SHIPPING_LIST_TOKEN_FILE` | — | 受限普通文件（Unix 权限 0400/0600），读入单行非空 Bearer；仅授权客户地址 GET，不启用其他接口鉴权。设置 `ZB_ACCESS_TOKEN` 时列表采用全局令牌 |
-| `ZB_SHIPPING_ADDRESS_WRITE_ENABLED` | 关 | 仅测试专用离线模拟器有效；真实进程因未验证可靠锁/条件更新、且真实页快照列 `cansave` 不足而硬拒绝 |
+| ZB_SHIPPING_CONTRACT_ENABLED | 关 | 合同地址 GET 同时要求列表开关、全局 ZB_ACCESS_TOKEN、ZB_SAVE_USER 和 ZB_SAVE_PASSWORD。全局鉴权影响所有调用方，启用前同步客户端配置 |
+| ZB_SHIPPING_ADDRESS_WRITE_ENABLED | 关 | 仅隔离模拟器可写。真实条件保存与锁释放待验证 |
 
 - `features.shipping_addresses.observation_enabled` 表示独立核对开关。`trusted_creation_enabled` 和 `approval_submission_enabled` 目前均为 `false`。下游在建单前核对能力，缺失或为假时不得自动新增并接续设址。原始转发接口不会代调用方执行该预检。
 - `GET /healthz` 的 `features.shipping_addresses.{contract_version,simulator,read_enabled,write_enabled}`
-  表示配置状态。普通构建 `write_enabled=false`，合同地址 GET 和 PUT 均关闭。
+  列表看 read_enabled，合同读取看 contract_read_enabled 和 capabilities.shipping.read。缺失按关闭处理。
 - **隔离可执行回环入口**（仅离线联调，不连真实智邦）：默认构建不含模拟器入口；隔离二进制需显式
   开启 Cargo 特性，且启动时 `--shipping-simulator` 会硬校验 `ZB_BASE_URL` 必须为
   `127.0.0.1` 或 `[::1]`，监听也必须为回环 IP。模拟客户端禁用代理、自动跳转与传输重试。正式发布二进制不带该特性，仍恒硬禁用。
@@ -676,8 +677,7 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
   没有收货信息时 `shipping_address` 为 `null`；存在无法识别/多行内容时返回 `502 upstream_error`，
   不把未知结构当 `null` 或空值。
 - 快照不含 `address_id`/`address_version`；不猜未持久化的 ID。
-- 合同不存在返回 `404 not_found`；真实进程因合同页读取门槛（代码使用 `ContractDetails.ashx`，
-  但仍返回 `uistate=modify/lockwatch=true`，锁语义未证实）返回 `500 config_error`。
+- 合同不存在返回 404。配置缺失返回 500 config_error。ContractDetails.ashx 可能加锁，需在授权窗口确认释放行为。
 
 #### PUT /v1/contracts/{ord}/shipping-address
 

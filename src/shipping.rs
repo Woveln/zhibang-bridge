@@ -121,6 +121,7 @@ struct AddressColumns {
     header_count: usize,
     id: usize,
     id_dbname: String,
+    area_id: Option<usize>,
     recipient: usize,
     mobile: usize,
     phone: usize,
@@ -134,6 +135,16 @@ struct AddressColumns {
 struct AddressRow {
     raw_id: String,
     snapshot: ShippingSnapshot,
+    area_id: Option<String>,
+    remark: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ShippingSource {
+    raw_id: String,
+    snapshot: ShippingSnapshot,
+    area_id: Option<String>,
+    remark: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -647,6 +658,16 @@ fn parse_address_columns(headers: &[Value]) -> Result<AddressColumns> {
     let address = find_address_column(headers, "收货地址", "AllAddress")?;
     let postal_code = find_address_column(headers, "邮编", "zip")?;
     let remark = find_address_column(headers, "备注", "DeliveryRemark")?;
+    let mut areas = Vec::new();
+    for index in 0..headers.len() {
+        let (actual, _) = header_info(headers, index)?;
+        if matches!(actual.as_str(), "areaId" | "Areaid" | "AreaId") {
+            areas.push(index);
+        }
+    }
+    if areas.len() > 1 {
+        bail!("客户收货地址列表出现多个地区主键列，无法确定取值列");
+    }
     // 跨页校验完整表头顺序与标题，不只校验已知 7 列：额外列增删也必须显式报错。
     let mut signature = Vec::with_capacity(headers.len());
     for index in 0..headers.len() {
@@ -656,6 +677,7 @@ fn parse_address_columns(headers: &[Value]) -> Result<AddressColumns> {
         header_count: headers.len(),
         id,
         id_dbname,
+        area_id: areas.into_iter().next(),
         recipient,
         mobile,
         phone,
@@ -735,9 +757,19 @@ fn parse_address_rows(
             postal_code: cell_optional(cell_at(cells, columns.postal_code, &position, "邮编")?)
                 .with_context(|| format!("{position} 邮编解析失败"))?,
         };
-        cell_optional(cell_at(cells, columns.remark, &position, "备注")?)
+        let remark = cell_optional(cell_at(cells, columns.remark, &position, "备注")?)
             .with_context(|| format!("{position} 备注解析失败"))?;
-        out.push(AddressRow { raw_id, snapshot });
+        let area_id = match columns.area_id {
+            Some(index) => cell_optional(cell_at(cells, index, &position, "地区主键")?)
+                .with_context(|| format!("{position} 地区主键解析失败"))?,
+            None => None,
+        };
+        out.push(AddressRow {
+            raw_id,
+            snapshot,
+            area_id,
+            remark,
+        });
     }
     Ok(out)
 }
@@ -937,7 +969,7 @@ async fn resolve_source_address(
     customer_id: u64,
     address_id: &str,
     expected_version: &str,
-) -> ApiResult<ShippingSnapshot> {
+) -> ApiResult<ShippingSource> {
     let rows = fetch_customer_address_rows(upstream, customer_id)
         .await
         .map_err(|err| upstream_err(format!("写前重读来源收货地址失败：{err:#}")))?;
@@ -955,17 +987,22 @@ async fn resolve_source_address(
         )
         .with_hint("未提交任何合同写入；请重新读取列表并让用户重新选择"));
     }
-    let snapshot = ShippingSnapshot {
-        recipient: source.recipient,
-        mobile: source.mobile,
-        phone: source.phone,
-        address: source.address,
-        postal_code: source.postal_code,
+    let result = ShippingSource {
+        raw_id: row.raw_id.clone(),
+        snapshot: ShippingSnapshot {
+            recipient: source.recipient,
+            mobile: source.mobile,
+            phone: source.phone,
+            address: source.address,
+            postal_code: source.postal_code,
+        },
+        area_id: row.area_id.clone(),
+        remark: row.remark.clone(),
     };
-    if snapshot.is_empty() {
+    if result.snapshot.is_empty() {
         return Err(invalid("来源收货地址没有任何收件内容，拒绝写入空地址"));
     }
-    Ok(snapshot)
+    Ok(result)
 }
 
 fn header_leaf_fields(root: &Value) -> Vec<&Value> {
@@ -1337,13 +1374,13 @@ pub async fn get_contract_shipping_address(
     if !cfg.shipping_addresses_enabled {
         return Err(config_disabled(
             "收货地址能力未启用",
-            "合同页锁语义未验，合同地址读取仅隔离模拟器可用",
+            "需启用客户列表和合同读取并配置全局鉴权及合同账号",
         ));
     }
     if !cfg.shipping_contract_read_enabled() {
         return Err(config_disabled(
             "合同收货地址读取未启用",
-            "ContractDetails.ashx 只读详情页仍返回 uistate=modify/lockwatch=true，加锁语义与已填快照结构未证实；真实进程暂禁用，离线模拟仅在测试中可用",
+            "请核对 ZB_SHIPPING_CONTRACT_ENABLED、全局鉴权及合同账号",
         ));
     }
     let Some(session) = session else {
@@ -1356,7 +1393,9 @@ pub async fn get_contract_shipping_address(
     let context = fetch_contract_context(upstream, session, ord).await?;
     let shipping_address = snapshot_from_state(&context.address.state)?;
     if let (Some(expected), Some(actual)) = (pending, &shipping_address) {
-        if target_matches_desired(&context.address, actual)
+        // 只有模拟器能核对本次提交专属的版本。
+        if cfg.shipping_simulator()
+            && target_matches_desired(&context.address, actual)
             && preserve::digest(&context, actual, &context.page.savetimestamp).ok()
                 == Some(expected.digest)
         {
@@ -1378,7 +1417,32 @@ pub async fn get_contract_shipping_address(
     })
 }
 
-fn writable_address_columns(columns: &ContractColumns) -> ApiResult<()> {
+fn writable_address_columns(columns: &ContractColumns, formal_reference: bool) -> ApiResult<()> {
+    if formal_reference {
+        let address_id = columns.address_id.as_ref().ok_or_else(|| {
+            conflict(
+                "state_conflict",
+                "合同收货地址表缺少可保存的 addressId，不能引用客户地址",
+            )
+        })?;
+        if !address_id.cansave || !columns.recipient.cansave {
+            return Err(conflict(
+                "state_conflict",
+                "合同收货地址表未允许保存 addressId/receiver，不能设置引用",
+            ));
+        }
+        if columns
+            .area_id
+            .as_ref()
+            .is_none_or(|column| !column.cansave)
+        {
+            return Err(conflict(
+                "state_conflict",
+                "合同收货地址表未允许保存 Areaid，不能设置引用",
+            ));
+        }
+        return Ok(());
+    }
     for (role, _dbname, cansave) in columns.snapshot_dbnames() {
         if !cansave {
             return Err(conflict(
@@ -1417,9 +1481,10 @@ fn build_shipping_form(
     page: &ContractPage,
     address: &ContractAddressInfo,
     desired: &ShippingSnapshot,
+    formal_source: Option<&ShippingSource>,
 ) -> ApiResult<Vec<(String, String)>> {
     verify_contract_has_snapshot_grids(&page.root)?;
-    let mut form = preserve::form(&page.root, address, desired)
+    let mut form = preserve::form(&page.root, address, desired, formal_source)
         .map_err(|err| upstream_err(format!("整单表单无法无损保留，未提交：{err}")))?;
     for (key, value) in [
         ("__cmdtag", "__cmd_change"),
@@ -1503,6 +1568,24 @@ fn target_matches_desired(info: &ContractAddressInfo, desired: &ShippingSnapshot
         )
 }
 
+fn target_matches_source(info: &ContractAddressInfo, source: &ShippingSource) -> bool {
+    let Some(area_id) = source.area_id.as_deref() else {
+        return false;
+    };
+    info.rows.len() == 1
+        && info.rows[0].address_key.as_deref() == Some(source.raw_id.as_str())
+        && info.rows[0].area_key.as_deref() == Some(area_id)
+        && matches!(
+            &info.state,
+            TargetAddressState::Occupied {
+                snapshot,
+                remark,
+                unknown_extra: false,
+                ..
+            } if *snapshot == source.snapshot && *remark == source.remark
+        )
+}
+
 fn reply_from_context(ord: u64, context: &ContractContext) -> ApiResult<ContractShippingReply> {
     Ok(ContractShippingReply {
         contract_version: context.page.savetimestamp.clone(),
@@ -1520,14 +1603,18 @@ async fn readback_after_submit(
     session: &SessionManager,
     ord: u64,
     before: &ContractContext,
+    source: Option<&ShippingSource>,
     desired: &ShippingSnapshot,
     committed_version: &str,
 ) -> Option<ContractContext> {
     match fetch_contract_context(upstream, session, ord).await {
         Ok(context)
             if context.customer_id == before.customer_id
-                && context.page.savetimestamp == committed_version
-                && target_matches_desired(&context.address, desired)
+                && (source.is_some() || context.page.savetimestamp == committed_version)
+                && source.map_or_else(
+                    || target_matches_desired(&context.address, desired),
+                    |source| target_matches_source(&context.address, source),
+                )
                 && preserve::unchanged(&before.page.root, &context.page.root) =>
         {
             Some(context)
@@ -1548,13 +1635,13 @@ pub async fn set_contract_shipping_address(
     if !cfg.shipping_addresses_enabled || !cfg.shipping_write_enabled {
         return Err(config_disabled(
             "收货地址写入未启用",
-            "写入仅在离线模拟器/隔离验收通过后可用；默认关闭且真实上游整单写入被硬拒绝",
+            "请设置 ZB_SHIPPING_ADDRESSES_ENABLED=1 与 ZB_SHIPPING_ADDRESS_WRITE_ENABLED=1；正式上游还须设置 ZB_SHIPPING_CONTRACT_ENABLED=1",
         ));
     }
     if !cfg.shipping_write_available() {
         return Err(config_disabled(
-            "未验证可靠锁或条件更新，真实合同整单写入已禁用",
-            "未访问上游、未打开 Modify；仅离线模拟器可验证写入，真实隔离验收前禁止启用",
+            "合同收货地址写入配置不完整",
+            "正式保存条件更新与锁释放待验证，当前仅支持隔离写入",
         ));
     }
     let Some(session) = session else {
@@ -1563,6 +1650,17 @@ pub async fn set_contract_shipping_address(
             "设置 ZB_SAVE_USER / ZB_SAVE_PASSWORD（账号需具备智邦「合同修改」权限）后重启网关",
         ));
     };
+    set_verified_address(cfg, upstream, session, ord, request).await
+}
+
+async fn set_verified_address(
+    cfg: &Config,
+    upstream: &Upstream,
+    session: &Arc<SessionManager>,
+    ord: u64,
+    request: SetShippingRequest,
+) -> ApiResult<ContractShippingReply> {
+    let formal = !cfg.shipping_simulator();
     let slot = journal::Slot::begin(cfg, ord)?;
     if request.expected_contract_version.trim().is_empty() {
         return Err(ApiError::bad("缺少 expected_contract_version"));
@@ -1572,16 +1670,24 @@ pub async fn set_contract_shipping_address(
     let expected_version = request.expected_address_version.trim();
 
     // 1. 写前重读来源地址，版本绑定客户、地址与全部收件字段（含同 ID 修改）。
-    let desired =
+    let source =
         resolve_source_address(upstream, customer_id, address_id, expected_version).await?;
+    let desired = source.snapshot.clone();
     if desired.is_empty() {
         return Err(invalid("来源收货地址为空，拒绝写入"));
     }
+    if formal && (source.area_id.is_none() || desired.recipient.is_none()) {
+        return Err(conflict(
+            "state_conflict",
+            "正式地址来源缺少唯一地区主键或收件人姓名，不能生成可核验的合同地址引用",
+        ));
+    }
 
-    // 2. 读取目标合同（模拟器内允许；真实路径在上方已硬拒绝）。
+    // 2. 读取目标合同，校对客户、可编辑状态和版本。
     let path = contract_modify_path(ord);
     let first_page = fetch_contract_modify_context(upstream, session, ord).await?;
-    if first_page.page.savetimestamp != request.expected_contract_version {
+    let expected_contract_version = request.expected_contract_version.trim();
+    if first_page.page.savetimestamp != expected_contract_version {
         return Err(conflict("state_conflict", "合同版本已变化"));
     }
     if first_page.page.uistate != "modify" {
@@ -1601,7 +1707,12 @@ pub async fn set_contract_shipping_address(
     }
 
     // 目标已一致（含无备注、无未知列内容）：幂等成功、零提交。
-    if target_matches_desired(&first_page.address, &desired) {
+    let first_matches = if formal {
+        target_matches_source(&first_page.address, &source)
+    } else {
+        target_matches_desired(&first_page.address, &desired)
+    };
+    if first_matches {
         tracing::info!(
             target: "shipping",
             ord,
@@ -1632,8 +1743,14 @@ pub async fn set_contract_shipping_address(
             "合同收货地址表有多行空白行，无法安全定位写入行；未提交写入",
         ));
     }
-    writable_address_columns(&first_page.address.columns)?;
-    let initial_form = build_shipping_form(&first_page.page, &first_page.address, &desired)?;
+    writable_address_columns(&first_page.address.columns, formal)?;
+    let formal_source = formal.then_some(&source);
+    let initial_form = build_shipping_form(
+        &first_page.page,
+        &first_page.address,
+        &desired,
+        formal_source,
+    )?;
 
     // 3. 提交前再次读取，捕获读后人工修改/并发变化（仍不能替代上游锁/条件更新）。
     let second_page = fetch_contract_modify_context(upstream, session, ord).await?;
@@ -1649,10 +1766,15 @@ pub async fn set_contract_shipping_address(
             "提交前复读发现合同客户归属变化，拒绝写入；未提交",
         ));
     }
-    if second_page.page.savetimestamp != request.expected_contract_version {
+    if second_page.page.savetimestamp != expected_contract_version {
         return Err(conflict("state_conflict", "合同版本已变化"));
     }
-    if target_matches_desired(&second_page.address, &desired) {
+    let second_matches = if formal {
+        target_matches_source(&second_page.address, &source)
+    } else {
+        target_matches_desired(&second_page.address, &desired)
+    };
+    if second_matches {
         if !preserve::unchanged(&first_page.page.root, &second_page.page.root) {
             return Err(conflict("state_conflict", "复读发现非地址内容变化，未提交"));
         }
@@ -1678,17 +1800,22 @@ pub async fn set_contract_shipping_address(
             "读后合同发生其他变更（时间戳或表格行数变化），拒绝整单覆盖；未提交",
         ));
     }
-    writable_address_columns(&second_page.address.columns)?;
+    writable_address_columns(&second_page.address.columns, formal)?;
     // 最终提交前再次确认来源地址仍是冻结版本，避免合同读取期间来源被改后写入旧快照。
-    let final_desired =
+    let final_source =
         resolve_source_address(upstream, customer_id, address_id, expected_version).await?;
-    if final_desired != desired {
+    if final_source != source {
         return Err(conflict(
             "address_changed",
             "提交前复查发现来源收货地址已变化，拒绝写入旧快照；未提交",
         ));
     }
-    let mut form = build_shipping_form(&second_page.page, &second_page.address, &desired)?;
+    let mut form = build_shipping_form(
+        &second_page.page,
+        &second_page.address,
+        &desired,
+        formal_source,
+    )?;
     if form != initial_form || !preserve::unchanged(&first_page.page.root, &second_page.page.root) {
         return Err(conflict("state_conflict", "合同表单在复读期间变化，未提交"));
     }
@@ -1699,13 +1826,18 @@ pub async fn set_contract_shipping_address(
         .await
         .map_err(|err| ApiError::upstream(format!("获取合同写入会话失败，未提交：{err:#}")))?;
 
-    let committed_version = format!("r{:032x}", rand::random::<u128>());
-    form.extend([
-        ("__customer".into(), customer_id.to_string()),
-        ("__address".into(), address_id.to_owned()),
-        ("__address_version".into(), expected_version.to_owned()),
-        ("__commit_version".into(), committed_version.clone()),
-    ]);
+    let committed_version = if formal {
+        "formal-singleflight".to_string()
+    } else {
+        let committed = format!("r{:032x}", rand::random::<u128>());
+        form.extend([
+            ("__customer".into(), customer_id.to_string()),
+            ("__address".into(), address_id.to_owned()),
+            ("__address_version".into(), expected_version.to_owned()),
+            ("__commit_version".into(), committed.clone()),
+        ]);
+        committed
+    };
     let record = slot.prepare(
         preserve::digest(&second_page, &desired, &committed_version)
             .map_err(|_| upstream_err("无法记录整单核对依据，未提交"))?,
@@ -1722,7 +1854,7 @@ pub async fn set_contract_shipping_address(
         .await;
     let submit_result = match response {
         Ok(response) => {
-            if response.status == 409 {
+            if !formal && response.status == 409 {
                 let code = match response.body.as_str() {
                     "customer_mismatch" => "customer_mismatch",
                     "address_changed" => "address_changed",
@@ -1739,10 +1871,12 @@ pub async fn set_contract_shipping_address(
                 session,
                 ord,
                 &second_page,
+                formal_source,
                 &desired,
                 &committed_version,
             )
             .await
+            .filter(|_| !formal || (response.status == 200 && response.body.trim() == "保存成功"))
             {
                 tracing::info!(
                     target: "shipping",
@@ -1787,10 +1921,12 @@ pub async fn set_contract_shipping_address(
                 session,
                 ord,
                 &second_page,
+                formal_source,
                 &desired,
                 &committed_version,
             )
             .await
+            .filter(|_| !formal)
             {
                 tracing::info!(
                     target: "shipping",
@@ -2065,6 +2201,8 @@ mod tests {
                     address: None,
                     postal_code: None,
                 },
+                area_id: None,
+                remark: None,
             },
             AddressRow {
                 raw_id: "1".into(),
@@ -2075,6 +2213,8 @@ mod tests {
                     address: None,
                     postal_code: None,
                 },
+                area_id: None,
+                remark: None,
             },
         ];
         let mut seen = HashSet::new();
@@ -2189,7 +2329,7 @@ mod tests {
         assert_eq!(context.customer_id, 5890);
         assert!(matches!(context.address.state, TargetAddressState::Empty));
         assert_eq!(snapshot_from_state(&context.address.state).unwrap(), None);
-        let err = writable_address_columns(&context.address.columns).unwrap_err();
+        let err = writable_address_columns(&context.address.columns, false).unwrap_err();
         assert_eq!(err.code, "state_conflict", "{err:?}");
         assert!(err.message.contains("不可保存"), "{err:?}");
     }
@@ -2234,7 +2374,7 @@ mod tests {
             address: Some("示例路 1 号".into()),
             postal_code: Some("310000".into()),
         };
-        let form = build_shipping_form(&page, &info, &desired).unwrap();
+        let form = build_shipping_form(&page, &info, &desired, None).unwrap();
         let field = |name: &str| {
             form.iter()
                 .find(|(key, _)| key == name)
@@ -3208,6 +3348,96 @@ mod tests {
 
     fn mock_runtime(base_url: &str) -> (Arc<Config>, Arc<SessionManager>, Upstream) {
         mock_runtime_with_timeout(base_url, 120)
+    }
+
+    fn formal_runtime(base_url: &str) -> (Arc<Config>, Arc<SessionManager>, Upstream) {
+        use std::time::Duration;
+        let mut cfg = Config::for_test(base_url);
+        cfg.shipping_addresses_enabled = true;
+        cfg.shipping_contract_enabled = true;
+        cfg.shipping_write_enabled = true;
+        cfg.access_token = Some("formal-test-token".into());
+        cfg.save_user = Some("save-user".into());
+        cfg.save_password = Some("save-pass".into());
+        let cfg = Arc::new(cfg);
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_millis(120))
+            .build()
+            .unwrap();
+        let session = Arc::new(SessionManager::with_credentials(
+            cfg.clone(),
+            http.clone(),
+            "save-user",
+            "save-pass",
+        ));
+        let upstream = Upstream::new(cfg.clone(), http, session.clone());
+        (cfg, session, upstream)
+    }
+
+    #[tokio::test]
+    async fn formal_reference_form_and_uncertain_replay() {
+        for mode in ["ok", "timeout", "wrong_area", "changed"] {
+            let mut root = empty_contract_root();
+            let grid = &mut root["layers"][0]["children"][0];
+            for index in 2..7 {
+                grid["headers"][index]["cansave"] = json!(false);
+            }
+            let mut after = root.clone();
+            let mut cells = cells_for(&sample_snapshot_other(), "");
+            cells[0] = "102".into();
+            cells[7] = if mode == "wrong_area" { "99" } else { "88" }.into();
+            replace_address_rows(&mut after, &cells);
+            after["savetimestamp"] = json!("TS2");
+            let mut state = MockState::new(vec![root.clone(), root, after]);
+            state.save.apply = false;
+            if mode == "timeout" {
+                state.save.delay_ms = 350;
+            }
+            let list = &mut state.list_responses[0];
+            list["headers"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"dbname":"areaId","title":"地区"}));
+            for row in list["rows"].as_array_mut().unwrap() {
+                row.as_array_mut().unwrap().push(json!("88"));
+            }
+            let mut request = request_for(7, "102", &sample_snapshot_other());
+            if mode == "changed" {
+                request.expected_contract_version = "OLD".into();
+            }
+            let (base, shared) = shipping_mock(state).await;
+            let (cfg, session, upstream) = formal_runtime(&base);
+            let result = set_verified_address(&cfg, &upstream, &session, 48, request.clone()).await;
+            if mode == "changed" {
+                expect_error(result, 409, "state_conflict");
+                assert_eq!(shared.lock().unwrap().save_count, 0);
+                continue;
+            }
+            if mode == "ok" {
+                assert_eq!(
+                    result.unwrap().shipping_address,
+                    Some(sample_snapshot_other())
+                );
+            } else {
+                assert!(result.is_err());
+                get_contract_shipping_address(&cfg, &upstream, Some(&session), 48)
+                    .await
+                    .unwrap();
+                let (_, restarted, client) = formal_runtime(&base);
+                assert!(journal::Slot::pending(&cfg, 48).is_some());
+                assert!(set_verified_address(&cfg, &client, &restarted, 48, request)
+                    .await
+                    .is_err());
+            }
+            let state = shared.lock().unwrap();
+            assert_eq!(state.save_count, 1);
+            let body = state.last_save_form.as_deref().unwrap();
+            assert!(!body.contains("__commit_version"));
+            assert_eq!(
+                parse_posted_address_cells(body).unwrap(),
+                ["102", "李四", "88"]
+            );
+        }
     }
 
     fn mock_runtime_with_timeout(

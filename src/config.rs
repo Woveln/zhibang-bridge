@@ -40,11 +40,13 @@ pub struct Config {
     pub logistics_ttl: Duration,
     /// 客户收货地址列表读取开关，默认关闭。
     pub shipping_addresses_enabled: bool,
+    /// 正式合同收货地址读取开关；与客户地址列表分开关，默认关闭。
+    pub shipping_contract_enabled: bool,
     /// 只读 OpenAPI 对账，与 Web 列表和写入能力独立。
     pub shipping_observation_enabled: bool,
     pub detail_submissions_enabled: bool,
-    /// 收货地址写入开关：默认关闭；仅在离线模拟器（测试）中生效，
-    /// 真实上游整单写入因未验证锁/条件更新而被代码硬拒绝。
+    /// 收货地址写入开关：默认关闭。正式上游还须显式打开合同地址开关，
+    /// 并由部署方确认已完成授权样本验证。
     pub shipping_write_enabled: bool,
     /// 离线模拟模式：生产入口永远为 false（不读环境变量），仅测试构造可打开。
     shipping_simulator: bool,
@@ -189,6 +191,7 @@ impl Config {
             field_options_ttl: seconds("ZB_FIELD_OPTIONS_TTL_SECONDS", 300),
             logistics_ttl: seconds("ZB_LOGISTICS_TTL_SECONDS", 300),
             shipping_addresses_enabled: flag("ZB_SHIPPING_ADDRESSES_ENABLED"),
+            shipping_contract_enabled: flag("ZB_SHIPPING_CONTRACT_ENABLED"),
             shipping_observation_enabled: flag("ZB_SHIPPING_OBSERVATION_ENABLED"),
             detail_submissions_enabled: flag("ZB_DETAIL_SUBMISSIONS_ENABLED"),
             shipping_write_enabled: flag("ZB_SHIPPING_ADDRESS_WRITE_ENABLED"),
@@ -252,17 +255,26 @@ impl Config {
                     .is_some_and(|token| !token.trim().is_empty()))
     }
 
-    /// 合同收货地址 GET：ContractDetails.ashx 只读详情页的真实结构已抽样核对，但页面仍返回
-    /// uistate=modify/lockwatch=true，加锁语义与已填地址快照结构未证实，因此真实进程仍禁用；
-    /// 只有测试专用离线模拟器开放。
+    /// 合同收货地址 GET。正式上游必须同时打开地址列表与合同地址两个显式开关。
     pub fn shipping_contract_read_enabled(&self) -> bool {
-        self.shipping_simulator && self.shipping_addresses_enabled
+        self.shipping_addresses_enabled
+            && (self.shipping_simulator
+                || (self.shipping_contract_enabled
+                    && self
+                        .access_token
+                        .as_deref()
+                        .is_some_and(|token| !token.trim().is_empty())
+                    && self.save_credentials().is_some()))
     }
 
-    /// 合同收货地址 PUT：真实上游缺少可靠锁/条件更新依据，即使打开环境开关也硬拒绝；
-    /// 只有离线模拟器才可能为 true。
+    /// 合同收货地址 PUT。正式上游还要求客户列表可读以核对冻结地址版本，
+    /// 并依赖显式启用的单发账本；当前生产默认保持关闭。
     pub fn shipping_write_available(&self) -> bool {
-        self.shipping_simulator && self.shipping_addresses_enabled && self.shipping_write_enabled
+        self.shipping_addresses_enabled
+            && self.shipping_contract_read_enabled()
+            && self.shipping_customer_list_read_enabled()
+            && self.shipping_write_enabled
+            && self.shipping_simulator
     }
 
     pub fn shipping_simulator(&self) -> bool {
@@ -306,6 +318,7 @@ impl Config {
             field_options_ttl: Duration::from_secs(300),
             logistics_ttl: Duration::from_secs(300),
             shipping_addresses_enabled: false,
+            shipping_contract_enabled: false,
             shipping_observation_enabled: false,
             detail_submissions_enabled: false,
             shipping_write_enabled: false,
@@ -445,7 +458,7 @@ mod tests {
     }
 
     #[test]
-    fn shipping_real_process_only_allows_authenticated_list() {
+    fn shipping_contract_requires_global_token_and_save_identity() {
         let mut cfg = Config::for_test("http://example.test");
         cfg.shipping_addresses_enabled = true;
         cfg.shipping_write_enabled = true;
@@ -453,6 +466,13 @@ mod tests {
         cfg.access_token = Some("test-token".into());
         assert!(cfg.shipping_customer_list_read_enabled());
         assert!(!cfg.shipping_contract_read_enabled());
+        assert!(!cfg.shipping_write_available());
+
+        cfg.shipping_contract_enabled = true;
+        assert!(!cfg.shipping_contract_read_enabled());
+        cfg.save_user = Some("test".into());
+        cfg.save_password = Some("test".into());
+        assert!(cfg.shipping_contract_read_enabled());
         assert!(!cfg.shipping_write_available());
 
         cfg.enable_shipping_simulator();
