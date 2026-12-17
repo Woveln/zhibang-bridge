@@ -8,7 +8,10 @@ import time
 import urllib.error
 from decimal import Decimal
 
+from unittest.mock import patch
+
 import loopback as lb
+from create_evidence import evaluate
 
 
 class DefaultRuntime(lb.LoopbackRuntime):
@@ -91,10 +94,52 @@ def exercise(runtime):
         print(number, 'add=1 save=1 applied=1 amount=24.70 freight=', fields[prefix + '4091'])
 
 
+def missing_receipt(runtime):
+    """A stored order can lack a direct receipt. Only the test caller stops here."""
+    client = lb.Client(runtime.bridge_url)
+    state = runtime.state
+    send = lb.LoopbackHandler._send_json
+    response = dict(Code=200, Msg='成功', Data=None)
+
+    def omit_receipt(handler, status, value):
+        if handler.path.split('?')[0].endswith('/contract/add') and value.get('Code') == 200:
+            value = response
+        return send(handler, status, value)
+
+    number = 'SMOKE-NULL'
+    lines = [dict(ProductName='模拟商品1', ProductCode='P001', Num=1, Price=10,
+                  Discount=1, Concessions=0, InvoiceTypeName='模拟票据',
+                  productUnitName='件', Intro=label) for label in ('A', 'B')]
+    payload = dict(HTId=number, Title='回环联调合同-' + number, CompanyName='样例客户',
+                   CompanyId=7, contractList=json.dumps(lines))
+    before = dict(state.counters)
+    with patch.object(lb.LoopbackHandler, '_send_json', omit_receipt):
+        status, body = client.post('/v1/openapi/sale/contract/add', payload)
+    assert status == 200 and body == response
+    event = dict(channel='openapi_add', source='final_response', redirected=False,
+                 submissions=1, status=status, number=number, customer_id=7, body=body)
+    assert evaluate(json.dumps(event)) == dict(reason='missing_direct_ord', ownership_verified=False,
+                                              write_allowed=False, retry_allowed=False)
+    candidate = lb.lookup_contract_by_number(client, number, '样例客户')
+    with state.lock:
+        first, second = state.contracts[candidate]['details']['contractlist']
+        original = {row['Intro']: row['Id'] for row in (first, second)}
+        first['Intro'], second['Intro'] = second['Intro'], first['Intro']
+    status, detail = client.post('/v1/openapi/sales/contract/detail', dict(ord=candidate))
+    assert status == 200 and detail['Code'] == 200
+    rows = detail['Data']['contractlist']
+    assert len(rows) == 2 and original['A'] != original['B']
+    assert {row['Intro']: row['Id'] for row in rows} == {'A': original['B'], 'B': original['A']}
+    for key, delta in [('contract_add', 1), ('contract_lookup', 2), ('contract_detail', 1), ('contract_save', 0)]:
+        assert state.counters[key] == before[key] + delta, key
+    print(number, 'add=1 lookup=2 detail=1 save=0 missing_direct_ord swapped_notes')
+
+
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as directory:
         instance = DefaultRuntime(os.path.abspath(sys.argv[1]), directory)
         try:
             exercise(instance)
+            missing_receipt(instance)
         finally:
             instance.close()
