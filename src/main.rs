@@ -33,11 +33,14 @@ use crate::upstream::Upstream;
 #[tokio::main]
 async fn main() -> Result<()> {
     if cfg!(feature = "shipping-readonly") {
+        let contract = std::env::args()
+            .skip(1)
+            .eq(["--shipping-readonly", "--contract-loopback"]);
         anyhow::ensure!(
-            std::env::args().skip(1).eq(["--shipping-readonly"]),
-            "只读构建仅允许 --shipping-readonly"
+            contract || std::env::args().skip(1).eq(["--shipping-readonly"]),
+            "只读构建参数无效"
         );
-        return shipping::readonly::run().await;
+        return shipping::readonly::run(contract).await;
     }
     anyhow::ensure!(
         !std::env::args().any(|arg| arg == "--shipping-readonly"),
@@ -155,7 +158,6 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-#[cfg(any(test, feature = "shipping-simulator"))]
 fn is_loopback_base_url(base_url: &str) -> bool {
     reqwest::Url::parse(base_url).is_ok_and(|url| {
         matches!(url.scheme(), "http" | "https")

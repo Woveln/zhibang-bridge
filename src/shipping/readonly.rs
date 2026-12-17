@@ -13,12 +13,74 @@ fn selection(customers: &str, contract: &str) -> Result<([u64; 2], u64)> {
     Ok((ids, positive(contract)?))
 }
 
-pub(crate) async fn run() -> Result<()> {
-    let (customers, ord) = selection(
-        &std::env::var("ZB_SAMPLE_CUSTOMERS")?,
-        &std::env::var("ZB_SAMPLE_CONTRACT")?,
-    )?;
-    let cfg = Arc::new(Config::from_env()?);
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Sample {
+    customers: [u64; 2],
+    rows: [Expected; 2],
+    contract: Option<u64>,
+    selected: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Expected {
+    key: String,
+    snapshot: ShippingSnapshot,
+}
+
+impl Sample {
+    fn validate(&self, customers: [u64; 2]) -> Result<()> {
+        ensure!(self.customers == customers, "样本客户或顺序不符");
+        ensure!(self.rows[0].key != self.rows[1].key, "样本主键重复");
+        for row in &self.rows {
+            let snapshot = &row.snapshot;
+            ensure!(
+                row.key != "0"
+                    && [
+                        Some(&row.key),
+                        snapshot.recipient.as_ref(),
+                        snapshot.mobile.as_ref(),
+                        snapshot.phone.as_ref(),
+                        snapshot.address.as_ref(),
+                        snapshot.postal_code.as_ref()
+                    ]
+                    .into_iter()
+                    .all(|field| field.is_some_and(|text| !text.is_empty() && text.trim() == text)),
+                "样本主键或五项不完整"
+            );
+        }
+        Ok(())
+    }
+}
+
+pub(crate) async fn run(contract: bool) -> Result<()> {
+    let contract_id = if contract {
+        std::env::var("ZB_SAMPLE_CONTRACT")?
+    } else {
+        "1".into()
+    };
+    let (customers, ord) = selection(&std::env::var("ZB_SAMPLE_CUSTOMERS")?, &contract_id)?;
+    let cfg = Arc::new(Config::from_env().map_err(|_| anyhow!("只读配置无效"))?);
+    ensure!(
+        !contract || crate::is_loopback_base_url(&cfg.base_url),
+        "合同阶段仅允许离线回环"
+    );
+    let sample: Sample = serde_json::from_reader(std::io::stdin().lock())
+        .map_err(|_| anyhow!("独立样本格式错误"))?;
+    sample.validate(customers)?;
+    let selected = if contract {
+        ensure!(sample.contract == Some(ord), "指定合同不符");
+        Some(
+            sample
+                .rows
+                .iter()
+                .find(|row| Some(&row.key) == sample.selected.as_ref())
+                .context("选中行不在样本中")?,
+        )
+    } else {
+        None
+    };
     let http = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -33,30 +95,45 @@ pub(crate) async fn run() -> Result<()> {
         password,
     ));
     let upstream = Upstream::new(cfg, http, session.clone());
-    let mut ids = HashSet::new();
-    let mut counts = Vec::new();
-    for customer in customers {
+    for (index, customer) in customers.into_iter().enumerate() {
         let rows = fetch_customer_address_rows(&upstream, customer)
             .await
             .map_err(|_| anyhow!("列表读取失败"))?;
-        counts.push(rows.len());
+        if index == 0 {
+            ensure!(
+                rows.len() == 2
+                    && sample.rows.iter().all(|expected| {
+                        rows.iter().any(|row| {
+                            row.raw_id == expected.key && row.snapshot == expected.snapshot
+                        })
+                    }),
+                "首客列表与样本不符"
+            );
+        } else {
+            ensure!(rows.is_empty(), "次客列表应为空");
+        }
+    }
+    if let Some(expected) = selected {
+        let context = fetch_contract_context(&upstream, &session, ord)
+            .await
+            .map_err(|_| anyhow!("合同详情读取失败"))?;
         ensure!(
-            rows.into_iter().all(|row| ids.insert(row.raw_id)),
-            "地址行键重叠，无法验证隔离"
+            context.customer_id == customers[0] && context.page.root["ord"].as_u64() == Some(ord),
+            "合同或客户不符"
+        );
+        let [row] = context.address.rows.as_slice() else {
+            bail!("合同地址行数异常")
+        };
+        ensure!(
+            !row.unknown_nonempty
+                && row.address_key.as_ref() == Some(&expected.key)
+                && row.snapshot == expected.snapshot,
+            "合同地址与选中行不符"
         );
     }
-    let context = fetch_contract_context(&upstream, &session, ord)
-        .await
-        .map_err(|_| anyhow!("合同详情读取失败"))?;
-    ensure!(
-        customers.contains(&context.customer_id),
-        "合同客户不在样本中"
-    );
-    let snapshot =
-        snapshot_from_state(&context.address.state).map_err(|_| anyhow!("合同地址结构变化"))?;
     println!(
         "{}",
-        json!({"address_counts":counts,"sample_customer_matches":true,"has_address":snapshot.is_some(),"write_allowed":false})
+        json!({"address_counts":[2,0],"contract_checked":contract,"write_allowed":false})
     );
     Ok(())
 }

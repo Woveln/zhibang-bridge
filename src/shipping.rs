@@ -58,7 +58,8 @@ pub struct ShippingAddress {
     pub postal_code: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ShippingSnapshot {
     pub recipient: Option<String>,
     pub mobile: Option<String>,
@@ -842,14 +843,18 @@ async fn fetch_customer_address_rows(
             )
         })?;
         let meta = page_meta(&value)?;
-        if meta.pagesize == 0 || meta.pagesize > u64::from(PAGE_SIZE) {
+        let empty_page = pageindex == 1
+            && meta.recordcount == 0
+            && meta.pagecount == 0
+            && value["rows"].as_array().is_some_and(Vec::is_empty);
+        if (meta.pagesize == 0 && !empty_page) || meta.pagesize > u64::from(PAGE_SIZE) {
             bail!(
                 "客户收货地址列表 pagesize={}，超出请求的 {}（末页可以更小），分页可能异常",
                 meta.pagesize,
                 PAGE_SIZE
             );
         }
-        if meta.pageindex != u64::from(pageindex) {
+        if meta.pageindex != u64::from(pageindex) && !(empty_page && meta.pageindex == 0) {
             bail!("客户收货地址列表回显页号与请求不一致");
         }
         if baseline.is_some_and(|total| total != meta.recordcount || pagecount != meta.pagecount)
