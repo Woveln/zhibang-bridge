@@ -179,12 +179,37 @@ def save_conflict(contract, addresses, field):
     return None
 
 
-def contract_items(raw):
-    items = json.loads(raw, parse_float=str) if isinstance(raw, str) else raw
+FREIGHT = 'sysIcusIInheritIdIidI4091'
+
+
+def creation_object(pairs):
+    seen = set()
+    for key, _ in pairs:
+        name = key.strip().casefold()
+        if name in seen or name in ('initial_freight', 'source', 'contract_version'):
+            raise ValueError()
+        if name.endswith('4091') and key != FREIGHT:
+            raise ValueError()
+        seen.add(name)
+    if any(key == FREIGHT and not isinstance(value, str) for key, value in pairs):
+        raise ValueError()
+    return {key: str(value) if isinstance(value, Decimal) else value for key, value in pairs}
+
+
+def contract_items(raw, capture=False):
+    items = json.loads(raw, parse_float=Decimal if capture else str,
+                       object_pairs_hook=creation_object if capture else None) if isinstance(raw, str) else raw
     if not isinstance(items, list) or not items:
         raise ValueError()
     total = Decimal(0)
+    sources = []
     for item in items:
+        if not isinstance(item, dict):
+            raise ValueError()
+        if capture:
+            if any(key.strip().casefold() in ('id', 'ord') and key not in ('Id', 'Ord') for key in item):
+                raise ValueError()
+            sources.append('explicit' if FREIGHT in item else 'system')
         unit = item['productUnitName']
         qty, price, discount = (Decimal(str(item[k])) for k in ('Num', 'Price', 'Concessions'))
         if not all(v.is_finite() and 0 <= v < 10**12 for v in (qty, price, discount)) or not qty or item['Discount'] != 1:
@@ -207,7 +232,7 @@ def contract_items(raw):
             if key in item and not isinstance(item[key], str):
                 raise ValueError()
             item.setdefault(key, value)
-    return items, format(total, 'f')
+    return items, format(total, 'f'), tuple(sources)
 
 
 def blank_contract_address():
@@ -730,7 +755,8 @@ class LoopbackHandler(BaseHTTPRequestHandler):
 
     def _handle_contract_add(self, body):
         try:
-            payload = json.loads(body.decode("utf-8"))
+            capture = self.state.string_line_fixture
+            payload = json.loads(body.decode("utf-8"), object_pairs_hook=creation_object if capture else None)
         except Exception:
             self._send_json(200, {"Code": 300, "Msg": "invalid json"})
             return
@@ -748,7 +774,9 @@ class LoopbackHandler(BaseHTTPRequestHandler):
             return
         remark = payload.get('Remark', '')
         try:
-            items, total = contract_items(payload['contractList'])
+            items, total, sources = contract_items(payload['contractList'], capture)
+            if capture and len(items) != len(sources):
+                raise ValueError()
             if not isinstance(remark, str) or number != payload['HTId'] or customer_name != payload['CompanyName']:
                 raise ValueError()
         except (ValueError, KeyError, TypeError, InvalidOperation):
@@ -762,18 +790,18 @@ class LoopbackHandler(BaseHTTPRequestHandler):
                 return
             contract = self.state.create_contract(number, customer_id, customer_name, remark, payload, items, total)
             ord_value = contract["ord"]
+            data = dict(Ord=ord_value, HTID=number, HTId=number, CompanyName=customer_name, CompanyId=customer_id)
+            if capture:
+                data.update(contract_version=contract['savetimestamp'], initial_freight=[
+                    dict(Id=item['Id'], source=source, value=item[FREIGHT])
+                    for item, source in zip(items, sources)])
+                contract['creation_snapshot'] = json_bytes(data)
         self._send_json(
             200,
             {
                 "Code": 200,
                 "Msg": "Mock contract stored",
-                "Data": {
-                    "Ord": ord_value,
-                    "HTID": number,
-                    "HTId": number,
-                    "CompanyName": customer_name,
-                    "CompanyId": customer_id,
-                },
+                "Data": data,
             },
         )
 

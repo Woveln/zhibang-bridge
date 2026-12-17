@@ -1,5 +1,76 @@
 import uuid
 import hashlib
+import json
+
+
+def system_zero_ids(receipt, detail):
+    freight = 'sysIcusIInheritIdIidI4091'
+    if not isinstance(receipt, dict) or not isinstance(detail, dict):
+        return set()
+    for key, counterpart in [('Ord', 'ord'), ('CompanyId', 'CompanyId')]:
+        if (type(receipt.get(key)) is not int or receipt[key] <= 0
+                or type(detail.get(counterpart)) is not int or receipt[key] != detail[counterpart]):
+            return set()
+    for key, counterpart in [('HTId', 'Htid'), ('HTID', 'Htid'), ('CompanyName', 'CompanyName'),
+                             ('contract_version', 'contract_version')]:
+        if not isinstance(receipt.get(key), str) or not receipt[key].strip() or receipt[key] != detail.get(counterpart):
+            return set()
+    if detail.get('HTId', detail['Htid']) != detail['Htid']:
+        return set()
+    evidence, lines = receipt.get('initial_freight'), detail.get('contractlist')
+    if not isinstance(evidence, list) or not isinstance(lines, list) or not lines or len(evidence) != len(lines):
+        return set()
+    values = {}
+    result = set()
+    for row in evidence:
+        if not isinstance(row, dict) or set(row) != {'Id', 'source', 'value'}:
+            return set()
+        key = row['Id']
+        if (not isinstance(key, str) or not key.isascii() or not key.isdecimal() or key.startswith('0')
+                or key in values or row['source'] not in ('system', 'explicit', 'unknown')
+                or not isinstance(row['value'], str)):
+            return set()
+        values[key] = row['value']
+        if row['source'] == 'system' and row['value'] == '0':
+            result.add(key)
+    for row in lines:
+        if (not isinstance(row, dict) or not isinstance(row.get('Id'), str) or row['Id'] not in values
+                or values.pop(row['Id']) != row.get(freight)
+                or any(key != 'Id' and key.strip().casefold() == 'id' for key in row)):
+            return set()
+    return result
+
+
+def freight_fixture(client, state, line):
+    freight = 'sysIcusIInheritIdIidI4091'
+    path = '/v1/openapi/sale/contract/add'
+    payload = dict(HTId='MIXED', Title='混合来源', CompanyId=7, CompanyName='样例客户')
+    before = state.counters['contract_add']
+    for invalid in [dict(line, initial_freight=[]), dict(line, source='system'), dict(line, **{freight: 0}),
+                    dict(line, **{freight.lower(): '0'}), dict(line, **{freight: None})]:
+        assert client.post(path, dict(payload, contractList=[invalid]))[1]['Code'] == 300
+    duplicate = json.dumps(line)[:-1] + f',"{freight}":"2","{freight}":"0"}}'
+    assert client.post(path, dict(payload, contractList='[' + duplicate + ']'))[1]['Code'] == 300
+    assert client.post(path, dict(payload, contractList=json.dumps([dict(line, **{freight: 0.0})])))[1]['Code'] == 300
+    assert state.counters['contract_add'] == before
+    items = [dict(line, Id='9999'), dict(line, **{freight: '0'}), dict(line, **{freight: '1.20'})]
+    status, doc = client.post(path, dict(payload, contractList=json.dumps(items)))
+    assert status == 200 and doc['Code'] == 200
+    receipt = doc['Data']
+    detail = client.post('/v1/openapi/sales/contract/detail', dict(ord=receipt['Ord']))[1]['Data']
+    first, second, third = receipt['initial_freight']
+    assert first['Id'] != '9999' and second['source'] == third['source'] == 'explicit'
+    assert second['value'] == '0' and third['value'] == '1.20'
+    assert system_zero_ids(receipt, detail) == {first['Id']}
+    for change in [dict(Ord=1), dict(CompanyId=8), dict(HTId='other'), dict(HTID='other'),
+                   dict(contract_version='other'), dict(initial_freight=None)]:
+        assert not system_zero_ids(dict(receipt, **change), detail)
+    for invalid in [dict(first, Id='0' + first['Id']), dict(first, source='unknown'),
+                    dict(first, source='explicit'), dict(first, value=0), dict(first, value='1')]:
+        assert not system_zero_ids(dict(receipt, initial_freight=[invalid, second, third]), detail)
+    for invalid in [[first, second], [first, second, second], [first, second, third, third]]:
+        assert not system_zero_ids(dict(receipt, initial_freight=invalid), detail)
+    print('[freight] 系统零、显式零及非零逐行区分，伪造和重复键零新增')
 
 
 def string_line_fixture(runtime, client_class):
@@ -17,6 +88,7 @@ def string_line_fixture(runtime, client_class):
     detail_path = '/v1/openapi/sales/contract/detail'
     status, detail = client.post(detail_path, dict(ord=ident))
     assert status == 200 and detail['Code'] == 200
+    assert system_zero_ids(receipt['Data'], detail['Data']) == {row['Id'] for row in detail['Data']['contractlist']}
     keys = ['sysIcusIInheritIdIidI' + suffix for suffix in ('4102', '4023', '4089', '4090', '4091')]
     fields = dict(zip(keys[1:], ['模拟物流', '合成政策', '1', '1']))
     rows = []
@@ -58,6 +130,9 @@ def string_line_fixture(runtime, client_class):
     status, result = submit()
     assert status == 200 and result['independently_verified'], result
     after = client.post(detail_path, dict(ord=ident))[1]['Data']
+    assert json.loads(contract['creation_snapshot']) == receipt['Data']
+    assert not system_zero_ids(receipt['Data'], after)
+    freight_fixture(client, state, line)
     assert [row['Id'] for row in after['contractlist']] == [str(row['row_id']) for row in rows]
     assert all(row[keys[0]] == '促销' and fields.items() <= row.items() for row in after['contractlist'])
     assert len(after['addresslist']) == 1 and state.save_count_for(ident) == state.detail_applied[ident] == 1
