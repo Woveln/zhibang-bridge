@@ -1015,7 +1015,7 @@ async fn resolve_source_address(
     Ok(result)
 }
 
-fn header_leaf_fields(root: &Value) -> Vec<&Value> {
+pub(crate) fn header_leaf_fields(root: &Value) -> Vec<&Value> {
     let mut out = Vec::new();
     if let Some(groups) = root.get("groups").and_then(Value::as_array) {
         for group in groups {
@@ -1548,6 +1548,7 @@ fn build_shipping_form(
     desired: &ShippingSnapshot,
     formal_source: Option<&ShippingSource>,
 ) -> ApiResult<Vec<(String, String)>> {
+    contracts::check_write_approval(&page.root)?;
     verify_contract_has_snapshot_grids(&page.root)?;
     let mut form = preserve::form(&page.root, address, desired, formal_source)
         .map_err(|err| upstream_err(format!("整单表单无法无损保留，未提交：{err}")))?;
@@ -3922,7 +3923,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mock_contract_write_does_not_gate_on_approval_status() {
+    async fn mock_contract_write_checks_approval_before_saving() {
         let desired = sample_snapshot();
         let request = request_for(7, "101", &desired);
         for approval in [
@@ -3935,7 +3936,12 @@ mod tests {
         ] {
             let root = contract_root(vec![empty_cells()], approval, "modify", 7);
             let (result, shared) = run_set(MockState::new(vec![root]), 48, request.clone()).await;
-            let reply = result.expect("合同可编辑时不应因审批状态阻断写入");
+            if matches!(approval, "待审批" | "未知状态") {
+                expect_error(result, 409, "state_conflict");
+                assert_eq!(shared.lock().unwrap().save_count, 0);
+                continue;
+            }
+            let reply = result.expect("可编辑且无待审信号");
             assert_eq!(
                 reply.shipping_address.as_ref(),
                 Some(&desired),

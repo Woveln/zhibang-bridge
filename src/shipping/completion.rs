@@ -82,6 +82,15 @@ async fn read(
 }
 
 fn check_header(root: &Value, detail: &Value) -> ApiResult<()> {
+    if detail
+        .get("SpStatus")
+        .is_some_and(|status| !contracts::allows_status(status))
+        || detail
+            .get("CurSp")
+            .is_some_and(|value| !value.is_null() && value != "")
+    {
+        return Err(mismatch());
+    }
     let fields = header_leaf_fields(root);
     let mut remarks = fields
         .iter()

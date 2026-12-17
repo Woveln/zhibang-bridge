@@ -74,6 +74,16 @@ def verify(runtime, frozen):
     path = f'/v1/contracts/{order}/shipping-address'
     detail = '/v1/openapi/sales/contract/detail'
     before = client.post(detail, dict(ord=order))[1]['Data']
+    update = dict(business_type='正常', rows=[dict(row_id=before['contractlist'][0]['Id'])])
+    for override in ({'SpStatus': '待审批'}, {'CurSp': '审批人员'}, {'CurSp': None},
+                     {'SpStatus': '待审批', 'CurSp': None}):
+        state.contracts[order]['web_override'] = override
+        for status, body in (client.post(f'/v1/contracts/{order}/detail-fields', update),
+                             put(choose(read(), frozen))):
+            assert status == 409 and body['error']['code'] == 'state_conflict', body
+        assert state.save_count_for(order) == 1
+    del state.contracts[order]['web_override']
+    print('approval conflicts detail=4 address=4 extra_saves=0')
     status, reply = put(choose(read(), frozen))
     assert status == 200 and reply == read(), (status, reply)
     after = client.post(detail, dict(ord=order))[1]['Data']

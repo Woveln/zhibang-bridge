@@ -460,6 +460,9 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
 `__billsavetimestamp` 与页面模型 → 重建全部表头与明细表单参数（含 `b_f_sv_contractlist`
 控制字符表格）→ POST 保存 → 校验响应。读取修改页最多两次，保存只提交一次。若智邦要求选择审批人、返回重复提交或保存结果未知，先查详情，禁止自动重发。
 
+明细和地址共用修改页审批检查。审批字段可省略。已提供的 `SpStatus` 允许“无需审批”“未审核”“审批通过”“通过”，已提供的 `CurSp` 要求空字符串。遇到待审批、重复字段、当前审批人有值或显式 JSON null 时，保存前返回 `409 state_conflict`。该规则只检查修改页，详情响应中的 `CurSp` 可为 null。
+
+
 请求：
 
 ```json
