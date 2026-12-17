@@ -3,6 +3,39 @@ import hashlib
 import json
 
 
+def drift_cases(runtime, client_class):
+    state = runtime.state
+    client = client_class(runtime.bridge_url)
+    logistics = 'sysIcusIInheritIdIidI4023'
+    results = []
+    for index, fault in enumerate(('SpStatus', 'remark', 'Price', 'CurSp', 'Intro', 'space')):
+        number = 'DRIFT-' + str(index)
+        line = dict(ProductName='模拟商品1', ProductCode='P001', Num=1, productUnitName='箱',
+                    Price=90, Discount=1, Concessions=0, InvoiceTypeName='模拟票据',
+                    Intro='原样 ', **{logistics: '原物流'})
+        status, receipt = client.post('/v1/openapi/sale/contract/add', dict(
+            HTId=number, Title=number, CompanyId=7, CompanyName='样例客户', Remark='备注 ', contractList=[line, line]))
+        assert status == 200 and receipt['Code'] == 200
+        ident = receipt['Data']['Ord']
+        base = f'/v1/contracts/{ident}'
+        status, report = client.post(base + '/shipping-observation', dict(expected_number=number))
+        assert status == 200
+        contract = state.contracts[ident]
+        if fault in ('Price', 'Intro'):
+            contract['contract_rows'][int(fault == 'Price')][contract['columns'].index(fault)] = '91' if fault == 'Price' else '原样'
+        else:
+            key = 'SpStatus' if fault == 'space' else fault
+            contract['web_override'] = {key: {'SpStatus': '未审核', 'remark': '备注', 'CurSp': '模拟审批人', 'space': '无需审批 '}[fault]}
+        row_id = int(contract['details']['contractlist'][0]['Id'])
+        body = dict(request_id=str(uuid.uuid4()), customer_id=7, expected_number=number,
+                    expected_contract_version=report['contract_version'], expected_non_address_digest=report['non_address_digest'],
+                    rows=[dict(row_id=row_id, fields={logistics: '新物流'}, expected_fields={logistics: '原物流'})])
+        status, _ = client.post(base + '/completion-submissions', body)
+        results.append((fault, status, state.save_count_for(ident), state.detail_applied.get(ident, 0)))
+    print('[drift] 状态、发送、落库', results)
+    assert all(result[1:] == (409, 0, 0) for result in results)
+
+
 def system_zero_ids(receipt, detail):
     freight = 'sysIcusIInheritIdIidI4091'
     if not isinstance(receipt, dict) or not isinstance(detail, dict):
@@ -140,6 +173,7 @@ def string_line_fixture(runtime, client_class):
 
 
 def exercise(runtime, client_class, capabilities, free_port, encode):
+    drift_cases(runtime, client_class)
     state = runtime.state
     client = client_class(runtime.bridge_url)
     schema = 'completion-submission/v1'
@@ -196,6 +230,7 @@ def exercise(runtime, client_class, capabilities, free_port, encode):
             assert reply['state'] == 'pending' and reply['upstream_report'] == 'unknown'
             runtime.proc.terminate()
             runtime.proc.wait(timeout=5)
+        if mode in ('submit_after', 'disconnect_apply'):
             port = free_port()
             runtime.start_bridge(port)
             client = client_class(f'http://127.0.0.1:{port}')

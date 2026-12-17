@@ -350,6 +350,7 @@ def contract_page_root(contract):
                         "value": contract["remark"],
                     },
                     {"dbname": "addresslist", "uitype": "listview"},
+                    {"dbname": "CurSp", "value": contract.get('approver', '')},
                     {"dbname": "contractlist", "uitype": "listview"},
                 ]
             }
@@ -589,6 +590,9 @@ class LoopbackHandler(BaseHTTPRequestHandler):
                 self._send_json(404, {"Msg": "contract not found"})
                 return
             root = contract_page_root(contract)
+            for field in root['groups'][0]['fields']:
+                if field['dbname'] in contract.get('web_override', {}):
+                    field['value'] = contract['web_override'][field['dbname']]
             if contract.pop('change_after_read', False):
                 contract['address_rows'] = [['0', *self.state.addresses[7][1][1:6], '', '0']]
                 self.state.next_timestamp(contract)

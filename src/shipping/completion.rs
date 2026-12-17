@@ -81,6 +81,66 @@ async fn read(
     Ok((data, report))
 }
 
+fn check_header(root: &Value, detail: &Value) -> ApiResult<()> {
+    let fields = header_leaf_fields(root);
+    for (name, expected) in [
+        ("SpStatus", "SpStatus"),
+        ("CurSp", "CurSp"),
+        ("remark", "Remark"),
+    ] {
+        let mut matches = fields
+            .iter()
+            .filter(|field| field_dbname(field).eq_ignore_ascii_case(name));
+        let field = matches.next().ok_or_else(mismatch)?;
+        if matches.next().is_some()
+            || field["dbname"] != name
+            || !detail[expected].is_string()
+            || field["value"] != detail[expected]
+        {
+            return Err(mismatch());
+        }
+    }
+    if detail["Intro2"] != detail["Remark"] {
+        return Err(mismatch());
+    }
+    Ok(())
+}
+
+fn check_line(line: &Value, cells: &Value, columns: &[(String, usize)]) -> ApiResult<()> {
+    let object = line.as_object().ok_or_else(mismatch)?;
+    if object.len() != columns.len()
+        || cells
+            .as_array()
+            .is_none_or(|row| row.len() != columns.len())
+    {
+        return Err(mismatch());
+    }
+    for (name, index) in columns {
+        if name == "id" {
+            continue;
+        }
+        let cell = &cells[*index];
+        let value = object.get(name).ok_or_else(mismatch)?;
+        let equal = match value {
+            Value::String(text) => {
+                cell == text
+                    || (name == "sysIcusIInheritIdIidI4091"
+                        && text == "0"
+                        && cell.as_u64() == Some(0))
+            }
+            Value::Number(number) => cell == value || cell.as_str() == Some(number.as_str()),
+            Value::Bool(boolean) => {
+                cell == value || cell.as_str() == Some(if *boolean { "True" } else { "False" })
+            }
+            _ => false,
+        };
+        if !equal {
+            return Err(mismatch());
+        }
+    }
+    Ok(())
+}
+
 impl Row {
     fn targets(&self) -> BTreeMap<String, String> {
         let mut values = self.fields.clone();
@@ -164,6 +224,7 @@ impl Request {
             return Err(mismatch());
         }
         approval_allows_write(context.approval)?;
+        check_header(&context.page.root, &detail)?;
         let prepared =
             contracts::build_save_form(&context.page, updates).map_err(|_| mismatch())?;
         if !prepared.notes.is_empty() {
@@ -199,6 +260,7 @@ impl Request {
         for cells in &mut patched {
             let id = contracts::canonical_row_id(&cells[id_col]).ok_or_else(mismatch)?;
             let line = lines.get_mut(&id).ok_or_else(mismatch)?;
+            check_line(line, cells, &columns)?;
             if !seen.insert(id) {
                 return Err(mismatch());
             }
@@ -210,12 +272,7 @@ impl Request {
                         .ok_or_else(mismatch)?
                         .1;
                     let old = &row.expected_fields[&key];
-                    let web_zero = key == "sysIcusIInheritIdIidI4091"
-                        && old == "0"
-                        && cells[index].as_u64() == Some(0);
-                    if (!web_zero && cells[index].as_str() != Some(old))
-                        || line[&key].as_str() != Some(old)
-                    {
+                    if line[&key].as_str() != Some(old) {
                         return Err(mismatch());
                     }
                     changed |= old != &value;
@@ -351,6 +408,9 @@ impl Plan {
             self.detail["CurSp"] = detail["CurSp"].clone();
             for group in self.page["groups"].as_array_mut().ok_or_else(mismatch)? {
                 for field in group["fields"].as_array_mut().ok_or_else(mismatch)? {
+                    if field["dbname"] == "CurSp" && field["value"] == "" {
+                        field["value"] = detail["CurSp"].clone();
+                    }
                     if field["dbname"] == "SpStatus" && field["value"] == "无需审批" {
                         field["value"] = json!("待审批");
                     }
