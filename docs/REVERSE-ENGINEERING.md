@@ -1,5 +1,7 @@
 # 逆向笔记
 
+2026-12-17 单次授权 Web Add 观测。主表点击一次保存后出现审批人指派窗口，此时独立查号未命中。精确选定授权人员后仅确认一次同流程弹窗的保存按钮，未回主表重发，未执行审批。弹窗确认后 HTTP 200 返回非 JSON `ajaxscript`，未观察到 HTTP 重定向。所检查的 `ord/id` 数字字面量均非正，页面进入合同列表，未证实直接响应有可绑定的正整数主键。未留原文，不能排除嵌套字段或其他字符串标识。独立查回的列表 `ord` 与查看页根 `ord` 均为数字且相符，不能据此补造直接回执。查看页 `Company` 为字符串，`addresslist` 为空数组，`SpStatus/CurSp` 可核对。明细 `4023` 为非空字符串，`4093/4103/4091/4955/4962` 均为字符串零。本次未验证 OpenAPI 明细等价、锁释放或外部通知。
+
 2026-12-17 正常收货信息管理页检索两条授权合成样本，逐条唯一命中。页面向 `/SYSN/uview/stock/Pages/Logistics/ReceiveGoodsList.ashx?jax=zb` 发送 POST。`__Command` 为空，`__SearchDatas` 数组按 `n/v` 承载 `Company` 页面上下文和 `Receiver/Mobile/Phone/Address`，本次填前两个可见条件。分页字段 `__ListViewPageInfo`，回调 `page` 中 `pageindex/pagesize/pagecount/recordcount` 为 1/10/1/1。列表 `keyfield=Id`，响应 `headers[].dbname` 为小写 `id`。`id/Company/AreaId` 为数字，`Customer` 非空字符串，`Supplier` 为空字符串，`Receiver/Mobile/Phone/Address/Zip` 均为字符串。未见独立地区层级、详细地址列或同源查看链接。管理页使用 `__msgid`，尚未验证独立构造请求的完整上下文，不复用选择页表单。
 
 2026-12-17 管理页 `ReceiveGoodsList.ashx` 正常检索后的模型中，两条虚构样本 `id`、`Company`、`AreaId` 和四项文本相符。`Address` 与选择页 `AllAddress` 均以选择页 `address` 结尾，地区前缀不同。管理页请求映射和地区层级未证，禁止按后缀放行。
