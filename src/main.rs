@@ -51,8 +51,8 @@ async fn main() -> Result<()> {
     #[cfg(feature = "shipping-simulator")]
     if shipping_simulator_requested {
         anyhow::ensure!(
-            is_loopback_base_url(&cfg.base_url),
-            "--shipping-simulator 仅允许 ZB_BASE_URL 指向本机回环 mock（127.0.0.1/localhost/::1），禁止连接真实智邦实例"
+            is_loopback_base_url(&cfg.base_url) && cfg.bind.parse::<std::net::SocketAddr>().is_ok_and(|a| a.ip().is_loopback()),
+            "--shipping-simulator 仅允许 ZB_BASE_URL 指向本机回环 mock（127.0.0.1/::1，ZB_BIND 也须为回环地址），禁止连接真实智邦实例"
         );
         cfg.enable_shipping_simulator();
     }
@@ -66,7 +66,16 @@ async fn main() -> Result<()> {
         );
     }
 
-    let http = reqwest::Client::builder()
+    let builder = reqwest::Client::builder();
+    let builder = if cfg.shipping_simulator() {
+        builder
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+    } else {
+        builder
+    };
+    let http = builder
         .timeout(cfg.http_timeout)
         .pool_idle_timeout(Duration::from_secs(90))
         .user_agent("zhibang-bridge/0.1")
@@ -137,17 +146,14 @@ async fn main() -> Result<()> {
 
 #[cfg(any(test, feature = "shipping-simulator"))]
 fn is_loopback_base_url(base_url: &str) -> bool {
-    let rest = base_url
-        .trim()
-        .trim_start_matches("http://")
-        .trim_start_matches("https://");
-    let authority = rest.split('/').next().unwrap_or("");
-    let host = if let Some(after_bracket) = authority.strip_prefix('[') {
-        after_bracket.split(']').next().unwrap_or("")
-    } else {
-        authority.split(':').next().unwrap_or("")
-    };
-    matches!(host, "127.0.0.1" | "localhost" | "::1")
+    reqwest::Url::parse(base_url).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && matches!(url.host_str(), Some("127.0.0.1" | "[::1]"))
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+    })
 }
 
 fn session_account(cfg: &Config) -> String {
@@ -284,7 +290,8 @@ mod tests {
     fn shipping_simulator_flag_only_accepts_loopback_base_url() {
         assert!(is_loopback_base_url("http://127.0.0.1:9"));
         assert!(is_loopback_base_url("http://127.0.0.1:9/"));
-        assert!(is_loopback_base_url("http://localhost:8080"));
+        assert!(!is_loopback_base_url("http://localhost:8080"));
+        assert!(!is_loopback_base_url("http://127.0.0.1:9@example.test"));
         assert!(is_loopback_base_url("https://[::1]:8443/base"));
         assert!(!is_loopback_base_url("http://192.168.2.49:2022"));
         assert!(!is_loopback_base_url("https://erp.example.com"));

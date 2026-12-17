@@ -39,7 +39,7 @@
   `ZB_SHIPPING_ADDRESS_WRITE_ENABLED=1` 环境变量，`healthz.features.shipping_addresses.simulator`
   仍为 `false`，三条路径仍在访问上游前返回 `500 config_error`。
 - 仅隔离回环联调二进制用 `cargo build --features shipping-simulator --locked` 构建，启动时显式传
-  `--shipping-simulator`；`main` 会硬校验 `ZB_BASE_URL` 必须是 `127.0.0.1`/`localhost`/`::1`，
+  `--shipping-simulator`；`main` 会硬校验 `ZB_BASE_URL` 必须是 `127.0.0.1` 或 `[::1]`，监听地址也必须为回环 IP，模拟客户端关闭代理和自动跳转，
   否则拒绝启动，避免误连真实智邦。无该特性的二进制传此参数也会直接报错退出。
 - 可执行入口：
   ```bash
@@ -290,7 +290,8 @@
 - 合同地址解析：真实 8 列 `addressId/receiver/mobile/phone/AllAddress/zip/DeliveryRemark/Areaid`；
   空白行哨兵 `addressId=0`、`Areaid="0"`、空 linkbox `__json` 视为 `Empty`；备注、部分字段、
   未知非空列、多行内容分别按 `Occupied`/`UnknownContent`/`Ambiguous` 处理，不冒充空地址。
-  归属字段 `Company` 接受真实 `__json` linkbox 包装；缺失、多值（不同值）、非数字或合同不存在
+  严格按 `Company` 唯一取值，禁止标题兜底。合成 `__json` 只取 `fieldvalue`。审批 `SpStatus` 空值不选首项。地址行长度必须与表头一致，对象型 `fieldvalue` 拒绝解析。列表回显页码、总数或页数漂移均返回 502。
+  `Company` 缺失、重复（含同值）、非正整数或合同不存在
   分别显式 `502 upstream_error` / `404 not_found`，零提交；与请求 `customer_id` 不符为
   `409 customer_mismatch`（零提交）。
 - 地址标识：`address_id` 为不透明稳定哈希（绑定客户 + 上游行主键）；`address_version` 绑定
@@ -331,7 +332,7 @@
   两个独立会话，冷启动认证次数会高于单会话测试夹具。
 - 表单保护（离线合成页）：只重建 `addresslist` 目标列，保留其它表头字段、明细网格与返利等
   无关字段；真实页面仍需专用入口与完整验收。
-- 创建绑定与留空：调用方必须先用唯一编号回查/详情校验拿到可信 `ord` 并冻结 `customer_id`；
+- 创建绑定与留空：调用方必须先取得可信创建回执，再用完整列表唯一编号回查和详情核对 `ord` 并冻结 `customer_id`；
   未选地址时完全跳过 PUT，合同保持空白（GET 返回 `null`），不填默认、不清空、不回退档案地址。
   回环自测覆盖该链路，并校验创建后回查 ord、详情编号/客户一致。
 - 日志/错误脱敏：不记录地址内容、请求表单或上游原始响应体；上游文案中的 6 位以上连续数字

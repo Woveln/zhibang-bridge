@@ -9,7 +9,7 @@
 
 严格边界：
   * 不会访问任何真实智邦地址；Bridge 用 --shipping-simulator 启动时也会硬校验
-    ZB_BASE_URL 必须是 127.0.0.1/localhost/::1；
+    ZB_BASE_URL 必须是 127.0.0.1/::1；
   * 假上游使用合成页面夹具，不代表生产页面结构/可保存列；真实进程收货地址
     读取与写入仍被 Bridge 硬禁用。
 
@@ -110,7 +110,7 @@ class LoopbackState:
             ],
         }
         self.contracts = {}
-        self.next_ord = 48
+        self.next_ord = 49
         self.next_line_id = 64
         self.save_mode = None
         self.counters = {
@@ -146,6 +146,8 @@ class LoopbackState:
         }
 
     def create_contract(self, number, customer_id, customer_name, remark="保留的表头备注"):
+        while self.next_ord in self.contracts:
+            self.next_ord += 1
         ord_value = self.next_ord
         self.next_ord += 1
         self.contracts[ord_value] = self._new_contract(
@@ -421,6 +423,10 @@ class LoopbackHandler(BaseHTTPRequestHandler):
             self.state.save_mode = None
             self.state.counters["contract_save"] += 1
             self.state.save_counts[ord_value] = self.state.save_count_for(ord_value) + 1
+            if mode in ('redirect', 'redirect_other'):
+                location = self.path if mode == 'redirect' else self.state.redirect_target + self.path
+                self._send(307, headers={'Location': location})
+                return
             if mode == "timeout_no_apply":
                 should_sleep = True
                 apply_mode = False
@@ -507,14 +513,18 @@ class LoopbackHandler(BaseHTTPRequestHandler):
         except Exception:
             self._send_json(200, {"Code": 300, "Msg": "invalid json"})
             return
-        number = str(payload.get("HTId", "")).strip()
-        customer_name = str(payload.get("CompanyName", "")).strip()
+        if not isinstance(payload, dict) or not all(isinstance(payload.get(k), str) for k in ('HTId', 'CompanyName')):
+            self._send_json(200, {'Code': 300, 'Msg': 'HTId/CompanyName required'})
+            return
+        number = payload['HTId'].strip()
+        customer_name = payload['CompanyName'].strip()
         if not number or not customer_name:
             self._send_json(200, {"Code": 300, "Msg": "HTId/CompanyName required"})
             return
         customer_id = payload.get("CompanyId")
-        if not isinstance(customer_id, int) or customer_id <= 0:
-            customer_id = 8 if customer_name == "样例客户B" else 7
+        if type(customer_id) is not int or customer_id not in self.state.addresses:
+            self._send_json(200, {"Code": 300, "Msg": "valid CompanyId required"})
+            return
         remark = str(payload.get("Remark", "保留的表头备注")).strip() or "保留的表头备注"
         with self.state.lock:
             self.state.counters["contract_add"] += 1
@@ -604,6 +614,7 @@ class LoopbackHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"Code": 300, "Msg": "Mock contract not found"})
                 return
             data = {
+                "CompanyId": contract["customer_id"],
                 "Htid": contract["number"],
                 "HTId": contract["number"],
                 "CompanyName": contract["customer_name"],
@@ -687,7 +698,7 @@ class LoopbackRuntime:
         self.log_file = open(self.log_path, "w", encoding="utf-8")
         env = {}
         for key, value in os.environ.items():
-            if not key.startswith("ZB_"):
+            if not key.startswith("ZB_") and not key.lower().endswith('_proxy'):
                 env[key] = value
         env.update(
             {
@@ -816,6 +827,13 @@ def expect_error(status, body, expected_status, expected_code, hint_contains=())
     return error
 
 
+def validate_binding(data, ord_key, number_key, expected_ord, number, customer_id, name):
+    assert_true(type(data.get(ord_key)) is int and data[ord_key] == expected_ord
+                and data.get(number_key) == number and data.get('HTId') == number
+                and type(data.get('CompanyId')) is int and data['CompanyId'] == customer_id
+                and data.get('CompanyName') == name, '创建回执或详情绑定失败')
+
+
 def lookup_contract_by_number(client, number, customer_name):
     status, body = client.post(
         "/v1/mobile/salesmanage/contract/billlist.asp",
@@ -832,14 +850,18 @@ def lookup_contract_by_number(client, number, customer_name):
     assert_true(status == 200, "查合同列表失败", body)
     table = body["body"]["source"]["table"]
     rows = table["rows"]
-    exact = [row for row in rows if str(row[1]).strip() == number]
-    assert_true(len(exact) == 1, "创建回执要求合同编号唯一命中", rows)
-    assert_true(
-        str(exact[0][2]).strip() == customer_name,
-        "创建回执客户名称不匹配",
-        exact,
-    )
-    return int(exact[0][0])
+    page = table['page']
+    assert_true(body['header']['status'] == 0 and all(
+        type(page.get(k)) is int and page[k] == v
+        for k, v in [('pageindex', 1), ('pagesize', 50), ('recordcount', 1)]
+    ) and isinstance(rows, list) and len(rows) == 1, '合同列表不完整或不唯一')
+    columns = [c['id'] for c in table['cols']]
+    assert_true(len(set(columns)) == len(columns) and isinstance(rows[0], list)
+                and len(rows[0]) == len(columns), '合同列表结构异常')
+    row = dict(zip(columns, rows[0]))
+    assert_true(row.get('htbh') == number and row.get('company') == customer_name
+                and type(row.get('Id')) is int and row['Id'] > 0, '合同列表绑定失败')
+    return row['Id']
 
 
 def create_and_receipt(client, state, number, customer_name="样例客户", customer_id=7):
@@ -859,18 +881,11 @@ def create_and_receipt(client, state, number, customer_name="样例客户", cust
     assert_true(status == 200, "OpenAPI 创建合同失败", body)
     assert_true(body.get("Code") == 200, "OpenAPI 创建合同未成功", body)
     receipt_ord = lookup_contract_by_number(client, number, customer_name)
-    data_ord = body.get("Data", {}).get("Ord")
-    if isinstance(data_ord, int):
-        assert_true(receipt_ord == data_ord, "回查 ord 与创建响应 Data.Ord 不一致", body)
-    assert_true(
-        number in [c["number"] for c in state.contracts.values()],
-        "假上游未保存创建合同",
-    )
+    validate_binding(body['Data'], 'Ord', 'HTID', receipt_ord, number, customer_id, customer_name)
     status, detail = client.post("/v1/openapi/sales/contract/detail", {"ord": receipt_ord})
     assert_true(status == 200, "读取合同详情失败", detail)
     assert_true(detail.get("Code") == 200, "详情未成功", detail)
-    assert_true(detail["Data"]["Htid"] == number, "详情合同编号不一致", detail)
-    assert_true(detail["Data"]["CompanyName"] == customer_name, "详情客户不一致", detail)
+    validate_binding(detail['Data'], 'ord', 'Htid', receipt_ord, number, customer_id, customer_name)
     return receipt_ord
 
 
@@ -947,7 +962,38 @@ def run_self_test(bridge_bin):
 
             step("OpenAPI 创建 + 唯一条目回查/详情校验得到可信 ord")
             ord1 = create_and_receipt(client, state, "LOOP-PRIMARY")
-            assert_true(ord1 == 48, "预置/创建 ord 不符", ord1)
+            assert_true(ord1 == 49 and state.contracts[48]['number'] == 'LOOPBACK-48', '预置合同被覆盖')
+            step('客户缺失或无效必须零创建、零设址')
+            before = dict(state.counters)
+            for value in [None, False, 0, -1, 99, '7', 7.0, {}]:
+                payload = {'HTId': 'INVALID', 'CompanyName': '样例客户'}
+                if value is not None:
+                    payload['CompanyId'] = value
+                status, result = client.post('/v1/openapi/sale/contract/add', payload)
+                assert_true(status == 200 and result['Code'] == 300, '客户无效仍创建')
+            assert_true(before == state.counters and len(state.contracts) == 2, '无效创建产生副作用')
+
+            step('不完整列表和矛盾详情禁止进入设址')
+            class CorruptReceipt:
+                def post(self, path, payload):
+                    status, doc = client.post(path, payload)
+                    if path.endswith('billlist.asp') and fault == 'total':
+                        doc['body']['source']['table']['page']['recordcount'] = 51
+                    if path.endswith('/detail') and fault == 'ord':
+                        doc['Data']['ord'] = 48
+                    return status, doc
+
+            for fault in ['ord', 'total']:
+                before = dict(state.counters)
+                try:
+                    create_and_receipt(CorruptReceipt(), state, 'BAD-' + fault)
+                except AssertionError as exc:
+                    assert_true(str(exc) == ('创建回执或详情绑定失败' if fault == 'ord' else '合同列表不完整或不唯一'), '拒绝原因错误', exc)
+                else:
+                    raise AssertionError('错误回执通过')
+                for key, delta in [('contract_add', 1), ('contract_lookup', 1),
+                                   ('contract_detail', int(fault == 'ord')), ('contract_save', 0)]:
+                    assert_true(state.counters[key] == before[key] + delta, '异常回执出站次数错误', key)
 
             step("创建后留空地址：跳过设址且合同保持空白")
             before_save = state.counters["contract_save"]
@@ -1012,7 +1058,27 @@ def run_self_test(bridge_bin):
             desired2 = expected_five("李四", "13900000000", "010-0", "示例路 2 号", "100000")
 
             step("提交后拒绝/重复/不确定/回读不一致语义")
+            class Sink(BaseHTTPRequestHandler):
+                hits = 0
+
+                def do_POST(self):
+                    Sink.hits += 1
+                    self.send_error(400)
+
+            sink = LoopbackServer(('127.0.0.1', 0), Sink)
+            threading.Thread(target=sink.serve_forever, daemon=True).start()
+            try:
+                state.redirect_target = 'http://127.0.0.1:%d' % sink.server_port
+                target = create_and_receipt(client, state, 'LOOP-OTHER')
+                state.save_mode = 'redirect_other'
+                status, body = client.put('/v1/contracts/%s/shipping-address' % target, set_payload(7, addr2))
+                expect_error(status, body, 502, 'upstream_uncertain')
+                assert_true(state.save_count_for(target) == 1 and Sink.hits == 0, '跨端口重发')
+            finally:
+                sink.shutdown()
+                sink.server_close()
             for mode, expected_status, expected_code, needles in [
+                ('redirect', 502, 'upstream_uncertain', ('对账',)),
                 ("rejected", 409, "upstream_rejected", ("对账", "不能视为零提交")),
                 ("duplicate", 409, "upstream_duplicate", ("对账",)),
                 ("uncertain", 502, "upstream_uncertain", ("不要自动重发", "对账")),
@@ -1087,7 +1153,9 @@ def run_self_test(bridge_bin):
 
             worker = threading.Thread(target=first_call)
             worker.start()
-            time.sleep(0.08)
+            deadline = time.monotonic() + 4
+            while not state.save_count_for(ord_concurrent) and time.monotonic() < deadline:
+                time.sleep(0.005)
             status, body = client.put(
                 "/v1/contracts/%s/shipping-address" % ord_concurrent,
                 set_payload(7, addr2),
@@ -1196,6 +1264,10 @@ def main():
         help="启动后打印 JSON manifest 并常驻，直到 SIGINT/SIGTERM",
     )
     args = parser.parse_args()
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args):
+            return None
+    urllib.request.install_opener(urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect()))
     bridge_bin = os.path.abspath(args.bridge)
     if not os.path.isfile(bridge_bin) or not os.access(bridge_bin, os.X_OK):
         print(

@@ -366,54 +366,24 @@ fn json_cell_text(value: &Value) -> Option<String> {
             return Some(fieldvalue);
         }
     }
-    value.pointer("/source/options/0/v").and_then(|v| match v {
-        Value::String(text) => Some(text.clone()),
-        Value::Number(number) => Some(number.to_string()),
-        Value::Bool(flag) => Some(flag.to_string()),
-        _ => None,
-    })
+    None
 }
 
 fn json_cell_display(value: &Value) -> Option<String> {
-    let fieldvalue = value.get("fieldvalue").and_then(|v| match v {
-        Value::String(text) => Some(text.trim().to_string()),
-        Value::Number(number) => Some(number.to_string()),
-        Value::Bool(flag) => Some(flag.to_string()),
-        _ => None,
-    });
-    if let Some(fieldvalue) = fieldvalue.filter(|text| !text.is_empty()) {
-        if let Some(options) = value
-            .get("source")
-            .and_then(|source| source.get("options"))
-            .and_then(Value::as_array)
-        {
-            for option in options {
-                let option_value = option.get("v").and_then(|v| match v {
-                    Value::String(text) => Some(text.trim().to_string()),
-                    Value::Number(number) => Some(number.to_string()),
-                    Value::Bool(flag) => Some(flag.to_string()),
-                    _ => None,
-                });
-                if option_value.as_deref() == Some(fieldvalue.as_str()) {
-                    if let Some(label) = option.get("n").and_then(|n| match n {
-                        Value::String(text) => Some(text.trim().to_string()),
-                        Value::Number(number) => Some(number.to_string()),
-                        _ => None,
-                    }) {
-                        if !label.is_empty() {
-                            return Some(label);
-                        }
-                    }
-                }
-            }
-        }
-        return Some(fieldvalue);
+    let selected = normalize_text(&json_cell_text(value)?)?;
+    let Some(source) = value.get("source") else {
+        return Some(selected);
+    };
+    let mut matches = source
+        .get("options")?
+        .as_array()?
+        .iter()
+        .filter(|option| scalar_trim(option.get("v")).as_ref() == Some(&selected));
+    let label = matches.next()?.get("n")?.as_str()?;
+    if matches.next().is_some() {
+        return None;
     }
-    value.pointer("/source/options/0/n").and_then(|v| match v {
-        Value::String(text) => Some(text.trim().to_string()),
-        Value::Number(number) => Some(number.to_string()),
-        _ => None,
-    })
+    normalize_text(label)
 }
 
 fn cell_optional(value: &Value) -> Result<Option<String>> {
@@ -428,7 +398,12 @@ fn cell_optional(value: &Value) -> Result<Option<String>> {
         }
         // 真实空白 linkbox 是 {"fieldvalue":"","links":[]}：有 fieldvalue 但为空，
         // 属于合法空值；缺少结构字段才视为形态变化。
-        if parsed.get("fieldvalue").is_some() || parsed.get("source").is_some() {
+        if parsed["fieldvalue"]
+            .as_str()
+            .is_some_and(|s| s.trim().is_empty())
+            && parsed["links"] == json!([])
+            && parsed.as_object().is_some_and(|obj| obj.len() == 2)
+        {
             return Ok(None);
         }
         bail!("__json 单元格缺少可用值");
@@ -446,18 +421,7 @@ fn field_raw_text(value: Option<&Value>) -> Result<Option<String>> {
     if let Some(rest) = raw.strip_prefix("__json:") {
         let parsed: Value =
             serde_json::from_str(rest).map_err(|_| anyhow!("字段值 __json 解析失败"))?;
-        for key in ["fieldvalue", "value", "id"] {
-            if let Some(candidate) = parsed.get(key).and_then(|v| match v {
-                Value::String(text) => Some(text.clone()),
-                Value::Number(number) => Some(number.to_string()),
-                _ => None,
-            }) {
-                if let Some(text) = normalize_text(&candidate) {
-                    return Ok(Some(text));
-                }
-            }
-        }
-        return Ok(None);
+        return Ok(scalar_raw(&parsed["fieldvalue"])?.and_then(|v| normalize_text(&v)));
     }
     Ok(normalize_text(&raw))
 }
@@ -803,12 +767,12 @@ async fn fetch_customer_address_rows(
             );
         }
         if meta.pageindex != u64::from(pageindex) {
-            tracing::warn!(
-                target: "shipping",
-                requested = pageindex,
-                echoed = meta.pageindex,
-                "客户收货地址列表回显页号与请求不一致，按请求页号继续"
-            );
+            bail!("客户收货地址列表回显页号与请求不一致");
+        }
+        if baseline.is_some_and(|total| total != meta.recordcount || pagecount != meta.pagecount)
+            || (meta.recordcount > 0 && meta.pagecount == 0)
+        {
+            bail!("客户收货地址列表 recordcount 或 pagecount 异常");
         }
         let headers = value
             .get("headers")
@@ -973,14 +937,6 @@ fn collect_header_leaves<'a>(fields: &'a [Value], out: &mut Vec<&'a Value>) {
     }
 }
 
-fn field_title(field: &Value) -> &str {
-    field
-        .get("title")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or_default()
-}
-
 fn field_dbname(field: &Value) -> &str {
     field
         .get("dbname")
@@ -993,21 +949,19 @@ fn parse_contract_customer_id(root: &Value) -> Result<u64> {
     let mut values = Vec::new();
     for field in header_leaf_fields(root) {
         let dbname = field_dbname(field);
-        let title = field_title(field);
-        if dbname.eq_ignore_ascii_case("company") || title == "关联客户" || title == "关联主客户"
-        {
-            if let Some(text) = field_raw_text(field.get("value"))? {
-                values.push(text);
-            }
+        if dbname.eq_ignore_ascii_case("company") {
+            values.push(
+                field_raw_text(field.get("value"))?.ok_or_else(|| anyhow!("合同关联客户为空"))?,
+            );
         }
     }
-    values.sort();
-    values.dedup();
     match values.len() {
         0 => bail!("合同页缺少关联客户字段，无法核对合同客户归属"),
         1 => values[0]
             .parse::<u64>()
-            .map_err(|_| anyhow!("合同关联客户不是数字客户 ID")),
+            .ok()
+            .filter(|id| *id > 0 && id.to_string() == values[0])
+            .ok_or_else(|| anyhow!("合同关联客户不是数字客户 ID")),
         _ => bail!("合同页关联客户字段不唯一，无法核对合同客户归属"),
     }
 }
@@ -1015,7 +969,7 @@ fn parse_contract_customer_id(root: &Value) -> Result<u64> {
 fn parse_approval_state(root: &Value) -> ApprovalState {
     let mut values = Vec::new();
     for field in header_leaf_fields(root) {
-        if field_title(field) != "审批状态" {
+        if !field_dbname(field).eq_ignore_ascii_case("SpStatus") {
             continue;
         }
         match field_display_text(field.get("value")) {
@@ -1023,8 +977,6 @@ fn parse_approval_state(root: &Value) -> ApprovalState {
             _ => return ApprovalState::Unknown,
         }
     }
-    values.sort();
-    values.dedup();
     if values.len() != 1 {
         return ApprovalState::Unknown;
     }
@@ -1110,6 +1062,9 @@ fn parse_contract_address_info(root: &Value) -> Result<ContractAddressInfo> {
         let cells = row
             .as_array()
             .ok_or_else(|| anyhow!("{position} 不是数组，无法确认收货信息"))?;
+        if cells.len() != grid.headers.len() {
+            bail!("{position} 列数与表头不符");
+        }
         let pick = |column: &ContractColumn, role: &str| -> Result<Option<String>> {
             cell_optional(cell_at(cells, column.index, &position, role)?)
                 .with_context(|| format!("{position} {role} 解析失败"))
@@ -2065,7 +2020,7 @@ mod tests {
             "savetimestamp": timestamp,
             "groups": [{"fields": [
                 {"dbname": "company", "title": "关联客户", "value": "7"},
-                {"dbname": "approval", "title": "审批状态", "value": "未审核"},
+                {"dbname": "SpStatus", "title": "审批状态", "value": "未审核"},
                 {"dbname": "rebate", "value": "PRIVATE_REBATE_SENTINEL"},
                 {"dbname": "addresslist", "uitype": "listview", "value": ""},
                 {"dbname": "contractlist", "uitype": "listview", "value": ""}
@@ -2276,7 +2231,7 @@ mod tests {
             let root = json!({
                 "groups": [{"fields": [
                     {"dbname": "company", "title": "关联客户", "value": "7"},
-                    {"dbname": "approval", "title": "审批状态", "value": value}
+                    {"dbname": "SpStatus", "title": "审批状态", "value": value}
                 ]}]
             });
             assert_eq!(parse_approval_state(&root), expected, "{value}");
@@ -3240,7 +3195,9 @@ mod tests {
             "rows": [["row-1", "张三", "13800000000", null, "示例路 1 号", "310000", ""]],
             "page": {"recordcount": 2, "pagesize": 500, "pageindex": 1, "pagecount": 2}
         });
-        duplicate.list_responses = vec![page.clone(), page];
+        let mut second = page.clone();
+        second["page"]["pageindex"] = json!(2);
+        duplicate.list_responses = vec![page, second];
         let (result, _) = run_list(duplicate, 7).await;
         let err = result.expect_err("重复主键必须报错");
         assert_eq!(err.status.as_u16(), 502, "{err:?}");
@@ -3454,6 +3411,59 @@ mod tests {
         assert_eq!(shared.contract_get_count, 0, "来源全空应在打开合同前拒绝");
     }
 
+    #[tokio::test]
+    async fn ambiguous_inputs_never_save() {
+        let company = json!({"dbname":"Company","value":"7"});
+        let mut approval = empty_contract_root();
+        approval["groups"][0]["fields"][1]["value"] =
+            json!(r#"__json:{"fieldvalue":"","source":{"options":[{"v":1,"n":"未审核"}]}}"#);
+        let mut nested = empty_cells();
+        nested[1] = r#"__json:{"fieldvalue":{"manual":1}}"#.into();
+        let mut extra = empty_cells();
+        extra.push("人工".into());
+        for root in [
+            contract_with_company_fields(vec![
+                json!({"dbname":"Company","value":""}),
+                json!({"dbname":"Other","title":"关联客户","value":"7"}),
+            ]),
+            contract_with_company_fields(vec![company.clone(), company]),
+            contract_root(vec![nested], "未审核", "modify", 7),
+            contract_root(vec![extra], "未审核", "modify", 7),
+            approval,
+        ] {
+            let (result, shared) = run_set(
+                MockState::new(vec![root]),
+                48,
+                request_for(7, "row-1", &sample_snapshot()),
+            )
+            .await;
+            let err = result.unwrap_err();
+            assert!(matches!(err.code, "upstream_error" | "state_conflict"));
+            let state = shared.lock().unwrap();
+            assert_eq!((state.save_count, state.requests.len()), (0, 5));
+        }
+    }
+
+    #[tokio::test]
+    async fn pagination_drift_is_not_partial_success() {
+        for (key, value) in [("pageindex", 1), ("recordcount", 502), ("pagecount", 3)] {
+            let mut first = default_list_response();
+            first["rows"] = json!((1..=500)
+                .map(|id| json!([id, "A", "", "", "", "", ""]))
+                .collect::<Vec<_>>());
+            first["page"] = json!({"pageindex":1,"pagesize":500,"recordcount":501,"pagecount":2});
+            let mut last = first.clone();
+            last["rows"] = json!([[501, "B", "", "", "", "", ""]]);
+            last["page"]["pageindex"] = json!(2);
+            last["page"][key] = json!(value);
+            let mut state = MockState::new(vec![]);
+            state.list_responses = vec![first, last];
+            let (result, shared) = run_list(state, 7).await;
+            assert_eq!(result.unwrap_err().code, "upstream_error");
+            assert_eq!(shared.lock().unwrap().requests.len(), 5);
+        }
+    }
+
     fn contract_with_company_fields(fields: Vec<Value>) -> Value {
         let mut root = empty_contract_root();
         let target = root["groups"][0]["fields"]
@@ -3512,6 +3522,10 @@ mod tests {
 
     #[test]
     fn approval_missing_duplicate_and_json_wrapper_values() {
+        let mut approval = json!({"fieldvalue":2,"source":{"options":[{"v":1,"n":"未审核"},{"v":2,"n":"已审批"}]}});
+        assert_eq!(json_cell_display(&approval).as_deref(), Some("已审批"));
+        approval["source"]["options"][0]["v"] = json!(2);
+        assert_eq!(json_cell_display(&approval), None);
         let root_with = |fields: Value| json!({"groups": [{"fields": fields}]});
         assert_eq!(
             parse_approval_state(&root_with(json!([

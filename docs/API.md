@@ -509,7 +509,7 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
   `view=Modify`，不会提交整单保存。
 - **隔离可执行回环入口**（仅离线联调，不连真实智邦）：默认构建不含模拟器入口；隔离二进制需显式
   开启 Cargo 特性，且启动时 `--shipping-simulator` 会硬校验 `ZB_BASE_URL` 必须为
-  `127.0.0.1`/`localhost`/`::1`，否则拒绝启动。正式发布二进制不带该特性，仍恒硬禁用。
+  `127.0.0.1` 或 `[::1]`，监听也必须为回环 IP。模拟客户端禁用代理、自动跳转与传输重试。正式发布二进制不带该特性，仍恒硬禁用。
   ```bash
   cargo build --features shipping-simulator --locked
   # 自测：启动本机假智邦 + 隔离 bridge，覆盖正常/冲突/错误/创建回执/并发/出站账本
@@ -634,7 +634,10 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
 
 语义与顺序：
 
-0. **创建回执依赖（调用方必须保证）**：`ord` 必须来自可信创建回执/唯一回查，而不是猜测。
+回环客户端示例（仅合成协议）向 `POST /v1/openapi/sale/contract/add` 提交
+`{"HTId":"DEMO-001","CompanyName":"样例客户","CompanyId":7}`。`CompanyId` 必须显式传入数字 7 或 8，缺失或无效返回 HTTP 200、`Code=300`，不创建、不设址。预置合同 48 保留，新合同从 49 开始。仅当 `Code=200`、创建响应 `Data.Ord`、完整列表唯一行 `Id`、详情 `Data.ord` 一致，编号、客户名称与客户 ID 均通过校验，才允许继续。模拟详情中的 `CompanyId` 尚无真实证据。
+
+0. **创建回执依赖（调用方必须保证）**：`ord` 必须来自可信创建回执，唯一回查与详情用于交叉核对。
    开单侧应先通过 OpenAPI 创建合同，再用唯一外部编号回查合同列表并确认**恰好一条**、客户与详情
    校验一致，才把该 `ord` 用于本接口；创建响应丢失或编号多条/客户不符/结果不完整时只能只读回查，
    不得重发创建、不得拿其它编号/本地自增数字猜 `ord`。客户 `customer_id` 必须取开单时冻结的
@@ -649,7 +652,7 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
    来源被改后写入旧快照（仍是 `409 address_changed`，零提交）。
 2. 读取/复读目标合同并做写前检查：目标已有**完全相同**快照且无备注/未知非空列时，零提交幂等返回
    `200`（只读确认，即使合同已审批也不会提交保存，不改变审批）；不同/部分人工收货信息或仅备注 ->
-   `409 address_conflict`；合同页关联客户/主客户与请求 `customer_id` 不符 -> `409 customer_mismatch`；
+   `409 address_conflict`；合同页唯一 `Company` 与请求 `customer_id` 不符 -> `409 customer_mismatch`；
    归属字段缺失/多值/非数字/无法唯一解析 -> `502 upstream_error`（显式解析失败，不猜客户）；
    不可编辑、多行空白行、收货快照列
    `cansave=false`、已审批（`通过`/`审批通过`/`已审核`/`已审批`）或审批状态无法唯一解析为
