@@ -383,6 +383,7 @@ GET /SYSN/view/sales/contract/contract.ashx?view=Add
 - 帮助 50 的 `datatype=tel` 模式用输入 `ord` 指定客户数字主键，输出 `ord` 仍是合同主键。已有只读核对用空 `session` 和 `cmdkey=refresh`，`datas` 依次传 `htbh`、`pagesize=50`、`pageindex=1`、`datatype=tel`、`ord`。同一完整编号两轮主客和异客分别返回 1/0/1/0 行，命中时 25 列且 `htid` 精确一致，未命中时零列零行。该条件供交叉核对客户，不能证明本次请求创建了该合同。回环保留普通查询和原兼容列，按客户过滤后分页，仅接收正整数客户键。
 - 离线核对帮助 47，移动新增有 `company/htid/title/@contractlist` 和交货地址 `jh_intro4`。帮助 313 的 OpenAPI 新增列出 `CompanyName/HTId/Title/contractList/DeliveryAddress`，返回列出 `Code/Msg`。未见原子请求流水、直接返回合同主键的选项、合同收货五项输入或逐行 4023 的写入承诺。
 - 帮助 269 的详情以 `ord` 入参，返回列出 `Htid/Title/SpStatus/CurSp/FkDays`、`contractlist` 下的 4023、4093、4103、4091、4955、4962 及 `addresslist` 下的 `receiver/mobile/phone/AllAddress/zip`。未列出返回的合同 `ord`、`CompanyId` 和明细 `Id`。可读字段不能证明新增可写，列表不能补足直接回执。
+- 同品拆赠的 4102、4089、4023、4090、4091 在帮助 269 可读。帮助 313 及移动商品操作 42、43、45 未承诺新增保留这五项、`IsGift` 或请求行映射。既有修改页保存回读证据只覆盖补写。隔离回环以一条付费行（数量 1 或 2）和一条赠送行（数量 1）验证，按商品编码、单位、数量、单价、优惠、赠品标志唯一匹配，再核对五项及行键。允许换序，缺字段、合并、角色或金额错配均拒绝。无原生映射时相同签名无法认领。复跑 `cargo build --locked --offline --features shipping-simulator && python3 -B tools/shipping-loopback/loopback.py --bridge target/debug/zhibang-bridge`，不代表正式新增已支持。
 - 仓库已有文档与功能手册中未发现已文档化的等价只读 OpenAPI 或移动端客户地址查询；
   **没有证据不猜测路由**（`/v1/openapi` 只转发 `/webapi/v3`，`/v1/mobile` 只转发
   `/sysa/mobilephone`，`/v1/raw` 仅 GET/HEAD）。

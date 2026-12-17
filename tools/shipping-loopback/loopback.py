@@ -1258,6 +1258,7 @@ def run_self_test(bridge_bin):
     step('离线审批人员观测比对，未获实时提交凭证始终拒写')
     approval_evidence.self_test()
     from detail_submissions import exercise, upgrade
+    from split_gifts import exercise as check_split_gifts
     with tempfile.TemporaryDirectory(prefix='zb-detail-upgrade-') as directory:
         runtime = LoopbackRuntime(bridge_bin, directory)
         try:
@@ -1428,6 +1429,8 @@ def run_self_test(bridge_bin):
 
             step('同名客户按数字键过滤、跨客同号、零列空页及过滤后分页')
             check_customer_filter(client, state)
+            step('同品拆赠 1+1 和 2+1 新增五项逐行回读及歧义拒绝')
+            check_split_gifts(client, CUSTOMER_NAMES[7])
             step('双模糊分页、部分匹配、跨号复制主题和跨页重复主键')
             number = 'PAGE-CHECK'
             title = '回环联调合同-' + number
