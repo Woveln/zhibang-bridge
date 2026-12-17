@@ -1315,68 +1315,7 @@ fn verify_contract_has_snapshot_grids(root: &Value) -> ApiResult<()> {
     Ok(())
 }
 
-fn build_address_table(
-    root: &Value,
-    info: &ContractAddressInfo,
-    desired: &ShippingSnapshot,
-) -> ApiResult<String> {
-    let grid = contracts::find_grid_by_id(root, ADDRESS_LIST_ID)
-        .ok_or_else(|| upstream_err("合同修改页里缺少收货地址表格 addresslist"))?;
-    let columns = contracts::save_columns(grid);
-    let mut position = BTreeMap::new();
-    for (idx, (name, _)) in columns.iter().enumerate() {
-        position.insert(name.as_str(), idx);
-    }
-    let target_values = [
-        (
-            "recipient",
-            info.columns.recipient.dbname.as_str(),
-            &desired.recipient,
-        ),
-        (
-            "mobile",
-            info.columns.mobile.dbname.as_str(),
-            &desired.mobile,
-        ),
-        ("phone", info.columns.phone.dbname.as_str(), &desired.phone),
-        (
-            "address",
-            info.columns.address.dbname.as_str(),
-            &desired.address,
-        ),
-        (
-            "postal_code",
-            info.columns.postal_code.dbname.as_str(),
-            &desired.postal_code,
-        ),
-    ];
-    for (role, dbname, _) in target_values {
-        if !position.contains_key(dbname) {
-            return Err(conflict(
-                "state_conflict",
-                format!("合同收货地址列「{role}」不在可保存列中，不能按快照写入"),
-            ));
-        }
-    }
-    let mut rows = if grid.rows.is_empty() {
-        vec![vec![String::new(); columns.len()]]
-    } else if grid.rows.len() == 1 {
-        let cells = grid.rows[0]
-            .as_array()
-            .ok_or_else(|| upstream_err("合同收货地址行不是数组"))?;
-        vec![contracts::row_values(cells, &columns)]
-    } else {
-        return Err(conflict(
-            "state_conflict",
-            "合同收货地址表有多行空白行，无法安全定位写入行",
-        ));
-    };
-    for (_, dbname, value) in target_values {
-        let index = position[dbname];
-        rows[0][index] = value.clone().unwrap_or_default();
-    }
-    Ok(contracts::table_text(&columns, &rows))
-}
+mod preserve;
 
 fn build_shipping_form(
     page: &ContractPage,
@@ -1384,40 +1323,8 @@ fn build_shipping_form(
     desired: &ShippingSnapshot,
 ) -> ApiResult<Vec<(String, String)>> {
     verify_contract_has_snapshot_grids(&page.root)?;
-    let listviews = contracts::listview_ids(&page.root);
-    let mut form = contracts::collect_header_fields(&page.root)
-        .map_err(|err| upstream_err(format!("合同修改页缺少可提交表头字段：{err}")))?;
-    for name in &listviews {
-        form.retain(|(key, _)| key != &format!("b_f_sv_{name}"));
-    }
-    let contract_grid = contracts::find_grid_by_id(&page.root, contracts::CONTRACT_LIST)
-        .ok_or_else(|| upstream_err("合同修改页里缺少合同明细表格 contractlist"))?;
-    let contract_columns = contracts::save_columns(contract_grid);
-    let contract_rows = contracts::plain_rows(contract_grid, &contract_columns);
-    form.push((
-        format!("b_f_sv_{}", contracts::CONTRACT_LIST),
-        contracts::table_text(&contract_columns, &contract_rows),
-    ));
-    for name in listviews
-        .iter()
-        .filter(|name| name.as_str() != contracts::CONTRACT_LIST)
-    {
-        if name == ADDRESS_LIST_ID {
-            let table = build_address_table(&page.root, address, desired)?;
-            form.push((format!("b_f_sv_{ADDRESS_LIST_ID}"), table));
-            continue;
-        }
-        let Some(grid) = contracts::find_grid_by_id(&page.root, name) else {
-            tracing::debug!(table = %name, "页面没有该 listview 的表格数据，跳过");
-            continue;
-        };
-        let columns = contracts::save_columns(grid);
-        let rows = contracts::plain_rows(grid, &columns);
-        form.push((
-            format!("b_f_sv_{name}"),
-            contracts::table_text(&columns, &rows),
-        ));
-    }
+    let mut form = preserve::form(&page.root, address, desired)
+        .map_err(|err| upstream_err(format!("整单表单无法无损保留，未提交：{err}")))?;
     for (key, value) in [
         ("__cmdtag", "__cmd_change"),
         ("__tempbillord", "0"),
@@ -1636,7 +1543,7 @@ pub async fn set_contract_shipping_address(
         ));
     }
     writable_address_columns(&first_page.address.columns)?;
-    verify_contract_has_snapshot_grids(&first_page.page.root)?;
+    let initial_form = build_shipping_form(&first_page.page, &first_page.address, &desired)?;
 
     // 3. 提交前再次读取，捕获读后人工修改/并发变化（仍不能替代上游锁/条件更新）。
     let second_page = fetch_contract_modify_context(upstream, session, ord).await?;
@@ -1689,6 +1596,9 @@ pub async fn set_contract_shipping_address(
         ));
     }
     let form = build_shipping_form(&second_page.page, &second_page.address, &desired)?;
+    if form != initial_form {
+        return Err(conflict("state_conflict", "合同表单在复读期间变化，未提交"));
+    }
 
     // 提交前确认会话可用（登录失败属于提交前错误）。
     session
@@ -2395,6 +2305,106 @@ mod tests {
                 }
             ]}]
         })
+    }
+
+    fn multi_row_root() -> Value {
+        let mut root = empty_contract_root();
+        let fields = root["groups"][0]["fields"].as_array_mut().unwrap();
+        fields.push(json!({"dbname":"rebate","value":" 001.20 "}));
+        fields.push(json!({"dbname":"extra","uitype":"listview"}));
+        let grids = root["layers"][0]["children"].as_array_mut().unwrap();
+        grids[1]["headers"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"dbname":contracts::BUSINESS_TYPE_DBNAME,"cansave":true}));
+        grids[1]["rows"] = json!([["64", "2", "正常"], ["65", "03", "赠送"]]);
+        grids.push(json!({"id":"extra","headers":[{"dbname":"note","cansave":true}],"rows":[[" A & B "],["+%"]]}));
+        root
+    }
+
+    #[tokio::test]
+    async fn lossy_whole_bill_never_posts() {
+        let options = json!(r#"__json:{"fieldvalue":"","source":{"options":[{"v":"1"}]}}"#);
+        for (path, bad) in [
+            ("/groups/0/fields/5/value", options.clone()),
+            ("/layers/0/children/1/rows/1/2", options),
+            (
+                "/groups/0/fields/2/value",
+                json!(r#"__json:{"fieldvalue":{"manual":true}}"#),
+            ),
+            ("/groups/0/fields/2/value", json!({"manual":true})),
+            ("/layers/0/children/1/rows/1", json!(["65"])),
+            ("/layers/0/children/2/rows/1", json!(["ok", "extra"])),
+            ("/layers/0/children/2/rows/1/0", json!("x\u{1}\u{3}y")),
+            ("/layers/0/children/2/id", json!("contractlist")),
+            ("/layers/0/children/1/headers/1/dbname", json!("id")),
+            ("/layers/0/children/2/headers/0/cansave", json!(false)),
+        ] {
+            let mut root = multi_row_root();
+            *root.pointer_mut(path).unwrap() = bad;
+            let (result, shared) = run_set(
+                MockState::new(vec![root]),
+                48,
+                request_for(7, "row-1", &sample_snapshot()),
+            )
+            .await;
+            expect_error(result, 502, "upstream_error");
+            let state = shared.lock().unwrap();
+            assert_eq!((state.requests.len(), state.save_count), (5, 0), "{path}");
+        }
+        let mut short = empty_contract_root();
+        short["layers"][0]["children"][1]["rows"] = json!([["64"]]);
+        let (result, shared) = run_set(
+            MockState::new(vec![empty_contract_root(), short]),
+            48,
+            request_for(7, "row-1", &sample_snapshot()),
+        )
+        .await;
+        expect_error(result, 502, "upstream_error");
+        assert_eq!(shared.lock().unwrap().save_count, 0);
+    }
+
+    #[tokio::test]
+    async fn changed_detail_even_with_same_timestamp_blocks_shipping() {
+        let mut changed = multi_row_root();
+        changed["layers"][0]["children"][1]["rows"][1][1] = json!("04");
+        let (result, shared) = run_set(
+            MockState::new(vec![multi_row_root(), changed]),
+            48,
+            request_for(7, "row-1", &sample_snapshot()),
+        )
+        .await;
+        expect_error(result, 409, "state_conflict");
+        assert_eq!(shared.lock().unwrap().save_count, 0);
+    }
+
+    #[tokio::test]
+    async fn posted_multi_row_bill_changes_only_shipping_fields() {
+        let (result, shared) = run_set(
+            MockState::new(vec![multi_row_root()]),
+            48,
+            request_for(7, "row-2", &sample_snapshot_other()),
+        )
+        .await;
+        result.unwrap();
+        let state = shared.lock().unwrap();
+        assert_eq!(state.save_count, 1);
+        let body = state.last_save_form.as_deref().unwrap();
+        let expected = [
+            ("b_f_sv_Company","7"),("b_f_sv_SpStatus","未审核"),("b_f_sv_remark","保留的表头备注"),("b_f_sv_rebate"," 001.20 "),
+            ("b_f_sv_contractlist","id|num1|sysIcusIInheritIdIidI4102;64|2|正常;65|03|赠送"),
+            ("b_f_sv_extra","note; A & B ;+%"),
+            ("b_f_sv_addresslist","addressId|receiver|mobile|phone|AllAddress|zip|DeliveryRemark|Areaid;0|李四|13900000000|010-0|示例路 2 号|100000||0"),
+            ("__cmdtag","__cmd_change"),("__tempbillord","0"),("__billsavetimestamp","TS1"),("__msgid","SysBillSave"),("__ajaxsign","1")
+        ];
+        assert_eq!(body.split('&').count(), expected.len());
+        for (key, value) in expected {
+            assert_eq!(
+                mock_form_field(body, key).unwrap(),
+                value.replace('|', FIELD_SEP).replace(';', ROW_SEP),
+                "{key}"
+            );
+        }
     }
 
     fn empty_contract_root() -> Value {

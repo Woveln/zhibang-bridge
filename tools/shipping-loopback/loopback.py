@@ -854,7 +854,8 @@ def lookup_contract_by_number(client, number, customer_name):
     assert_true(body['header']['status'] == 0 and all(
         type(page.get(k)) is int and page[k] == v
         for k, v in [('pageindex', 1), ('pagesize', 50), ('recordcount', 1)]
-    ) and isinstance(rows, list) and len(rows) == 1, '合同列表不完整或不唯一')
+    ) and ('pagecount' not in page or (type(page['pagecount']) is int and page['pagecount'] == 1))
+        and isinstance(rows, list) and len(rows) == 1, '合同列表不完整或不唯一')
     columns = [c['id'] for c in table['cols']]
     assert_true(len(set(columns)) == len(columns) and isinstance(rows[0], list)
                 and len(rows[0]) == len(columns), '合同列表结构异常')
@@ -979,11 +980,13 @@ def run_self_test(bridge_bin):
                     status, doc = client.post(path, payload)
                     if path.endswith('billlist.asp') and fault == 'total':
                         doc['body']['source']['table']['page']['recordcount'] = 51
+                    if path.endswith('billlist.asp') and fault == 'pagecount':
+                        doc['body']['source']['table']['page']['pagecount'] = 2
                     if path.endswith('/detail') and fault == 'ord':
                         doc['Data']['ord'] = 48
                     return status, doc
 
-            for fault in ['ord', 'total']:
+            for fault in ['ord', 'total', 'pagecount']:
                 before = dict(state.counters)
                 try:
                     create_and_receipt(CorruptReceipt(), state, 'BAD-' + fault)
