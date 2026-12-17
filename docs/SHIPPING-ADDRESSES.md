@@ -158,7 +158,7 @@ Web 零元样本先点主表保存，再在同一流程的弹窗选人并确认�
 | 空白合同地址行形态 | `addressId=0`（数字）、`receiver="__json:{\"fieldvalue\":\"\",\"links\":[]}"`、`AllAddress=" "`（空格）、`Areaid="0"`，其余空 | 非空行的 `__json`/`addressId`/`Areaid` 形态仍未验；空白行现按 `Empty` 处理 |
 | 合同只读详情页 | 合同列表页 `detailsurl` 指向 `/SYSN/view/sales/contract/ContractDetails.ashx?ord={ord}`；页面标题「合同详情」；存在字段 `Company`（标题「关联主客户」）、`Company1`、`SpStatus`（标题「审批状态」）、`Complete1Name`（合同状态）、`mZt1`（出库状态）、`mZt2`（发货状态）、`PlanPreStatus` 等；`addresslist` 表同上；页面返回 `uistate=modify`、`control.lockwatch=true`，含 18 个操作按钮（「修改」→ `contract.ashx?view=Modify&ord=...`、删除、审核、预收款、换货、退货等） | `lockwatch=true` 是否导致 GET 加锁、如何释放未验；发现后已停止重复打开，不在真实流程使用 |
 | OpenAPI `POST /webapi/v3/sales/contract/detail` | 传 `{"ord":...}` 返回 200 JSON，顶层 `Data/Code/Msg`；`Data` 含 `Htid`、`SpStatus`、`Complete1Name`、`mZt1`、`mZt2`、`PlanPreStatus`、`contractlist`、`addresslist`、`paybacklist`、`paybackInvoicelist`、`execListview`、`sendlist`、`kuoutlist`、`Changelist` 等；两份被授权抽查的历史合同 `Data.addresslist` 均为 `[]`；**响应没有客户 ID 字段** | 可作为非锁只读合同信息/字段核对来源，但不能证明非空地址行结构，也不能单独证明合同归属客户 |
-| 移动端 `POST /sysa/mobilephone/salesmanage/contract/billlist.asp` | 按 `htbh` 精确查询可唯一命中并返回 `ord`、`htid`、`khmc`、金额/状态/日期等列；`ord` 是字符串；负例不存在返回 0 行。列里**没有收货地址**；`khmc` 仅显示散列化客户名（不能作为客户主键或归属校验依据） | 不是客户地址查询接口；只用于只读定位合同与交叉核对 |
+| 移动端 `POST /sysa/mobilephone/salesmanage/contract/billlist.asp` | `htbh` 和 `title` 均模糊匹配。完整编号在当次样本唯一命中，返回字符串 `ord`、`htid`、`khmc`、金额/状态/日期等列。不存在的编号返回 0 行。列里没有收货地址，散列化 `khmc` 不能证明客户归属 | 仅供只读定位和交叉核对 |
 | 等价只读 OpenAPI / 移动端客户选址查询 | 仓库已有文档（[API.md](API.md)、[REVERSE-ENGINEERING.md](REVERSE-ENGINEERING.md)）与 `zhibang-erp` 功能手册中，未找到已文档化的只读 OpenAPI 或移动端客户收货地址列表接口；OpenAPI 230 个接口仅知没有价格方案端点，不能据此断言一定没有地址端点，但**没有证据就不猜测路由** | 需要通过官方接口文档/管理界面进一步确认；当前不调用任何猜测路径 |
 
 「收货信息管理」页 `/SYSN/uview/stock/Pages/Logistics/ReceiveGoodsList.ashx` 已确认是物流设置下
@@ -419,7 +419,7 @@ Web 零元样本先点主表保存，再在同一流程的弹窗选人并确认�
   每个冷 Web 会话首次认证固定为 login + checkin 2 次 POST；生产装配来源列表与合同写入使用
   两个独立会话，冷启动认证次数会高于单会话测试夹具。
 - 设址专用表单重建见 `src/shipping/preserve.rs`。两次读到的整单都必须能按原字段名、列序和行序重建，且生成表单一致。仅替换 `addresslist` 五项。保留字符串空白和前导零，整数和布尔值按表单文本传输。`__json` 只接受明确字符串 `fieldvalue` 和可省略的空 `links`，不取候选值。对象、缺值、控制分隔符、声明与网格不一一对应、不可保存列、行宽不符均在保存前拒绝。明细补写保留既有兼容规则。
-- 合成回归核对实际 POST 的所有字段，覆盖多行明细、4102、附表和返利。创建回查允许缺省 `pagecount`，若出现则必须为整数 1。真实页面仍需专用入口与完整验收。
+- 合成回归核对实际 POST 的所有字段，覆盖多行明细、4102、附表和返利。收到直接主键后分别查编号和主题，遍历全部候选页，各自精确唯一且同单才继续。`pagecount` 若出现必须等于按总数和页大小计算的页数。回环用子串模拟模糊匹配，保留旧驱动的整数 `Id/ord` 和客户名兼容列。现场主题返回列、排序及跨页一致性尚未验证，正式设址仍关闭。
 - 创建绑定与留空：调用方必须先取得可信创建回执，再用完整列表唯一编号回查和详情核对 `ord` 并冻结 `customer_id`；
   未选地址时完全跳过 PUT，合同保持空白（GET 返回 `null`），不填默认、不清空、不回退档案地址。
   回环自测覆盖该链路，并校验创建后回查 ord、详情编号/客户一致。

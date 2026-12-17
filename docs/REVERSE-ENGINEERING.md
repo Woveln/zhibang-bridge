@@ -376,10 +376,12 @@ GET /SYSN/view/sales/contract/contract.ashx?view=Add
   paybacklist/paybackInvoicelist/execListview/sendlist/kuoutlist/Changelist` 等；两份授权历史合同
   `Data.addresslist` 均为 `[]`，**没有客户 ID 字段**。`contract/detail` 空 body 可能返回任意
   真实合同（既有坑），调用必须传 `ord` 并回查 `Data.Htid`。
-- 移动端 `POST /sysa/mobilephone/salesmanage/contract/billlist.asp` 按 `htbh` 精确查询可返回
+- 移动端 `POST /sysa/mobilephone/salesmanage/contract/billlist.asp` 的 `htbh` 和 `title` 都是模糊条件（帮助 50）。输入完整编号曾返回
   `body.source.table.{cols,rows,page}`，`cols[].id` 含 `ord/htid/khmc/moneyall/...`，`ord`
   为字符串；负例空结果 `recordcount=0, cols=0, rows=0`。列中没有收货地址，`khmc` 为散列化
   客户名，不能当客户主键或归属校验依据。
+- 离线核对帮助 47，移动新增有 `company/htid/title/@contractlist` 和交货地址 `jh_intro4`。帮助 313 的 OpenAPI 新增列出 `CompanyName/HTId/Title/contractList/DeliveryAddress`，返回列出 `Code/Msg`。未见原子请求流水、直接返回合同主键的选项、合同收货五项输入或逐行 4023 的写入承诺。
+- 帮助 269 的详情以 `ord` 入参，返回列出 `Htid/Title/SpStatus/CurSp/FkDays`、`contractlist` 下的 4023、4093、4103、4091、4955、4962 及 `addresslist` 下的 `receiver/mobile/phone/AllAddress/zip`。未列出返回的合同 `ord`、`CompanyId` 和明细 `Id`。可读字段不能证明新增可写，列表不能补足直接回执。
 - 仓库已有文档与功能手册中未发现已文档化的等价只读 OpenAPI 或移动端客户地址查询；
   **没有证据不猜测路由**（`/v1/openapi` 只转发 `/webapi/v3`，`/v1/mobile` 只转发
   `/sysa/mobilephone`，`/v1/raw` 仅 GET/HEAD）。

@@ -750,27 +750,34 @@ class LoopbackHandler(BaseHTTPRequestHandler):
     def _handle_contract_list_mobile(self, body):
         try:
             payload = json.loads(body.decode("utf-8"))
-        except Exception:
-            self._send_json(200, {"header": {"status": 1, "message": "invalid json"}})
+            filters = {}
+            for item in payload.get('datas', []):
+                key = item['id'].casefold()
+                if key in filters:
+                    raise ValueError
+                filters[key] = item['val']
+            htbh = filters.get('htbh', '')
+            title = filters.get('title', '')
+            page_size = int(filters.get('pagesize', 20))
+            page = int(filters.get('pageindex', 1))
+            if min(page, page_size) < 1 or not all(isinstance(v, str) for v in (htbh, title)):
+                raise ValueError
+        except (ValueError, TypeError, KeyError, AttributeError):
+            self._send_json(200, {"header": {"status": 1, "message": "invalid filters"}})
             return
-        filters = {}
-        for item in payload.get("datas", []):
-            if isinstance(item, dict) and isinstance(item.get("id"), str):
-                filters[item["id"]] = item.get("val")
-        htbh = str(filters.get("htbh", "")).strip()
-        page_size = int(filters.get("pagesize", 20) or 20)
-        page = int(filters.get("pageindex", 1) or 1)
         with self.state.lock:
             self.state.counters["contract_lookup"] += 1
             rows = []
             for contract in self.state.contracts.values():
-                if htbh and contract["number"] != htbh:
+                subject = contract.get('details', {}).get('Title', '')
+                if htbh not in contract['number'] or title not in subject:
                     continue
                 rows.append(
                     [
                         contract["ord"],
                         contract["number"],
                         contract["customer_name"], contract["ord"], contract["customer_name"],
+                        subject, contract['number'],
                     ]
                 )
         rows.sort(key=lambda row: row[0])
@@ -781,12 +788,13 @@ class LoopbackHandler(BaseHTTPRequestHandler):
                 "source": {
                     "type_": "table",
                     "table": {
-                        "cols": [{'id': key} for key in ['Id', 'htbh', 'company', 'ord', 'CompanyName']],
+                        "cols": [{'id': key} for key in ['Id', 'htbh', 'company', 'ord', 'CompanyName', 'title', 'htid']] if rows else [],
                         "rows": rows[start : start + page_size],
                         "page": {
                             "pageindex": page,
                             "pagesize": page_size,
                             "recordcount": len(rows),
+                            "pagecount": (len(rows) + page_size - 1) // page_size,
                         },
                     },
                 }
@@ -1060,36 +1068,72 @@ def validate_binding(data, ord_key, number_key, expected_ord, number, customer_i
                 and data.get('CompanyName') == name, '创建回执或详情绑定失败')
 
 
-def lookup_contract_by_number(client, number, customer_name):
+def contract_page(client, key, value, index):
     status, body = client.post(
         "/v1/mobile/salesmanage/contract/billlist.asp",
         {
             "session": "",
             "cmdkey": "refresh",
             "datas": [
-                {"id": "htbh", "val": number},
+                {"id": key, "val": value},
                 {"id": "pagesize", "val": 50},
-                {"id": "pageindex", "val": 1},
+                {"id": "pageindex", "val": index},
             ],
         },
     )
     assert_true(status == 200, "查合同列表失败", body)
-    table = body["body"]["source"]["table"]
-    rows = table["rows"]
-    page = table['page']
-    assert_true(body['header']['status'] == 0 and all(
-        type(page.get(k)) is int and page[k] == v
-        for k, v in [('pageindex', 1), ('pagesize', 50), ('recordcount', 1)]
-    ) and ('pagecount' not in page or (type(page['pagecount']) is int and page['pagecount'] == 1))
-        and isinstance(rows, list) and len(rows) == 1, '合同列表不完整或不唯一')
-    columns = [c['id'] for c in table['cols']]
-    assert_true(len(set(columns)) == len(columns) and isinstance(rows[0], list)
-                and len(rows[0]) == len(columns), '合同列表结构异常')
-    row = dict(zip(columns, rows[0]))
-    assert_true(row.get('htbh') == number and row.get('company') == customer_name
-                and type(row.get('Id')) is int and row['Id'] > 0, '合同列表绑定失败')
-    assert_true(('ord' not in row or (type(row['ord']) is int and row['ord'] == row['Id']))
-                and row.get('CompanyName') == customer_name, '合同兼容列不一致')
+    assert_true(type(body['header']['status']) is int and body['header']['status'] == 0, '列表返回失败')
+    return body['body']['source']['table']
+
+
+def exact_candidate(client, key, value):
+    seen = set()
+    matches = []
+    total = None
+    index = 1
+    error = '合同列表不完整或不唯一'
+    assert_true(isinstance(value, str) and value.strip(), error)
+    while True:
+        table = contract_page(client, key, value, index)
+        page, rows = table['page'], table['rows']
+        if total is None:
+            total = page.get('recordcount')
+            assert_true(type(total) is int and total > 0, error)
+        pages = (total + 49) // 50
+        expected = dict(pageindex=index, pagesize=50, recordcount=total)
+        if 'pagecount' in page:
+            expected['pagecount'] = pages
+        assert_true(all(type(page.get(name)) is int and page[name] == count
+                        for name, count in expected.items()) and isinstance(rows, list)
+                    and len(rows) == min(50, total - len(seen)), error)
+        columns = [col.get('id') for col in table['cols']]
+        assert_true(all(isinstance(name, str) and name.strip() for name in columns)
+                    and len(set(map(str.casefold, columns))) == len(columns), error)
+        for cells in rows:
+            assert_true(isinstance(cells, list) and len(cells) == len(columns), error)
+            row = dict(zip(columns, cells))
+            ident = row.get('Id')
+            assert_true(type(ident) is int and ident > 0 and ident not in seen, error)
+            seen.add(ident)
+            assert_true(all(isinstance(row.get(name), str) and row[name].strip()
+                            for name in ('htbh', 'title', 'company')) and value in row[key], error)
+            assert_true(type(row.get('ord')) is int and row['ord'] == ident
+                        and row.get('htid') == row['htbh'] and row.get('CompanyName') == row['company'],
+                        '合同兼容列不一致')
+            if row[key] == value:
+                matches.append(row)
+        if index == pages:
+            break
+        index += 1
+    assert_true(len(matches) == 1, error)
+    return matches[0]
+
+
+def lookup_contract_by_number(client, number, customer_name):
+    row = exact_candidate(client, 'htbh', number)
+    title = '回环联调合同-' + number
+    assert_true(row['company'] == customer_name and row['title'] == title
+                and exact_candidate(client, 'title', title) == row, '合同列表绑定失败')
     return row['Id']
 
 
@@ -1098,7 +1142,7 @@ def create_and_receipt(client, state, number, customer_name="样例客户", cust
         "/v1/openapi/sale/contract/add",
         {
             "HTId": number,
-            "Title": "回环联调合同",
+            "Title": "回环联调合同-" + number,
             "CompanyName": customer_name,
             "CompanyId": customer_id,
             "DeliveryAddress": "原有送货地址",
@@ -1333,10 +1377,51 @@ def run_self_test(bridge_bin):
                 raise AssertionError('空回执未拒绝')
             assert_true(missing.calls == ['/v1/openapi/sale/contract/add'], '丢回执后不得再请求')
 
+            step('双模糊分页、部分匹配、跨号复制主题和跨页重复主键')
+            number = 'PAGE-CHECK'
+            title = '回环联调合同-' + number
+            fixtures = {}
+            for ident in range(9000, 9051):
+                suffix = '' if ident == 9050 else '-' + str(ident)
+                fixtures[ident] = dict(ord=ident, number=number + suffix, customer_name=CUSTOMER_NAMES[7],
+                                       details={'Title': title + suffix})
+            with state.lock:
+                assert_true(not fixtures.keys() & state.contracts.keys(), '夹具冲突')
+                state.contracts.update(fixtures)
+            try:
+                before_lookup = state.counters['contract_lookup']
+                assert_true(lookup_contract_by_number(client, number, CUSTOMER_NAMES[7]) == 9050
+                            and state.counters['contract_lookup'] == before_lookup + 4, '两组候选均应翻页')
+                for field, replacement in [('number', number + '-only'), ('ord', 9049)]:
+                    original = fixtures[9050][field]
+                    fixtures[9050][field] = replacement
+                    try:
+                        lookup_contract_by_number(client, number, CUSTOMER_NAMES[7])
+                    except AssertionError:
+                        pass
+                    else:
+                        raise AssertionError('部分匹配或异常主键被接受')
+                    fixtures[9050][field] = original
+                fixtures[9000]['number'] = 'OTHER'
+                fixtures[9000]['details']['Title'] = title
+                try:
+                    lookup_contract_by_number(client, number, CUSTOMER_NAMES[7])
+                except AssertionError:
+                    pass
+                else:
+                    raise AssertionError('跨号复制主题被接受')
+            finally:
+                with state.lock:
+                    for ident in fixtures:
+                        del state.contracts[ident]
+
             step('不完整列表和矛盾详情禁止进入设址')
             class CorruptReceipt:
                 def post(self, path, payload):
                     status, doc = client.post(path, payload)
+                    if path.endswith('billlist.asp') and fault in ('missing', 'duplicate'):
+                        table = doc['body']['source']['table']
+                        table['cols'][0 if fault == 'missing' else -1] = {'id': 'other' if fault == 'missing' else 'ORD'}
                     if path.endswith('billlist.asp') and fault == 'float_alias':
                         table = doc['body']['source']['table']
                         col = [c['id'] for c in table['cols']].index('ord')
@@ -1349,6 +1434,13 @@ def run_self_test(bridge_bin):
                         doc['Data']['ord'] = 48
                     return status, doc
 
+            for fault in ('missing', 'duplicate'):
+                try:
+                    lookup_contract_by_number(CorruptReceipt(), 'LOOP-PRIMARY', CUSTOMER_NAMES[7])
+                except AssertionError:
+                    pass
+                else:
+                    raise AssertionError('缺失或重复列被接受')
             fault = 'float_alias'
             try:
                 lookup_contract_by_number(CorruptReceipt(), 'LOOP-PRIMARY', CUSTOMER_NAMES[7])
@@ -1365,7 +1457,7 @@ def run_self_test(bridge_bin):
                     assert_true(str(exc) == ('创建回执或详情绑定失败' if fault == 'ord' else '合同列表不完整或不唯一'), '拒绝原因错误', exc)
                 else:
                     raise AssertionError('错误回执通过')
-                for key, delta in [('contract_add', 1), ('contract_lookup', 1),
+                for key, delta in [('contract_add', 1), ('contract_lookup', 1 + int(fault == 'ord')),
                                    ('contract_detail', int(fault == 'ord')), ('contract_save', 0)]:
                     assert_true(state.counters[key] == before[key] + delta, '异常回执出站次数错误', key)
 
