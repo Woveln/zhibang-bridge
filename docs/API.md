@@ -507,7 +507,9 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
 | `ownership_verified`、`write_allowed` | 恒为 `false`，此接口不能证明本次创建归属，不能授权写入 |
 | `shipping_address` | `[]` 返回 `null`。唯一非空对象行返回字符串 `source_key/area_key/recipient/mobile/phone/address/postal_code/delivery_remark`，保留原值及前导零。来源行键不是 PUT 的 `sa_` 标识 |
 | `approval_status`、`current_approver` | `SpStatus` 和 `CurSp`。待审批必须有审批人，客户端停止后续写入，不自动审批 |
-| `non_address_digest`、`non_address_matches` | `bill1_` 加 SHA-256 的无填充 URL 安全 Base64。比较请求 `ord` 和 `Data` JSON，排除 `addresslist`、逐项匹配的五项派生镜像 `address` 和单独返回的 `contract_version`。镜像不符返回 502。覆盖审批、表头、全部明细、类型、缺键及行顺序。无基线返回 `null`，差异返回 `false` 并要求停止 |
+| `non_address_digest`、`non_address_matches` | `bill1_` 加 SHA-256 的无填充 URL 安全 Base64。比较请求 `ord` 和 `Data` JSON，正式仅排除 `addresslist`。仅模拟器额外排除逐项匹配的五项派生镜像 `address` 和单独返回的 `contract_version`。镜像不符返回 502。覆盖审批、表头、全部明细、类型、缺键及行顺序。无基线返回 `null`，差异返回 `false` 并要求停止 |
+
+隔离写后核对须附 `expected_contract_version`，取 PUT 提交版本，缺少对应详情版本或不相等返回 502。旧版模拟器摘要格式不变，但包含镜像及版本的旧基线不兼容，升级后须在设址前重新采集。不可用写后新基线覆盖写前记录。
 | `field_types` | `FkDays` 与 `day_aliases`，`lines` 按原行序返回 `logistics_company` 和 `fields`。每行检查 `sysIcusIInheritIdIidI` 加 `4023/4091/4093/4103/4955/4962`。`exact` 区分 `missing/null/empty_string/blank_string/string_zero/integer_zero/string/number/boolean/object/array`。`other_suffix_keys` 仅列同后缀候选及类型，不等同原字段。物流仅从原键字符串取值 |
 
 编号不符、缺失地址数组、多行、主键异常、地址字段缺少或类型异常、上游拒绝均返回 `502 upstream_error`。调用方必须核对每行物流、地址主键、五项和备注。必核字段缺失或存在歧义时应停止并取得可信等效来源。五项匹配不能覆盖其他差异。

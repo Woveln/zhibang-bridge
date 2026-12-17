@@ -1581,7 +1581,9 @@ def run_self_test(bridge_bin):
             request = {'expected_number': 'LOOP-SAME'}
             request['expected_non_address_digest'] = client.post(observation, request)[1]['non_address_digest']
             saved = assert_ok_status(*client.put(path, set_payload(7, addr2)), 200, '条件保存')
+            request['expected_contract_version'] = saved['contract_version']
             report = client.post(observation, request)[1]
+            expect_error(*client.post(observation, dict(request, expected_contract_version=frozen)), 502, 'upstream_error')
             assert report['non_address_matches'] and report['contract_version'] == saved['contract_version']
             detail = client.post('/v1/openapi/sales/contract/detail', {'ord': target})[1]['Data']
             assert frozen != saved['contract_version'] == detail['contract_version'] == client.get(path)[1]['contract_version']

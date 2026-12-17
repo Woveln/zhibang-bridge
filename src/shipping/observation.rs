@@ -11,6 +11,7 @@ pub(crate) struct Request {
     expected_number: String,
     #[serde(default)]
     expected_non_address_digest: Option<String>,
+    expected_contract_version: Option<String>,
 }
 
 impl Request {
@@ -153,7 +154,7 @@ impl<'de> Deserialize<'de> for UniqueKeys {
     }
 }
 
-pub(crate) fn parse(bytes: &[u8], ord: u64, request: &Request) -> Result<Value> {
+pub(crate) fn parse(bytes: &[u8], ord: u64, request: &Request, simulator: bool) -> Result<Value> {
     serde_json::from_slice::<UniqueKeys>(bytes)?;
     let mut envelope: Value = serde_json::from_slice(bytes).context("详情非 JSON")?;
     ensure!(envelope["Code"].as_u64() == Some(200), "详情未成功");
@@ -230,15 +231,28 @@ pub(crate) fn parse(bytes: &[u8], ord: u64, request: &Request) -> Result<Value> 
         .filter(|(key, _)| *key != "FkDays" && key.trim().eq_ignore_ascii_case("FkDays"))
         .map(|(key, value)| (key.clone(), kind(Some(value))))
         .collect();
-    if let Some(mirror) = data.remove("address") {
-        let field = |key: &str| shipping[key].as_str().unwrap_or("");
+    if simulator {
+        if let Some(mirror) = data.remove("address") {
+            let field = |key: &str| shipping[key].as_str().unwrap_or("");
+            ensure!(
+                mirror
+                    == json!({"receiver":field("recipient"),"mobile":field("mobile"),"phone":field("phone"),"AllAddress":field("address"),"zip":field("postal_code")}),
+                "派生地址镜像不一致"
+            );
+        }
+    }
+    let version = if simulator {
+        data.remove("contract_version")
+    } else {
+        data.get("contract_version").cloned()
+    };
+    if let Some(expected) = &request.expected_contract_version {
         ensure!(
-            mirror
-                == json!({"receiver":field("recipient"),"mobile":field("mobile"),"phone":field("phone"),"AllAddress":field("address"),"zip":field("postal_code")}),
-            "派生地址镜像不一致"
+            !expected.trim().is_empty()
+                && version.as_ref().and_then(Value::as_str) == Some(expected),
+            "提交版本不一致"
         );
     }
-    let version = data.remove("contract_version");
     ensure!(
         version
             .as_ref()

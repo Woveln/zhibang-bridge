@@ -16,8 +16,9 @@ fn observe(doc: &Value, baseline: Option<&str>) -> Result<Value> {
     let request = Request {
         expected_number: "SAMPLE-A".into(),
         expected_non_address_digest: baseline.map(str::to_owned),
+        expected_contract_version: None,
     };
-    parse(&serde_json::to_vec(doc)?, 48, &request)
+    parse(&serde_json::to_vec(doc)?, 48, &request, true)
 }
 
 #[test]
@@ -25,6 +26,7 @@ fn raw_detail_rejects_duplicate_keys_and_retains_decimal_precision() {
     let request = Request {
         expected_number: "SAMPLE-A".into(),
         expected_non_address_digest: None,
+        expected_contract_version: None,
     };
     let raw = native().to_string();
     for (key, duplicate) in [
@@ -34,13 +36,36 @@ fn raw_detail_rejects_duplicate_keys_and_retains_decimal_precision() {
             r#""sysIcusIInheritIdIidI4091":1,"sysIcusIInheritIdIidI4091":"#,
         ),
     ] {
-        assert!(parse(raw.replace(key, duplicate).as_bytes(), 48, &request).is_err());
+        assert!(parse(raw.replace(key, duplicate).as_bytes(), 48, &request, true).is_err());
     }
     let digest = |amount: &str| {
         let body = raw.replace(r#""Id":11"#, &format!(r#""Id":11,"amount":{amount}"#));
-        parse(body.as_bytes(), 48, &request).unwrap()["non_address_digest"].clone()
+        parse(body.as_bytes(), 48, &request, true).unwrap()["non_address_digest"].clone()
     };
     assert_ne!(digest("1.00000000000000001"), digest("1.00000000000000002"));
+}
+
+#[test]
+fn production_retains_unknown_fields_and_simulator_checks_commit() {
+    let mut doc = native();
+    let mut request: Request =
+        serde_json::from_value(json!({"expected_number":"SAMPLE-A"})).unwrap();
+    let baseline = parse(doc.to_string().as_bytes(), 48, &request, false).unwrap();
+    request.expected_non_address_digest =
+        Some(baseline["non_address_digest"].as_str().unwrap().into());
+    doc["Data"]["contract_version"] = json!("later");
+    assert_eq!(
+        parse(doc.to_string().as_bytes(), 48, &request, false).unwrap()["non_address_matches"],
+        false
+    );
+    request.expected_contract_version = Some("committed".into());
+    assert!(parse(doc.to_string().as_bytes(), 48, &request, true).is_err());
+    doc["Data"]["contract_version"] = json!("committed");
+    doc["Data"]["contractlist"][1]["Price"] = json!("12");
+    assert_eq!(
+        parse(doc.to_string().as_bytes(), 48, &request, true).unwrap()["non_address_matches"],
+        false
+    );
 }
 
 #[test]

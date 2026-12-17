@@ -651,8 +651,9 @@ async fn shipping_observation(
     if result.status != 200 {
         return Err(ApiError::upstream("OpenAPI 详情 HTTP 状态异常"));
     }
-    let observation = shipping::observation::parse(&result.body, ord, &request)
-        .map_err(|_| ApiError::upstream("无法确认合同编号、地址或详情结构"))?;
+    let observation =
+        shipping::observation::parse(&result.body, ord, &request, state.cfg.shipping_simulator())
+            .map_err(|_| ApiError::upstream("无法确认合同编号、地址或详情结构"))?;
     Ok(Json(observation))
 }
 
