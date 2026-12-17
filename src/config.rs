@@ -52,6 +52,7 @@ pub struct Config {
     pub forward_cache_paths: Vec<String>,
     /// 调用方鉴权令牌；为空表示不校验（仅建议在回环监听时使用）
     pub access_token: Option<String>,
+    pub shipping_list_token: Option<String>,
     /// OpenAPI token 复用的最长时长
     pub api_token_ttl: Duration,
     /// 是否输出 JSON 日志
@@ -86,6 +87,41 @@ fn secret_optional(name: &str) -> Result<Option<String>> {
     Ok(var(name))
 }
 
+fn list_token_file(path: &std::path::Path) -> Result<String> {
+    use std::io::Read;
+    let invalid = "ZB_SHIPPING_LIST_TOKEN_FILE 需要受限普通文件及单行非空令牌";
+    anyhow::ensure!(
+        std::fs::symlink_metadata(path).context(invalid)?.is_file(),
+        "{invalid}"
+    );
+    let file = std::fs::File::open(path).context(invalid)?;
+    let meta = file.metadata().context(invalid)?;
+    anyhow::ensure!(meta.is_file(), "{invalid}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        anyhow::ensure!(
+            matches!(meta.permissions().mode() & 0o7777, 0o400 | 0o600),
+            "{invalid}"
+        );
+    }
+    let mut raw = String::new();
+    file.take(4097).read_to_string(&mut raw).context(invalid)?;
+    let token = raw
+        .strip_suffix("\r\n")
+        .or_else(|| raw.strip_suffix('\n'))
+        .unwrap_or(&raw);
+    anyhow::ensure!(
+        raw.len() <= 4096
+            && !token.is_empty()
+            && token
+                .bytes()
+                .all(|byte| byte.is_ascii_graphic() && byte != b','),
+        "{invalid}"
+    );
+    Ok(token.to_owned())
+}
+
 fn seconds(name: &str, default: u64) -> Duration {
     Duration::from_secs(var(name).and_then(|v| v.parse().ok()).unwrap_or(default))
 }
@@ -99,6 +135,13 @@ fn flag(name: &str) -> bool {
 
 impl Config {
     pub fn from_env() -> Result<Self> {
+        anyhow::ensure!(
+            std::env::var_os("ZB_SHIPPING_LIST_TOKEN").is_none(),
+            "列表专用令牌仅支持 ZB_SHIPPING_LIST_TOKEN_FILE"
+        );
+        let shipping_list_token = std::env::var_os("ZB_SHIPPING_LIST_TOKEN_FILE")
+            .map(|path| list_token_file(std::path::Path::new(&path)))
+            .transpose()?;
         let base_url = required("ZB_BASE_URL")?.trim_end_matches('/').to_string();
         anyhow::ensure!(
             base_url.starts_with("http://") || base_url.starts_with("https://"),
@@ -157,6 +200,7 @@ impl Config {
                 .filter(|s| !s.is_empty())
                 .collect(),
             access_token: var("ZB_ACCESS_TOKEN"),
+            shipping_list_token,
             api_token_ttl: seconds("ZB_API_TOKEN_SECONDS", 1800),
             log_json: var("ZB_LOG_FORMAT").is_some_and(|v| v == "json"),
         })
@@ -204,6 +248,7 @@ impl Config {
                 || self
                     .access_token
                     .as_deref()
+                    .or(self.shipping_list_token.as_deref())
                     .is_some_and(|token| !token.trim().is_empty()))
     }
 
@@ -267,6 +312,7 @@ impl Config {
             shipping_simulator: false,
             forward_cache_paths: vec!["/webapi/v3/".into()],
             access_token: None,
+            shipping_list_token: None,
             api_token_ttl: Duration::from_secs(1800),
             log_json: false,
         }
@@ -345,6 +391,33 @@ mod tests {
             .unwrap()
             .as_nanos();
         format!("{prefix}_{}_{nanos}", std::process::id())
+    }
+
+    #[test]
+    fn restricted_shipping_token_file() {
+        let path = std::env::temp_dir().join(unique_env_name("zb-list"));
+        assert!(list_token_file(&path).is_err());
+        let mut options = std::fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options.open(&path).unwrap();
+        for bad in ["", " \n", "one\ntwo", "one,two", " abc", "abc\n\n"] {
+            std::fs::write(&path, bad).unwrap();
+            assert!(list_token_file(&path).is_err());
+        }
+        std::fs::write(&path, "fixture\r\n").unwrap();
+        assert_eq!(list_token_file(&path).unwrap(), "fixture");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(list_token_file(&path).is_err());
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

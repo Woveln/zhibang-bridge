@@ -107,6 +107,7 @@ curl -s localhost:8099/healthz | jq
 | `ZB_FIELD_OPTIONS_TTL_SECONDS` | 否 | `300` | 字段下拉选项（合同添加页整页）缓存 TTL；`0` = 每次重新抓 |
 | `ZB_LOGISTICS_TTL_SECONDS` | 否 | `300` | 物流公司列表（设置物流公司页 + `?jax=zb` 回调）缓存 TTL；`0` = 每次重新抓 |
 | `ZB_ACCESS_TOKEN` | 否 | — | 设置后除 `GET /healthz` 外所有接口要求 `Authorization: Bearer` |
+| `ZB_SHIPPING_LIST_TOKEN_FILE` | 否 | — | 受限 0400/0600 普通文件，单行非空令牌。仅给客户收货地址列表 GET 使用，不启用其他接口鉴权；设置 `ZB_ACCESS_TOKEN` 时列表采用全局令牌 |
 | `ZB_API_TOKEN_SECONDS` | 否 | `1800` | OpenAPI token 复用时长（到期主动续） |
 | `ZB_LOG_FORMAT` | 否 | `text` | `json` 输出结构化日志 |
 | `RUST_LOG` | 否 | `info,zhibang_bridge=debug` | 日志级别 |

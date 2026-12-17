@@ -950,7 +950,7 @@ pub async fn list_customer_addresses(
     if !cfg.shipping_customer_list_read_enabled() {
         return Err(config_disabled(
             "客户收货地址列表读取已禁用",
-            "请设置 ZB_SHIPPING_ADDRESSES_ENABLED=1 并配置 ZB_ACCESS_TOKEN；隔离模拟器保留原配置",
+            "请设置 ZB_SHIPPING_ADDRESSES_ENABLED=1 并配置 ZB_SHIPPING_LIST_TOKEN_FILE 或全局 ZB_ACCESS_TOKEN",
         ));
     }
     let rows = fetch_customer_address_rows(upstream, customer_id)

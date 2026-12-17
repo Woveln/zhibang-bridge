@@ -574,7 +574,8 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
 
 | 环境变量 | 默认 | 作用 |
 | --- | --- | --- |
-| `ZB_SHIPPING_ADDRESSES_ENABLED` | 关 | 普通构建可启用客户列表，需配置 `ZB_ACCESS_TOKEN` 和 Web 读取身份 |
+| `ZB_SHIPPING_ADDRESSES_ENABLED` | 关 | 普通构建可启用客户列表，需配置 Web 读取身份及 `ZB_ACCESS_TOKEN` 或 `ZB_SHIPPING_LIST_TOKEN_FILE` |
+| `ZB_SHIPPING_LIST_TOKEN_FILE` | — | 受限普通文件（Unix 权限 0400/0600），读入单行非空 Bearer；仅授权客户地址 GET，不启用其他接口鉴权。设置 `ZB_ACCESS_TOKEN` 时列表采用全局令牌 |
 | `ZB_SHIPPING_ADDRESS_WRITE_ENABLED` | 关 | 仅测试专用离线模拟器有效；真实进程因未验证可靠锁/条件更新、且真实页快照列 `cansave` 不足而硬拒绝 |
 
 - `features.shipping_addresses.observation_enabled` 表示独立核对开关。`trusted_creation_enabled` 和 `approval_submission_enabled` 目前均为 `false`。下游在建单前核对能力，缺失或为假时不得自动新增并接续设址。原始转发接口不会代调用方执行该预检。
@@ -607,7 +608,7 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
 
 #### GET /v1/customers/{customer_id}/shipping-addresses
 
-普通构建设置 `ZB_SHIPPING_ADDRESSES_ENABLED=1` 和 `ZB_ACCESS_TOKEN` 后使用既有 Web 读取身份。唯一 Bearer 缺失或错误返回 401，读取未启用返回 500，回调错误、归属列冲突或分页不完整返回 502。响应 `Cache-Control: no-store`。
+普通构建设置 `ZB_SHIPPING_ADDRESSES_ENABLED=1` 后使用既有 Web 读取身份。可在 `ZB_SHIPPING_LIST_TOKEN_FILE` 指向的 0400/0600 普通文件预置专用 Bearer，文件只读取一次，不提供环境变量明文入口。专用令牌只允许该 GET 路径，其他路径不因持有此令牌解锁；若同时设置 `ZB_ACCESS_TOKEN`，列表只接受全局令牌。已有全局鉴权配置可继续使用。唯一 Bearer 缺失或错误返回 401，读取未启用返回 500，回调错误、归属列冲突或分页不完整返回 502。响应 `Cache-Control: no-store`。
 
 成功响应（字段键恒存在；空串/空白单元格归一为 `null`）：
 

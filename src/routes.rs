@@ -126,12 +126,47 @@ async fn guard(
     if auth_exempt(request.uri().path()) {
         return next.run(request).await;
     }
-    if request.uri().path().ends_with("/shipping-addresses")
-        && !state.cfg.shipping_simulator()
-        && state.cfg.shipping_customer_list_read_enabled()
-        && headers.get_all("authorization").iter().count() != 1
+    let is_list = request
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .is_some_and(|path| path.as_str() == "/v1/customers/{customer_id}/shipping-addresses");
+    let bearer = |value: &HeaderValue, token: &str| {
+        value
+            .to_str()
+            .ok()
+            .and_then(|raw| raw.strip_prefix("Bearer "))
+            == Some(token)
+    };
+    if is_list {
+        if let Some(token) = state
+            .cfg
+            .access_token
+            .as_deref()
+            .or(state.cfg.shipping_list_token.as_deref())
+        {
+            if request.method() != Method::GET
+                || headers.get_all("authorization").iter().count() != 1
+                || !headers
+                    .get("authorization")
+                    .is_some_and(|value| bearer(value, token))
+            {
+                return ApiError::unauthorized("客户地址列表需要唯一 Bearer 鉴权").into_response();
+            }
+            return next.run(request).await;
+        }
+    } else if state.cfg.access_token.is_none()
+        && state
+            .cfg
+            .shipping_list_token
+            .as_deref()
+            .is_some_and(|token| {
+                headers
+                    .get_all("authorization")
+                    .iter()
+                    .any(|value| bearer(value, token))
+            })
     {
-        return ApiError::unauthorized("客户地址列表需要唯一 Bearer 鉴权").into_response();
+        return ApiError::unauthorized("列表令牌仅限客户地址 GET").into_response();
     }
     if (request.uri().path().contains("/detail-submissions")
         || request.uri().path().contains("/completion-submissions"))
@@ -1889,7 +1924,13 @@ mod tests {
             assert!(
                 body["error"]["hint"]
                     .as_str()
-                    .is_some_and(|hint| hint.contains("模拟")),
+                    .is_some_and(
+                        |hint| hint.contains(if path.ends_with("shipping-addresses") {
+                            "ZB_SHIPPING_LIST_TOKEN_FILE"
+                        } else {
+                            "模拟"
+                        })
+                    ),
                 "{path}: {body}"
             );
         }
@@ -2018,17 +2059,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn list_only_token_preserves_legacy_access() {
+        let (upstream, _, saves, requests) = fake_shipping_upstream().await;
+        let mut cfg = Config::for_test(&upstream);
+        cfg.shipping_addresses_enabled = true;
+        cfg.shipping_list_token = Some("list-only".into());
+        let gateway = gateway_url_with_cfg(cfg).await;
+        let client = reqwest::Client::new();
+        let url = format!("{gateway}/v1/customers/7/shipping-addresses");
+        for request in [
+            client.get(&url),
+            client.head(&url).bearer_auth("list-only"),
+            client.get(&url).bearer_auth("wrong"),
+            client
+                .get(&url)
+                .bearer_auth("list-only")
+                .header("authorization", "Bearer list-only"),
+            client
+                .get(format!("{gateway}/v1/price-schemes"))
+                .bearer_auth("list-only"),
+        ] {
+            assert_eq!(request.send().await.unwrap().status(), 401);
+        }
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(
+            client
+                .get(format!("{gateway}/v1/price-schemes"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        assert_eq!(
+            client
+                .get(&url)
+                .bearer_auth("list-only")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        assert_eq!(saves.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
     async fn production_list_requires_auth_and_keeps_contract_disabled() {
         let (upstream, _, saves, requests) = fake_shipping_upstream().await;
         let mut cfg = Config::for_test(&upstream);
         cfg.shipping_addresses_enabled = true;
         cfg.access_token = Some("test-token".into());
+        cfg.shipping_list_token = Some("list-only".into());
         let gateway = gateway_url_with_cfg(cfg).await;
         let client = reqwest::Client::new();
         let url = format!("{gateway}/v1/customers/7/shipping-addresses");
         for request in [
             client.get(&url),
             client.get(&url).bearer_auth("wrong"),
+            client.get(&url).bearer_auth("list-only"),
             client
                 .get(&url)
                 .bearer_auth("test-token")
@@ -2127,7 +2216,13 @@ mod tests {
             assert!(
                 body["error"]["hint"]
                     .as_str()
-                    .is_some_and(|hint| hint.contains("模拟")),
+                    .is_some_and(
+                        |hint| hint.contains(if path.ends_with("shipping-addresses") {
+                            "ZB_SHIPPING_LIST_TOKEN_FILE"
+                        } else {
+                            "模拟"
+                        })
+                    ),
                 "{path}: {body}"
             );
         }
