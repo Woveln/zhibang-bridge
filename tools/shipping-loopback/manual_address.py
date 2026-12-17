@@ -121,6 +121,7 @@ def main():
                 for row in addresses:
                     row.append('88')
             if '--serve' in sys.argv:
+                runtime.state.omit_freight_unit = '--omit-4090' in sys.argv
                 stop = threading.Event()
                 for sig in (signal.SIGINT, signal.SIGTERM):
                     signal.signal(sig, lambda *_: stop.set())

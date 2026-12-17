@@ -253,6 +253,7 @@ class LoopbackState:
         }
         self.contracts = {}
         self.string_line_fixture = False
+        self.omit_freight_unit = False
         self.release_slow_save = threading.Event()
         self.next_ord = 49
         self.next_line_id = 65
@@ -792,6 +793,15 @@ class LoopbackHandler(BaseHTTPRequestHandler):
         remark = payload.get('Remark', '')
         try:
             items, total, sources = contract_items(payload['contractList'], capture)
+            if 'CompanyId' not in payload:
+                # Name-only creation models the initial detail before Web form edits.
+                defaults = {'4023': '', '4089': '', '4090': '', '4091': '0',
+                            '4092': '', '4093': '0', '4102': ''}
+                for item in items:
+                    for suffix, value in defaults.items():
+                        item['sysIcusIInheritIdIidI' + suffix] = value
+                    if self.state.omit_freight_unit:
+                        del item['sysIcusIInheritIdIidI4090']
             if capture and len(items) != len(sources):
                 raise ValueError()
             if not isinstance(remark, str) or number != payload['HTId'] or customer_name != payload['CompanyName']:
@@ -813,12 +823,16 @@ class LoopbackHandler(BaseHTTPRequestHandler):
                     dict(Id=item['Id'], source=source, value=item[FREIGHT])
                     for item, source in zip(items, sources)])
                 contract['creation_snapshot'] = json_bytes(data)
+        if 'CompanyId' not in payload:
+            self._send(200, '{"Code":200,"Msg":"保存成功","Data":null}'.encode('utf-8'),
+                       'application/json; charset=utf-8')
+            return
         self._send_json(
             200,
             {
                 "Code": 200,
-                "Msg": "Mock contract stored" if "CompanyId" in payload else "成功",
-                "Data": data if "CompanyId" in payload else None,
+                "Msg": "Mock contract stored",
+                "Data": data,
             },
         )
 

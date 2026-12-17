@@ -6,6 +6,7 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.request
 from decimal import Decimal
 
 from unittest.mock import patch
@@ -33,6 +34,16 @@ class DefaultRuntime(lb.LoopbackRuntime):
         raise RuntimeError('Gateway startup failed')
 
 
+def create_by_name(client, payload):
+    request = urllib.request.Request(
+        client.base_url + '/v1/openapi/sale/contract/add', data=lb.json_bytes(payload),
+        headers={'Authorization': 'Bearer ' + lb.BRIDGE_TOKEN, 'Content-Type': 'application/json'})
+    with urllib.request.urlopen(request, timeout=10) as response:
+        raw = response.read()
+        assert response.status == 200 and raw == '{"Code":200,"Msg":"保存成功","Data":null}'.encode('utf-8')
+        return response.status, json.loads(raw)
+
+
 def exercise(runtime):
     client = lb.Client(runtime.bridge_url)
     state = runtime.state
@@ -51,23 +62,35 @@ def exercise(runtime):
                     Discount=1, Concessions=0, InvoiceTypeName='模拟票据', productUnitName='件')
         for suffix in ('4089', '4090', '4092'):
             item[prefix + suffix] = ''
+        if index == 1:
+            for suffix in ('4023', '4089', '4090', '4091', '4092', '4093', '4102'):
+                item[prefix + suffix] = '9'
         payload = dict(HTId=number, Title='回环联调合同-' + number, CompanyName='样例客户',
                        contractList=json.dumps([item], ensure_ascii=False))
-        payload['CompanyId'] = 7
-        if index == 1:
+        if index == 0:
+            payload['CompanyId'] = 7
+            status, receipt = client.post('/v1/openapi/sale/contract/add', payload)
+            assert status == 200 and receipt['Code'] == 200, receipt
+            order = lb.lookup_contract_by_number(client, number, '样例客户')
+            lb.validate_binding(receipt['Data'], 'Ord', 'HTID', order, number, 7, '样例客户')
+        else:
             for invalid in (dict(CompanyName='样例'), dict(CompanyId=None), dict(CompanyId=8)):
                 status, error = client.post('/v1/openapi/sale/contract/add', {**payload, **invalid})
                 assert status == 200 and error['Code'] == 300
             with patch.dict(lb.CUSTOMER_NAMES, {8: '样例客户'}):
-                without_id = {k: v for k, v in payload.items() if k != 'CompanyId'}
-                status, error = client.post('/v1/openapi/sale/contract/add', without_id)
+                status, error = client.post('/v1/openapi/sale/contract/add', payload)
                 assert status == 200 and error['Code'] == 300
             assert state.counters['contract_add'] == index and len(state.contracts) == index + 1
             print('partial/null/mismatch/ambiguous rejected=4 created=0')
-        status, receipt = client.post('/v1/openapi/sale/contract/add', payload)
-        assert status == 200 and receipt['Code'] == 200, receipt
-        order = lb.lookup_contract_by_number(client, number, '样例客户')
-        lb.validate_binding(receipt['Data'], 'Ord', 'HTID', order, number, 7, '样例客户')
+            create_by_name(client, payload)
+            order = lb.lookup_contract_by_number(client, number, '样例客户')
+            # The isolated fixture independently identifies the newly created contract.
+            created, = [c for c in state.contracts.values() if c['number'] == number]
+            assert created['ord'] == order and created['customer_id'] == 7
+            filters = [dict(id='datatype', val='tel'), dict(id='ord', val=7)]
+            table = lb.contract_page(client, 'htbh', number, 1, filters)
+            row, = table['rows']
+            assert row[[col['id'] for col in table['cols']].index('ord')] == order
         path = f'/v1/contracts/{order}/shipping-address'
         status, current = client.get(path)
         assert status == 200 and current['shipping_address'] is None, current
@@ -81,7 +104,11 @@ def exercise(runtime):
         detail = '/v1/openapi/sales/contract/detail'
         status, initial = client.post(detail, dict(ord=order))
         assert status == 200 and initial['Code'] == 200
-        row_id = initial['Data']['contractlist'][0]['Id']
+        row = initial['Data']['contractlist'][0]
+        row_id = row['Id']
+        if index == 1:
+            assert [row[prefix + suffix] for suffix in ('4090', '4091', '4092', '4093')] == ['', '0', '', '0']
+            assert all(row[prefix + suffix] == '' for suffix in ('4023', '4089', '4102'))
         fields = {prefix + suffix: value for suffix, value in [
             ('4023', '模拟物流'), ('4089', '政策A'), ('4090', freight),
             ('4091', str(Decimal(freight) * 2)), ('4092', '0'), ('4093', '0')]}
@@ -116,8 +143,8 @@ def missing_receipt(runtime):
     payload = dict(HTId=number, Title='回环联调合同-' + number, CompanyName='样例客户',
                    contractList=json.dumps(lines))
     before = dict(state.counters)
-    status, body = client.post('/v1/openapi/sale/contract/add', payload)
-    assert status == 200 and body == dict(Code=200, Msg='成功', Data=None)
+    with patch.object(state, 'omit_freight_unit', True):
+        status, body = create_by_name(client, payload)
     event = dict(channel='openapi_add', source='final_response', redirected=False,
                  submissions=1, status=status, number=number, customer_id=7, body=body)
     assert evaluate(json.dumps(event)) == dict(reason='missing_direct_ord', ownership_verified=False,
@@ -141,6 +168,7 @@ def missing_receipt(runtime):
     assert status == 200 and detail['Code'] == 200
     lb.validate_binding(detail['Data'], 'ord', 'Htid', candidate, number, 7, '样例客户')
     rows = detail['Data']['contractlist']
+    assert all('sysIcusIInheritIdIidI4090' not in row for row in rows)
     assert len(rows) == 2 and original['A'] != original['B']
     assert {row['Intro']: row['Id'] for row in rows} == {'A': original['B'], 'B': original['A']}
     for key, delta in [('contract_add', 1), ('contract_lookup', 3), ('contract_detail', 1), ('contract_save', 0)]:
