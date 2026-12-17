@@ -61,7 +61,8 @@ def check(expected, success=False, contract=True, customers='7,8'):
     assert (result.returncode == 0) == success, result.stderr
     assert '示例' not in result.stderr + result.stdout
     if success:
-        assert json.loads(result.stdout) == dict(address_counts=[2, 0], contract_checked=contract, write_allowed=False)
+        assert json.loads(result.stdout) == dict(address_counts=[2, len(sample.get('second_rows', []))],
+                                                contract_checked=contract, write_allowed=False)
 
 
 with mock.LoopbackServer(('127.0.0.1', 0), Handler) as server:
@@ -82,6 +83,14 @@ with mock.LoopbackServer(('127.0.0.1', 0), Handler) as server:
     check([], customers='8,7')
     state.addresses[8] = [second]
     check(lists)
+    sample['second_rows'] = [sample['rows'][1]]
+    check([])
+    third = ['103', '丙', '003', '013', '示例丙', '023', '']
+    sample['second_rows'] = [dict(key='103', snapshot=dict(zip(keys, third[1:6])))]
+    check(lists)
+    state.addresses[8] = [third]
+    check(lists, True, False)
+    del sample['second_rows']
     state.addresses[8] = []
     for invalid in [[], [first, first], [first, ['102', '乙', '', '', '', '', '']],
                     [first, [*second[:5], '023', '']]]:

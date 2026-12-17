@@ -18,6 +18,8 @@ fn selection(customers: &str, contract: &str) -> Result<([u64; 2], u64)> {
 struct Sample {
     customers: [u64; 2],
     rows: [Expected; 2],
+    #[serde(default)]
+    second_rows: Vec<Expected>,
     contract: Option<u64>,
     selected: Option<String>,
 }
@@ -32,8 +34,9 @@ struct Expected {
 impl Sample {
     fn validate(&self, customers: [u64; 2]) -> Result<()> {
         ensure!(self.customers == customers, "样本客户或顺序不符");
-        ensure!(self.rows[0].key != self.rows[1].key, "样本主键重复");
-        for row in &self.rows {
+        let mut keys = HashSet::new();
+        for row in self.rows.iter().chain(&self.second_rows) {
+            ensure!(keys.insert(&row.key), "样本主键重复");
             let snapshot = &row.snapshot;
             ensure!(
                 row.key != "0"
@@ -99,19 +102,19 @@ pub(crate) async fn run(contract: bool) -> Result<()> {
         let rows = fetch_customer_address_rows(&upstream, customer)
             .await
             .map_err(|_| anyhow!("列表读取失败"))?;
-        if index == 0 {
-            ensure!(
-                rows.len() == 2
-                    && sample.rows.iter().all(|expected| {
-                        rows.iter().any(|row| {
-                            row.raw_id == expected.key && row.snapshot == expected.snapshot
-                        })
-                    }),
-                "首客列表与样本不符"
-            );
+        let expected: &[Expected] = if index == 0 {
+            &sample.rows
         } else {
-            ensure!(rows.is_empty(), "次客列表应为空");
-        }
+            &sample.second_rows
+        };
+        ensure!(
+            rows.len() == expected.len()
+                && expected.iter().all(|item| {
+                    rows.iter()
+                        .any(|row| row.raw_id == item.key && row.snapshot == item.snapshot)
+                }),
+            "客户列表与独立样本不符"
+        );
     }
     if let Some(expected) = selected {
         let context = fetch_contract_context(&upstream, &session, ord)
@@ -133,7 +136,7 @@ pub(crate) async fn run(contract: bool) -> Result<()> {
     }
     println!(
         "{}",
-        json!({"address_counts":[2,0],"contract_checked":contract,"write_allowed":false})
+        json!({"address_counts":[2,sample.second_rows.len()],"contract_checked":contract,"write_allowed":false})
     );
     Ok(())
 }
