@@ -1,4 +1,4 @@
-//! 仅隔离模拟器使用。本机共享目录中永久保留锁文件，避免删除后锁住不同 inode。
+//! 合同明细与地址写入共用的账本。永久保留锁文件，避免删除后锁住不同 inode。
 use super::*;
 use rand::RngCore;
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -62,7 +62,7 @@ impl Slot {
         {
             return Err(unavailable());
         }
-        // 模拟器中一个 origin 对应一个账套，切换登录身份不得切换锁。
+        // 同一账套的写入进程应使用相同 origin，切换登录身份时共用锁。
         let origin = url.origin().ascii_serialization();
         let key: [u8; 32] = Sha256::digest(format!("{origin}\n{ord}")).into();
         let dir = std::path::absolute(&cfg.state_dir)

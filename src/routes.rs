@@ -640,11 +640,8 @@ async fn contract_detail_fields(
             fields: row.fields,
         })
         .collect();
-    let _slot = state
-        .cfg
-        .shipping_simulator()
-        .then(|| shipping::journal::Slot::begin(&state.cfg, ord))
-        .transpose()?;
+    // 明细和地址均提交整单。关闭改址开关后仍需检查历史待核记录。
+    let _slot = shipping::journal::Slot::begin(&state.cfg, ord)?;
     let report = contracts::save_business_types(&state.upstream, session, ord, &updates)
         .await
         .map_err(ApiError::from)?;

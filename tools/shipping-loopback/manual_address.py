@@ -108,6 +108,25 @@ def verify(runtime, frozen):
     assert put(choose(current, first, True))[0] == 409 and state.save_count_for(48) == 3
     print('fill=1 replace=1 stale=0 timeout_apply=1 restart_replay=0')
 
+    path = f'/v1/contracts/{order}/shipping-address'
+    state.save_mode = 'timeout_apply'
+    assert put(choose(read(), first, True))[0] == 504
+    update = dict(business_type='正常', rows=[dict(row_id=after['contractlist'][0]['Id'],
+                  fields={'sysIcusIInheritIdIidI4090': '3.00'})])
+    for restart in (False, True):
+        if restart:
+            runtime.proc.terminate()
+            runtime.proc.wait(timeout=5)
+            runtime.env['ZB_SHIPPING_MANUAL_ENABLED'] = '0'
+            runtime.proc, runtime.health = DefaultRuntime.start_bridge(runtime, runtime.bridge_port)
+            assert not runtime.health['features']['shipping_addresses']['manual_write_enabled']
+        assert read()['shipping_address']['recipient'] == '张三'
+        before_counts = dict(state.counters)
+        status, result = client.post(f'/v1/contracts/{order}/detail-fields', update)
+        assert status == 409 and result['error']['code'] == 'state_conflict', result
+        assert state.counters == before_counts
+    print('pending_address detail_before_restart=409 detail_after_restart=409 upstream=0')
+
 
 def main():
     headers = [dict(h, cansave=h['dbname'] in columns) for h in lb.CONTRACT_ADDRESS_HEADERS]
