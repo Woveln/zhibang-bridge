@@ -1262,6 +1262,16 @@ def run_self_test(bridge_bin):
             assert_ok_status(status, body, 200, "超时后对账回读")
             assert_true(body["shipping_address"] is None, "未生效合同应保持空白", body)
 
+            step('未确认的保存跨请求阻止重写，空地址 GET 不能解锁')
+            before = dict(state.counters)
+            for address in (addr2, addr1):
+                status, body = client.put(
+                    '/v1/contracts/%s/shipping-address' % ord_timeout_fail, set_payload(7, address)
+                )
+                expect_error(status, body, 409, 'state_conflict', hint_contains=('对账',))
+            assert_true(before == state.counters and state.save_count_for(ord_timeout_fail) == 1,
+                        '待对账 PUT 不得产生出站请求')
+
             step("同进程同合同并发写：后到请求 409 state_conflict，零额外提交")
             ord_concurrent = create_and_receipt(client, state, "LOOP-CONCURRENT")
             with state.lock:

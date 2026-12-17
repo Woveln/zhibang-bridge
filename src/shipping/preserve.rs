@@ -107,7 +107,7 @@ impl<'a> Layout<'a> {
 
 // 只排除保存时间戳和唯一地址表的行。保留字段是否存在及 JSON 类型，
 // 不用表单字符串比较，避免将数值 0、字符串 "0" 等视为相同。
-pub(super) fn unchanged(before: &Value, after: &Value) -> bool {
+fn baseline(root: &Value) -> Result<Value> {
     fn clear_rows(node: &mut Value) -> usize {
         match node {
             Value::Object(obj) => {
@@ -124,16 +124,21 @@ pub(super) fn unchanged(before: &Value, after: &Value) -> bool {
             _ => 0,
         }
     }
-    let (mut left, mut right) = (before.clone(), after.clone());
-    for root in [&mut left, &mut right] {
-        if clear_rows(root) != 1 {
-            return false;
-        }
-        if let Some(obj) = root.as_object_mut() {
-            obj.remove("savetimestamp");
-        }
-    }
-    left == right
+    let mut page = root.clone();
+    ensure!(clear_rows(&mut page) == 1, "地址表不唯一");
+    page.as_object_mut()
+        .context("页面根节点损坏")?
+        .remove("savetimestamp");
+    Ok(page)
+}
+
+pub(super) fn unchanged(before: &Value, after: &Value) -> bool {
+    matches!((baseline(before), baseline(after)), (Ok(a), Ok(b)) if a == b)
+}
+
+pub(super) fn digest(context: &ContractContext, target: &ShippingSnapshot) -> Result<[u8; 32]> {
+    let bytes = serde_json::to_vec(&(context.customer_id, baseline(&context.page.root)?, target))?;
+    Ok(Sha256::digest(bytes).into())
 }
 
 pub(super) fn form(

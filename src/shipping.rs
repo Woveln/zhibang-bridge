@@ -1105,7 +1105,34 @@ fn cell_is_nonempty(value: Option<&Value>) -> bool {
 }
 
 fn parse_contract_address_info(root: &Value) -> Result<ContractAddressInfo> {
-    let grid = contracts::find_grid_by_id(root, ADDRESS_LIST_ID)
+    // 旧明细补写允许取第一张表。设址必须连同嵌套、残缺的同名节点一起检查。
+    fn visit<'a>(node: &'a Value, found: &mut Option<&'a Value>) -> Result<()> {
+        match node {
+            Value::Object(obj) => {
+                if node["id"]
+                    .as_str()
+                    .is_some_and(|id| id.trim().eq_ignore_ascii_case(ADDRESS_LIST_ID))
+                    && found.replace(node).is_some()
+                {
+                    bail!("合同收货地址表不唯一");
+                }
+                for child in obj.values() {
+                    visit(child, found)?;
+                }
+            }
+            Value::Array(items) => {
+                for child in items {
+                    visit(child, found)?;
+                }
+            }
+            _ => (),
+        }
+        Ok(())
+    }
+    let mut found = None;
+    visit(root, &mut found)?;
+    let grid = found
+        .and_then(|node| contracts::find_grid_by_id(node, ADDRESS_LIST_ID))
         .ok_or_else(|| anyhow!("合同页缺少收货地址表格 {ADDRESS_LIST_ID}，无法确认收货信息"))?;
     let columns = parse_contract_columns(grid.headers)?;
     let known = columns.known_indices();
@@ -1310,8 +1337,16 @@ pub async fn get_contract_shipping_address(
             "设置 ZB_SAVE_USER / ZB_SAVE_PASSWORD（账号需具备智邦「合同修改」权限）后重启网关",
         ));
     };
+    let pending = upstream.pending_shipping_write(ord);
     let context = fetch_contract_context(upstream, session, ord).await?;
     let shipping_address = snapshot_from_state(&context.address.state)?;
+    if let (Some(expected), Some(actual)) = (pending, &shipping_address) {
+        if target_matches_desired(&context.address, actual)
+            && preserve::digest(&context, actual).ok().as_ref() == Some(expected.as_ref())
+        {
+            upstream.reconcile_shipping_write(ord, &expected);
+        }
+    }
     tracing::info!(
         target: "shipping",
         ord,
@@ -1464,11 +1499,13 @@ fn target_matches_desired(info: &ContractAddressInfo, desired: &ShippingSnapshot
 struct ShippingWriteGuard<'a> {
     upstream: &'a Upstream,
     ord: u64,
+    // 在 POST 之前置位，直到完整确认才清空。取消 future 也会进入待对账状态。
+    pending: Option<[u8; 32]>,
 }
 
 impl Drop for ShippingWriteGuard<'_> {
     fn drop(&mut self) {
-        self.upstream.end_shipping_write(self.ord);
+        self.upstream.end_shipping_write(self.ord, self.pending);
     }
 }
 
@@ -1532,11 +1569,15 @@ pub async fn set_contract_shipping_address(
     if !upstream.try_begin_shipping_write(ord) {
         return Err(conflict(
             "state_conflict",
-            "同一合同已有收货地址写入正在执行，拒绝并发重复写入",
+            "同一合同已有收货地址写入正在执行或待对账，拒绝重复写入",
         )
-        .with_hint("等待进行中的请求结束并 GET 对账后再决定；不要并发重试"));
+        .with_hint("等待写入结束后仅 GET 对账；地址和整单均确认才解除，禁止自动重发"));
     }
-    let _write_guard = ShippingWriteGuard { upstream, ord };
+    let mut write_guard = ShippingWriteGuard {
+        upstream,
+        ord,
+        pending: None,
+    };
     let customer_id = request.customer_id;
     let address_id = request.address_id.trim();
     let expected_version = request.expected_address_version.trim();
@@ -1667,6 +1708,10 @@ pub async fn set_contract_shipping_address(
         .await
         .map_err(|err| ApiError::upstream(format!("获取合同写入会话失败，未提交：{err:#}")))?;
 
+    write_guard.pending = Some(
+        preserve::digest(&second_page, &desired)
+            .map_err(|_| upstream_err("无法记录整单核对依据，未提交"))?,
+    );
     // 写请求只发送一次；响应异常/登录页也不能自动重发，只能回读对账。
     let response = upstream
         .web_post_form_once_with(session, &path, &form)
@@ -1685,6 +1730,7 @@ pub async fn set_contract_shipping_address(
                     readback_confirmed = true,
                     "合同收货地址提交后回读确认"
                 );
+                write_guard.pending = None;
                 return reply_from_context(ord, &context);
             }
             match outcome {
@@ -1726,6 +1772,7 @@ pub async fn set_contract_shipping_address(
                     readback_confirmed = true,
                     "提交异常后回读确认目标快照"
                 );
+                write_guard.pending = None;
                 return reply_from_context(ord, &context);
             }
             if timeout {
@@ -1741,9 +1788,6 @@ pub async fn set_contract_shipping_address(
             }
         }
     };
-    if submit_result.is_ok() {
-        return submit_result;
-    }
     tracing::warn!(
         target: "shipping",
         ord,
@@ -2553,6 +2597,9 @@ mod tests {
         for (path, value) in [
             ("/groups/0/fields/1/value", json!("待审批")),
             ("/groups/0/fields/5/value", json!("0")),
+            ("/groups/0/fields/5/value", json!(false)),
+            ("/groups/0/fields/5", json!({"dbname":"FkDays"})),
+            ("/layers/0/children/1/rows/0/2", Value::Null),
             ("/groups/0/fields/6/value", json!("<p>样例</p>")),
             ("/layers/0/children/1/rows/0/2", json!("0")),
             ("/layers/0/children/1/rows/0/3", json!(0)),
@@ -2562,15 +2609,172 @@ mod tests {
         ] {
             let mut after = before.clone();
             *after.pointer_mut(path).unwrap() = value;
-            let (result, shared) = run_set(
-                MockState::new(vec![before.clone(), before.clone(), after]),
+            let state = MockState::new(vec![before.clone(), before.clone(), after]);
+            assert_pending_blocks_replays(state, 502, "readback_mismatch").await;
+        }
+    }
+
+    async fn assert_pending_blocks_replays(state: MockState, status: u16, code: &str) {
+        let (base, shared) = shipping_mock(state).await;
+        let (cfg, session, upstream) = mock_runtime(&base);
+        let put =
+            |request| set_contract_shipping_address(&cfg, &upstream, Some(&session), 48, request);
+        let request = request_for(7, "row-2", &sample_snapshot_other());
+        expect_error(put(request.clone()).await, status, code);
+        assert_eq!(shared.lock().unwrap().requests.len(), 10);
+        expect_error(put(request.clone()).await, 409, "state_conflict");
+        assert_eq!(shared.lock().unwrap().requests.len(), 10);
+        let read = get_contract_shipping_address(&cfg, &upstream, Some(&session), 48).await;
+        if read.is_err() {
+            expect_error(read, 502, "upstream_error");
+        }
+        expect_error(put(request).await, 409, "state_conflict");
+        expect_error(
+            put(request_for(7, "row-1", &sample_snapshot())).await,
+            409,
+            "state_conflict",
+        );
+        let state = shared.lock().unwrap();
+        assert_eq!((state.requests.len(), state.save_count), (11, 1));
+    }
+
+    #[tokio::test]
+    async fn timeout_and_cancellation_do_not_reopen_the_write_slot() {
+        for apply in [true, false] {
+            let mut after = empty_contract_root();
+            if apply {
+                after["groups"][0]["fields"][1]["value"] = json!("待审批");
+            }
+            let mut state =
+                MockState::new(vec![empty_contract_root(), empty_contract_root(), after]);
+            state.save.delay_ms = 400;
+            state.save.apply = apply;
+            assert_pending_blocks_replays(state, 504, "upstream_timeout").await;
+        }
+        let (_, _, upstream) = mock_runtime("http://127.0.0.1:1");
+        assert!(upstream.try_begin_shipping_write(48));
+        drop(ShippingWriteGuard {
+            upstream: &upstream,
+            ord: 48,
+            pending: Some([1; 32]),
+        });
+        let first = upstream.pending_shipping_write(48).unwrap();
+        assert!(!upstream.try_begin_shipping_write(48));
+        upstream.reconcile_shipping_write(48, &first);
+        assert!(upstream.try_begin_shipping_write(48));
+        upstream.end_shipping_write(48, Some([1; 32]));
+        upstream.reconcile_shipping_write(48, &first);
+        assert!(!upstream.try_begin_shipping_write(48));
+        assert!(upstream.try_begin_shipping_write(49));
+    }
+
+    #[tokio::test]
+    async fn only_a_later_complete_read_can_confirm_a_pending_write() {
+        let mut changed = empty_contract_root();
+        changed["groups"][0]["fields"][2]["value"] = json!("意外变化");
+        let mut restored = empty_contract_root();
+        restored["savetimestamp"] = json!("TS2");
+        let (base, shared) = shipping_mock(MockState::new(vec![
+            empty_contract_root(),
+            empty_contract_root(),
+            changed,
+            restored,
+        ]))
+        .await;
+        let (cfg, session, upstream) = mock_runtime(&base);
+        let put = || {
+            set_contract_shipping_address(
+                &cfg,
+                &upstream,
+                Some(&session),
                 48,
                 request_for(7, "row-2", &sample_snapshot_other()),
             )
-            .await;
-            expect_error(result, 502, "readback_mismatch");
-            assert_eq!(shared.lock().unwrap().save_count, 1);
+        };
+        expect_error(put().await, 502, "readback_mismatch");
+        expect_error(put().await, 409, "state_conflict");
+        get_contract_shipping_address(&cfg, &upstream, Some(&session), 48)
+            .await
+            .unwrap();
+        put().await.unwrap();
+        put().await.unwrap();
+        let state = shared.lock().unwrap();
+        assert_eq!((state.requests.len(), state.save_count), (17, 1));
+    }
+
+    #[tokio::test]
+    async fn duplicate_address_grid_is_rejected_on_every_read() {
+        let filled = contract_root(
+            vec![cells_for(&sample_snapshot_other(), "")],
+            "未审核",
+            "modify",
+            7,
+        );
+        let mut duplicate = filled.clone();
+        let other = contract_root(
+            vec![cells_for(&sample_snapshot(), "人工")],
+            "未审核",
+            "modify",
+            7,
+        );
+        duplicate["layers"][0]["children"]
+            .as_array_mut()
+            .unwrap()
+            .push(other["layers"][0]["children"][0].clone());
+        for second in [
+            json!({"id":"addresslist"}),
+            json!({"id":"AddressList","headers":[],"rows":[]}),
+        ] {
+            let mut malformed = filled.clone();
+            malformed["extra"] = second;
+            assert!(parse_contract_address_info(&malformed).is_err());
         }
+        let (base, shared) = shipping_mock(MockState::new(vec![duplicate.clone()])).await;
+        let (cfg, session, upstream) = mock_runtime(&base);
+        expect_error(
+            get_contract_shipping_address(&cfg, &upstream, Some(&session), 48).await,
+            502,
+            "upstream_error",
+        );
+        for _ in 0..2 {
+            expect_error(
+                set_contract_shipping_address(
+                    &cfg,
+                    &upstream,
+                    Some(&session),
+                    48,
+                    request_for(7, "row-2", &sample_snapshot_other()),
+                )
+                .await,
+                502,
+                "upstream_error",
+            );
+        }
+        {
+            let state = shared.lock().unwrap();
+            assert_eq!((state.requests.len(), state.save_count), (9, 0));
+        }
+        let (result, shared) = run_set(
+            MockState::new(vec![empty_contract_root(), duplicate.clone()]),
+            48,
+            request_for(7, "row-2", &sample_snapshot_other()),
+        )
+        .await;
+        expect_error(result, 502, "upstream_error");
+        {
+            let state = shared.lock().unwrap();
+            assert_eq!((state.requests.len(), state.save_count), (6, 0));
+        }
+        assert_pending_blocks_replays(
+            MockState::new(vec![
+                empty_contract_root(),
+                empty_contract_root(),
+                duplicate,
+            ]),
+            502,
+            "readback_mismatch",
+        )
+        .await;
     }
 
     #[tokio::test]
