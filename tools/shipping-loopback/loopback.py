@@ -356,7 +356,19 @@ class LoopbackHandler(BaseHTTPRequestHandler):
         elif path == API_LOGIN_PATH:
             with self.state.lock:
                 self.state.counters["api_login"] += 1
-            self._send_json(200, {"header": {"session": "loopback-api-session"}})
+            # 合成客户端使用随机非空测试口令，仅验证协议形态。
+            try:
+                data = json.loads(body)['datas']
+                fields = {entry['id']: entry['val'] for entry in data}
+                valid = (len(fields) == len(data) == 3 and all(
+                    isinstance(fields[k], str) and fields[k].startswith('txt:') and fields[k][4:].strip()
+                    for k in ('user', 'password', 'serialnum')
+                ) and fields['user'] in ('txt:loopback-api', 'txt:review117')
+                    and len(fields['serialnum'][4:]) == 16)
+            except (ValueError, TypeError, KeyError):
+                valid = False
+            header = {'status': 0, 'session': 'loopback-api-session'} if valid else {'status': 1, 'message': 'invalid mock login'}
+            self._send_json(200, {'header': header})
         elif path == LOGISTICS and query.get('jax') == ['zb']:
             columns = ['id', 'sort1', 'creditCode', 'gate1', 'isStop', 'Stoptxt']
             self._send_json(200, {'headers': [{'dbname': k, 'title': k} for k in columns],
@@ -919,7 +931,8 @@ def lookup_contract_by_number(client, number, customer_name):
     row = dict(zip(columns, rows[0]))
     assert_true(row.get('htbh') == number and row.get('company') == customer_name
                 and type(row.get('Id')) is int and row['Id'] > 0, '合同列表绑定失败')
-    assert_true(row.get('ord') == row['Id'] and row.get('CompanyName') == customer_name, '合同兼容列不一致')
+    assert_true(('ord' not in row or (type(row['ord']) is int and row['ord'] == row['Id']))
+                and row.get('CompanyName') == customer_name, '合同兼容列不一致')
     return row['Id']
 
 
@@ -1001,6 +1014,15 @@ def run_self_test(bridge_bin):
             assert_true(features.get("read_enabled") is True, "读取能力未开启", features)
             assert_true(features.get("write_enabled") is True, "写入能力未开启", features)
 
+            step('合成员工登录响应与失败语义')
+            for user, password, success in [('review117', 'mock', True), ('review117', '', False), ('unknown', 'mock', False)]:
+                payload = {'datas': [{'id': k, 'val': 'txt:' + v} for k, v in
+                                     [('user', user), ('password', password), ('serialnum', '0123456789abcdef')]]}
+                status, doc = client.post(API_LOGIN_PATH, payload)
+                header = doc['header']
+                assert_true(status == 200 and type(header['status']) is int and
+                            header['status'] == (0 if success else 1) and
+                            bool(header.get('session')) == success, '合成登录响应不符')
             step('合成客户和商品档案按客户过滤，单位价格隔离')
             status, page = client.get('/v1/raw?path=/SYSA/product/content.asp%3Ford%3D1')
             assert_true(status == 200 and '采购主单位' in page and '0.1 箱' in page, '单位明细缺失')
@@ -1064,6 +1086,10 @@ def run_self_test(bridge_bin):
             class CorruptReceipt:
                 def post(self, path, payload):
                     status, doc = client.post(path, payload)
+                    if path.endswith('billlist.asp') and fault == 'float_alias':
+                        table = doc['body']['source']['table']
+                        col = [c['id'] for c in table['cols']].index('ord')
+                        table['rows'][0][col] = float(table['rows'][0][col])
                     if path.endswith('billlist.asp') and fault == 'total':
                         doc['body']['source']['table']['page']['recordcount'] = 51
                     if path.endswith('billlist.asp') and fault == 'pagecount':
@@ -1071,6 +1097,14 @@ def run_self_test(bridge_bin):
                     if path.endswith('/detail') and fault == 'ord':
                         doc['Data']['ord'] = 48
                     return status, doc
+
+            fault = 'float_alias'
+            try:
+                lookup_contract_by_number(CorruptReceipt(), 'LOOP-PRIMARY', CUSTOMER_NAMES[7])
+            except AssertionError as exc:
+                assert_true(str(exc) == '合同兼容列不一致', '拒绝原因错误', exc)
+            else:
+                raise AssertionError('兼容列 ord=49.0 不应匹配 Id=49')
 
             for fault in ['ord', 'total', 'pagecount']:
                 before = dict(state.counters)
