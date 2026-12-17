@@ -166,7 +166,7 @@ pub(crate) fn parse(bytes: &[u8], ord: u64, request: &Request) -> Result<Value> 
         number == request.expected_number
             && data
                 .iter()
-                .filter(|(k, _)| k.eq_ignore_ascii_case("Htid"))
+                .filter(|(k, _)| k.trim().eq_ignore_ascii_case("Htid"))
                 .all(|(_, v)| v == number),
         "合同编号不一致"
     );
@@ -228,9 +228,23 @@ pub(crate) fn parse(bytes: &[u8], ord: u64, request: &Request) -> Result<Value> 
     let day_aliases: BTreeMap<_, _> = data
         .iter()
         .filter(|(key, _)| *key != "FkDays" && key.trim().eq_ignore_ascii_case("FkDays"))
-        .map(|(k, v)| (k, kind(Some(v))))
+        .map(|(key, value)| (key.clone(), kind(Some(value))))
         .collect();
-    // 仅移除地址数组。审批轨迹、空值、额外字段和所有行顺序都参与核对。
+    if let Some(mirror) = data.remove("address") {
+        let field = |key: &str| shipping[key].as_str().unwrap_or("");
+        ensure!(
+            mirror
+                == json!({"receiver":field("recipient"),"mobile":field("mobile"),"phone":field("phone"),"AllAddress":field("address"),"zip":field("postal_code")}),
+            "派生地址镜像不一致"
+        );
+    }
+    let version = data.remove("contract_version");
+    ensure!(
+        version
+            .as_ref()
+            .is_none_or(|value| value.as_str().is_some_and(|text| !text.trim().is_empty())),
+        "版本异常"
+    );
     let digest = format!("bill1_{}", hash_b64(&serde_json::to_vec(&(ord, &data))?));
     let same = request
         .expected_non_address_digest
@@ -240,6 +254,7 @@ pub(crate) fn parse(bytes: &[u8], ord: u64, request: &Request) -> Result<Value> 
         "ok": true,
         "write_allowed": false,
         "requested_ord": ord,
+        "contract_version":version,
         "reported_ord": reported_ord,
         "reported_customer_id": customer,
         "number": request.expected_number,

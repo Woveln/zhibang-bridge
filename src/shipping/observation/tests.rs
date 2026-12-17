@@ -136,6 +136,8 @@ fn address_alone_cannot_reconcile_bill_changes() {
 fn reject_ambiguous_or_incomplete_details() {
     for (k, v) in [
         ("HTId", json!("other")),
+        ("Htid ", json!("other")),
+        ("address", json!({"receiver":"other"})),
         ("ord", json!(49)),
         ("CompanyId", json!(false)),
         ("SpStatus", json!(null)),

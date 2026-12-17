@@ -1577,7 +1577,12 @@ def run_self_test(bridge_bin):
             frozen = client.versions[target]
             initial = client.get(path)[1]
             assert initial['contract_version'] == frozen and initial['shipping_address'] is None
+            observation = f'/v1/contracts/{target}/shipping-observation'
+            request = {'expected_number': 'LOOP-SAME'}
+            request['expected_non_address_digest'] = client.post(observation, request)[1]['non_address_digest']
             saved = assert_ok_status(*client.put(path, set_payload(7, addr2)), 200, '条件保存')
+            report = client.post(observation, request)[1]
+            assert report['non_address_matches'] and report['contract_version'] == saved['contract_version']
             detail = client.post('/v1/openapi/sales/contract/detail', {'ord': target})[1]['Data']
             assert frozen != saved['contract_version'] == detail['contract_version'] == client.get(path)[1]['contract_version']
             assert detail['SpStatus'] == '无需审批' and detail['CurSp'] == ''

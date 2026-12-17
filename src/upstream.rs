@@ -249,10 +249,12 @@ impl Upstream {
         }
 
         let mut last_error = None;
-        let read = method == Method::GET || method == Method::HEAD;
+        let read = method == Method::GET
+            || method == Method::HEAD
+            || (method == Method::POST && path_and_query == "/webapi/v3/sales/contract/detail");
         let attempts = if read && caller_token.is_none() { 2 } else { 1 };
         let single_send;
-        let client = if read {
+        let client = if method == Method::GET || method == Method::HEAD {
             &self.http
         } else {
             let builder = reqwest::Client::builder()
@@ -299,10 +301,12 @@ impl Upstream {
             let bytes = response.bytes().await.context("读取智邦响应失败")?;
             let upstream_ms = started.elapsed().as_millis() as u64;
 
-            if read && token_rejected(&bytes) && caller_token.is_none() {
+            if caller_token.is_none() && explicit_token_rejection(&bytes) {
                 self.invalidate_token(&token).await;
-                last_error = Some(anyhow!("智邦拒绝 OpenAPI token，已尝试重新登录"));
-                continue;
+                if read {
+                    last_error = Some(anyhow!("智邦拒绝 OpenAPI token，已尝试重新登录"));
+                    continue;
+                }
             }
 
             let result = ForwardResponse {
@@ -550,6 +554,23 @@ fn session_rejected(body: &[u8]) -> bool {
         || text.contains("\"Code\":400") && text.contains("登录")
 }
 
+fn explicit_token_rejection(body: &[u8]) -> bool {
+    let Ok(reply) = serde_json::from_slice::<Value>(body) else {
+        return false;
+    };
+    matches!(reply["Code"].as_u64(), Some(400 | 401))
+        && matches!(
+            reply["Msg"].as_str().map(str::trim),
+            Some(
+                "token expired"
+                    | "token失效"
+                    | "token无效"
+                    | "系统已升级，会话凭证版本过低"
+                    | SESSION_VERSION_REJECTED
+            )
+        )
+}
+
 fn token_rejected(body: &[u8]) -> bool {
     let text = String::from_utf8_lossy(body);
     text.contains("token无效")
@@ -649,6 +670,45 @@ mod tests {
             text.contains("ZB_API_USER"),
             "错误文案应提示缺失变量：{text}"
         );
+    }
+
+    #[tokio::test]
+    async fn detail_refreshes_once_and_reuses_fresh_identity() {
+        use axum::{routing::post, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let logins = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let auth = logins.clone();
+        let sent = calls.clone();
+        let path = "/webapi/v3/sales/contract/detail";
+        let app=Router::new().route("/webapi/v3/ov1/login",post(move || async move {
+            axum::Json(serde_json::json!({"header":{"session":format!("fixture{}",auth.fetch_add(1,Ordering::SeqCst))}}))
+        })).route(path,post(move |headers:axum::http::HeaderMap| async move {
+            sent.fetch_add(1,Ordering::SeqCst);
+            if headers["zbapi-token"]=="fixture1" {r#"{"Code":200,"Msg":"token expired"}"#} else {r#"{"Code":400,"Msg":"token expired"}"#}
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = Config::for_test(&format!("http://{}", listener.local_addr().unwrap()));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        config.api_user = Some("fixture".into());
+        config.api_password = Some("fixture".into());
+        let cfg = Arc::new(config);
+        let http = reqwest::Client::new();
+        let session = Arc::new(SessionManager::new(cfg.clone(), http.clone()));
+        let upstream = Upstream::new(cfg, http, session);
+        for caller in [None, Some("caller".to_owned()), None, None] {
+            let expected = if caller.is_some() { 400 } else { 200 };
+            let result = upstream
+                .openapi(Method::POST, path, None, None, caller)
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&result.body).unwrap()["Code"],
+                expected
+            );
+        }
+        assert_eq!(logins.load(Ordering::SeqCst), 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
     }
 
     #[tokio::test]

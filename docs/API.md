@@ -507,7 +507,7 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
 | `ownership_verified`、`write_allowed` | 恒为 `false`，此接口不能证明本次创建归属，不能授权写入 |
 | `shipping_address` | `[]` 返回 `null`。唯一非空对象行返回字符串 `source_key/area_key/recipient/mobile/phone/address/postal_code/delivery_remark`，保留原值及前导零。来源行键不是 PUT 的 `sa_` 标识 |
 | `approval_status`、`current_approver` | `SpStatus` 和 `CurSp`。待审批必须有审批人，客户端停止后续写入，不自动审批 |
-| `non_address_digest`、`non_address_matches` | `bill1_` 加 SHA-256 的无填充 URL 安全 Base64。比较请求 `ord` 和去掉 `addresslist` 的完整 `Data` JSON，覆盖审批、表头、全部明细、类型、缺键及行顺序。无基线返回 `null`，差异返回 `false` 并要求停止；相同只证明可见内容一致，不能排除两次都缺少字段 |
+| `non_address_digest`、`non_address_matches` | `bill1_` 加 SHA-256 的无填充 URL 安全 Base64。比较请求 `ord` 和 `Data` JSON，排除 `addresslist`、逐项匹配的五项派生镜像 `address` 和单独返回的 `contract_version`。镜像不符返回 502。覆盖审批、表头、全部明细、类型、缺键及行顺序。无基线返回 `null`，差异返回 `false` 并要求停止 |
 | `field_types` | `FkDays` 与 `day_aliases`，`lines` 按原行序返回 `logistics_company` 和 `fields`。每行检查 `sysIcusIInheritIdIidI` 加 `4023/4091/4093/4103/4955/4962`。`exact` 区分 `missing/null/empty_string/blank_string/string_zero/integer_zero/string/number/boolean/object/array`。`other_suffix_keys` 仅列同后缀候选及类型，不等同原字段。物流仅从原键字符串取值 |
 
 编号不符、缺失地址数组、多行、主键异常、地址字段缺少或类型异常、上游拒绝均返回 `502 upstream_error`。调用方必须核对每行物流、地址主键、五项和备注。必核字段缺失或存在歧义时应停止并取得可信等效来源。五项匹配不能覆盖其他差异。
@@ -873,7 +873,7 @@ curl -s -X POST localhost:8099/v1/openapi/sales/contract/detail \
 - 请求头里已带 `ZBAPI-Token` 时按调用方身份转发（见 1.5），不会覆盖；
 - 调用方没带 token 时用网关账号；若网关也没配 `ZB_API_USER`/`ZB_API_PASSWORD`，直接返回
   `500 config_error`（带可操作 `hint`），不会拿空账号去请求智邦；
-- 仅未带 token 的 GET/HEAD 在 token 失效时自动重新登录并重试一次。其他方法（包括合同新增 POST）单次发送，不跟随跳转，不因响应正文包含过期提示而重发。
+- 网关身份 GET/HEAD 和已知只读 `POST /webapi/v3/sales/contract/detail` 收到明确失效信封（Code 400/401 和匹配的 Msg）时重新登录并重试一次。写入只清理对应失效缓存，合同新增单次发送，不跟随跳转。业务文本不触发重登。
 - GET 且路径命中 `ZB_FORWARD_CACHE_PATHS` 时走 TTL 缓存，带 `x-bridge-cache`。
 
 **兼容别名**：`ANY /webapi/v3/{path}` 与上面完全等价。把主系统的 `ZHIBANG_URL` 指向网关后，
