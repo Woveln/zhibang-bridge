@@ -287,6 +287,8 @@ INFO http:    转发完成 method=POST path=/sysa/mobilephone/... status=200 ups
 
 `cargo build --offline --locked --features shipping-readonly` 构建一次性工具。`--shipping-readonly` 默认只查列表，使用 `ZB_BASE_URL`、保存身份 `ZB_SAVE_USER` 和 `ZB_SAVE_PASSWORD`，`ZB_SAMPLE_CUSTOMERS` 为两个不同正整数，按首客、空客顺序逗号分隔。通过标准输入管道提供独立核准的 JSON 样本，禁止从本次响应生成期望值。`customers` 为同序两个数字，`rows` 为两个对象，每项包含字符串 `key` 和 `snapshot`，后者的 `recipient/mobile/phone/address/postal_code` 均为非空字符串。首客逐键比对五项，次客必须为空。详情阶段另需样本数字 `contract` 和字符串 `selected`，分别等于 `ZB_SAMPLE_CONTRACT` 指定的合同及选中行键。
 
-仅加 `--contract-loopback` 且上游为回环地址时，列表通过后才 GET 一次合同详情，核实返回主键、首客和选中行。锁与释放未证，禁止用于现场。无副作用验证使用 `python3 -B tools/shipping-loopback/readonly.py target/debug/zhibang-bridge`，只访问合成回环并核对登录两次请求、两个列表各 GET/POST、详情零或一次、零保存。现场锁语义须由管理员依据厂商资料和已有审计中正常查看前后锁状态、超时与释放记录确认，不主动打开现场页面验证。
+仅加 `--contract-loopback` 且上游为回环地址时，列表通过后才读取合同详情，核实返回主键、首客和选中行。锁与释放未证，禁止用于现场。无副作用验证使用 `python3 -B tools/shipping-loopback/readonly.py target/debug/zhibang-bridge`，只访问合成回环。
+
+冷启动单页正常共 6 次请求（登录两步、两客各 GET 壳和 POST 列表回调），含回环详情共 7 次。每个只读请求遇登录失效最多重登并重试一次。首客回调一次 401 后恢复，增加两步重登和一次回调，共 9 次。该回调连续两次 401 则第 7 次后失败，次客及详情均不访问。以上场景保存均为零。分页、其他请求失效或登录失败会改变总数，不能把 6 当作硬上限。
 
 不监听、不启动同步。新建内存会话，不读写既有会话、镜像或状态目录，不落盘样本。仅输出行数、布尔值或固定错误。配置的凭据文件只读，勿将样本放进命令行或日志。

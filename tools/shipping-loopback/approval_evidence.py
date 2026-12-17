@@ -33,8 +33,11 @@ def check(evidence):
     for page in evidence['observations']:
         if not binding_matches(before, page):
             return result('identity_conflict')
-        if page['SpStatus'] not in ('未审核', '无需审批') or page['addresslist'] != []:
+        if (page['SpStatus'] not in ('未审核', '无需审批') or page['addresslist'] != []
+                or page.get('CurSp') != ''):
             return result('state_conflict')
+        if page.get('approver_id', approver) != approver or not positive(page.get('approver_id', approver)):
+            return result('approver_conflict')
         lines = page['contractlist']
         if not isinstance(lines, list) or not lines:
             return result('missing_lines')
@@ -88,13 +91,16 @@ def self_test():
     option = {'value': '32', 'label': '模拟人员', 'disabled': False}
     stage = {'node_id': 71, 'mode': '单审', 'control': 'newApprovers_0',
              'options': [{'value': '', 'label': ' '}, option]}
-    page = {**target, 'SpStatus': '无需审批', 'stages': [stage], 'addresslist': [],
+    page = {**target, 'SpStatus': '无需审批', 'CurSp': '', 'stages': [stage], 'addresslist': [],
             'contractlist': [{'Id': 1, 'sysIcusIInheritIdIidI4023': '模拟物流'}]}
     for changes, reason in [
         ({}, 'candidate_observed_only'),
         ({'operator_id': 32}, 'identity_conflict'),
         ({'customer_id': 8}, 'identity_conflict'),
         ({'SpStatus': '待审批'}, 'state_conflict'),
+        ({'CurSp': '已有审批人'}, 'state_conflict'),
+        ({'CurSp': None}, 'state_conflict'),
+        ({'approver_id': 33}, 'approver_conflict'),
         ({'contractlist': page['contractlist'] + [{'Id': 2}]}, 'missing_logistics'),
         ({'stages': [stage, stage]}, 'ambiguous_stage'),
         ({'stages': [{**stage, 'options': [option, option]}]}, 'invalid_options'),

@@ -9,6 +9,13 @@ import loopback as mock
 
 
 class Handler(mock.LoopbackHandler):
+    def _handle_address_list_ajax(self, query, body):
+        if self.server.rejections:
+            self.server.rejections -= 1
+            self._send(401)
+            return
+        super()._handle_address_list_ajax(query, body)
+
     def parse_request(self):
         if not super().parse_request():
             return False
@@ -59,6 +66,7 @@ def check(expected, success=False, contract=True, customers='7,8'):
 
 with mock.LoopbackServer(('127.0.0.1', 0), Handler) as server:
     state = server.loopback_state = mock.LoopbackState()
+    server.rejections = 0
     threading.Thread(target=server.serve_forever, daemon=True).start()
     first = ['101', '甲', '001', '011', '示例甲', '021', '']
     second = ['102', '乙', '002', '012', '示例乙', '022', '']
@@ -66,6 +74,10 @@ with mock.LoopbackServer(('127.0.0.1', 0), Handler) as server:
     bill = state.contracts[48]
     bill['address_rows'] = [[*second, '0']]
     check(lists, True, False)
+    server.rejections = 1
+    check(lists[:4] + login + lists[3:], True, False)
+    server.rejections = 2
+    check(lists[:4] + login + lists[3:4], False, False)
     check(detail, True)
     check([], customers='8,7')
     state.addresses[8] = [second]
@@ -88,4 +100,4 @@ with mock.LoopbackServer(('127.0.0.1', 0), Handler) as server:
     bill['address_rows'] = [['102', '乙', '', '', '', '', '', '0']]
     check(detail)
     server.shutdown()
-    print('OK lists=6 detail=7 save=0')
+    print('OK lists=6 detail=7 first_callback_401=9 repeated_401_stop=7 save=0')
