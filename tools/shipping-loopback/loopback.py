@@ -41,6 +41,40 @@ CONTRACT_ADD_PATH = "/webapi/v3/sale/contract/add"
 CONTRACT_DETAIL_API_PATH = "/webapi/v3/sales/contract/detail"
 CONTRACT_LIST_MOBILE_PATH = "/sysa/mobilephone/salesmanage/contract/billlist.asp"
 API_LOGIN_PATH = "/webapi/v3/ov1/login"
+LOGISTICS = '/SYSN/view/store/sent/ExpressCompany.ashx'
+CUSTOMERS = '/sysa/mobilephone/salesmanage/custom/list.asp'
+PRODUCTS = '/sysa/mobilephone/salesmanage/product/billlist.asp'
+CUSTOMER_NAMES = {7: '样例客户', 8: '样例客户B'}
+
+
+def catalog_table(path, payload):
+    filters = {item['id']: item['val'] for item in payload['datas']}
+    size, index = int(filters.get('pagesize', 50)), int(filters.get('pageindex', 1))
+    if size <= 0 or index <= 0:
+        raise ValueError('bad pagination')
+    query = str(filters.get('searchKey', '')).strip().casefold()
+    if path == CUSTOMERS:
+        columns = ['customer_id', 'customer_name', 'customer_code', 'customer_category', 'address']
+        wanted = str(filters.get('telord', ''))
+        rows = [[cid, name, 'C00%d' % cid, '模拟客户', '档案地址%d' % cid]
+                for cid, name in CUSTOMER_NAMES.items() if wanted in ('', str(cid))]
+    else:
+        columns = ['product_id', 'product_code', 'product_name', 'product_model', 'unit', 'price',
+                   'minimum_quantity', 'quantity_multiple', 'stock', 'auxiliary_unit', 'freight',
+                   'archive_unit_id', 'archive_units', 'archive_unit_prices', 'ord', 'unitjb', 'units', 'unitPrices']
+        company = str(filters.get('company', ''))
+        ids = str(filters.get('ords', '')).split(',')
+        rows = []
+        price = {'7': 90, '8': 100, '': 110}.get(company)
+        if price and (ids == [''] or '1' in ids):
+            rows.append([1, 'P001', '模拟商品1', 'M1', '箱', price, 1, 1, 120, '件', 0,
+                         107, json.dumps({107: '箱', 106: '件'}), json.dumps({107: price, 106: price // 10}),
+                         1, 7, json.dumps({7: '箱', 6: '件'}), json.dumps({7: price, 6: price // 10})])
+    rows = [row for row in rows if any(query in str(v).casefold() for v in row[:3])]
+    start = (index - 1) * size
+    table = {'cols': [{'id': key} for key in columns], 'rows': rows[start:start + size],
+             'page': {'pageindex': index, 'pagesize': size, 'recordcount': len(rows)}}
+    return {'header': {'status': 0}, 'body': {'source': {'type_': 'table', 'table': table}}}
 
 BRIDGE_TOKEN = "loopback-bridge-token"
 FIELD_SEP = "\u0001\u0003"
@@ -281,6 +315,18 @@ class LoopbackHandler(BaseHTTPRequestHandler):
         if path in (CONTRACT_MODIFY_PATH, CONTRACT_DETAILS_PATH):
             self._handle_contract_get(query)
             return
+        if path == LOGISTICS:
+            self._send(200, '<script>window.PageInitParams[0]={"listview":{"id":"MainList","viewstate":"GZ$loopback-logistics","headers":[],"rows":[]}};</script>', 'text/html; charset=utf-8')
+            return
+        if path.lower() == '/sysa/product/content.asp':
+            if query.get('ord') != ['1']:
+                self._send_json(404, {'Msg': 'unknown product'})
+                return
+            self._send(200, '<table><tr><th>单位分组</th><th>单位</th><th>换算比例</th><th>采购主单位</th><th>停用</th></tr>'
+                       '<tr><td>数量组</td><td>箱</td><td>1</td><td>是</td><td>否</td></tr>'
+                       '<tr><td>数量组</td><td>件</td><td>0.1 箱</td><td></td><td>否</td></tr></table>',
+                       'text/html; charset=utf-8')
+            return
         if path == "/health":
             self._send_json(200, {"status": "ok", "service": "shipping-loopback-mock"})
             return
@@ -311,6 +357,17 @@ class LoopbackHandler(BaseHTTPRequestHandler):
             with self.state.lock:
                 self.state.counters["api_login"] += 1
             self._send_json(200, {"header": {"session": "loopback-api-session"}})
+        elif path == LOGISTICS and query.get('jax') == ['zb']:
+            columns = ['id', 'sort1', 'creditCode', 'gate1', 'isStop', 'Stoptxt']
+            self._send_json(200, {'headers': [{'dbname': k, 'title': k} for k in columns],
+                                  'rows': [[1, '模拟物流', '', 1, 0, '启用']],
+                                  'page': {'recordcount': 1, 'pagesize': 500, 'pageindex': 1, 'pagecount': 1}})
+        elif path in (CUSTOMERS, PRODUCTS):
+            try:
+                result = catalog_table(path, json.loads(body))
+            except (ValueError, KeyError, TypeError):
+                result = {'header': {'status': 1, 'message': 'invalid catalog request'}}
+            self._send_json(200, result)
         elif path == CONTRACT_ADD_PATH:
             self._handle_contract_add(body)
         elif path == CONTRACT_DETAIL_API_PATH:
@@ -330,7 +387,7 @@ class LoopbackHandler(BaseHTTPRequestHandler):
             return
         page = {
             "listview": {
-                "id": "MainList",
+                "id": "MainList", "keyfield": "id",
                 "viewstate": "GZ$loopback-%s" % company,
                 "headers": [],
                 "rows": [],
@@ -522,7 +579,7 @@ class LoopbackHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"Code": 300, "Msg": "HTId/CompanyName required"})
             return
         customer_id = payload.get("CompanyId")
-        if type(customer_id) is not int or customer_id not in self.state.addresses:
+        if type(customer_id) is not int or CUSTOMER_NAMES.get(customer_id) != customer_name:
             self._send_json(200, {"Code": 300, "Msg": "valid CompanyId required"})
             return
         remark = str(payload.get("Remark", "保留的表头备注")).strip() or "保留的表头备注"
@@ -572,7 +629,7 @@ class LoopbackHandler(BaseHTTPRequestHandler):
                     [
                         contract["ord"],
                         contract["number"],
-                        contract["customer_name"],
+                        contract["customer_name"], contract["ord"], contract["customer_name"],
                     ]
                 )
         rows.sort(key=lambda row: row[0])
@@ -583,7 +640,7 @@ class LoopbackHandler(BaseHTTPRequestHandler):
                 "source": {
                     "type_": "table",
                     "table": {
-                        "cols": [{"id": "Id"}, {"id": "htbh"}, {"id": "company"}],
+                        "cols": [{'id': key} for key in ['Id', 'htbh', 'company', 'ord', 'CompanyName']],
                         "rows": rows[start : start + page_size],
                         "page": {
                             "pageindex": page,
@@ -862,6 +919,7 @@ def lookup_contract_by_number(client, number, customer_name):
     row = dict(zip(columns, rows[0]))
     assert_true(row.get('htbh') == number and row.get('company') == customer_name
                 and type(row.get('Id')) is int and row['Id'] > 0, '合同列表绑定失败')
+    assert_true(row.get('ord') == row['Id'] and row.get('CompanyName') == customer_name, '合同兼容列不一致')
     return row['Id']
 
 
@@ -943,6 +1001,22 @@ def run_self_test(bridge_bin):
             assert_true(features.get("read_enabled") is True, "读取能力未开启", features)
             assert_true(features.get("write_enabled") is True, "写入能力未开启", features)
 
+            step('合成客户和商品档案按客户过滤，单位价格隔离')
+            status, page = client.get('/v1/raw?path=/SYSA/product/content.asp%3Ford%3D1')
+            assert_true(status == 200 and '采购主单位' in page and '0.1 箱' in page, '单位明细缺失')
+            status, logistics = client.get('/v1/logistics-companies')
+            assert_true(status == 200 and logistics.get('enabled_count') == 1, '物流档案缺失', logistics)
+            for cid, price in [(7, 90), (8, 100), (9, None)]:
+                for path, key in [(CUSTOMERS, 'telord'), (PRODUCTS, 'company')]:
+                    status, doc = client.post(path, {'cmdkey': 'refresh', 'datas': [{'id': key, 'val': str(cid)}]})
+                    table = doc['body']['source']['table']
+                    assert_true(status == 200 and len(table['rows']) == int(price is not None), '档案数量错误')
+                    if price:
+                        row = dict(zip([col['id'] for col in table['cols']], table['rows'][0]))
+                        if path == CUSTOMERS:
+                            assert_true(row['customer_id'] == cid and row['customer_name'] == CUSTOMER_NAMES[cid], '错客')
+                        else:
+                            assert_true(json.loads(row['archive_unit_prices']) == {'107': price, '106': price // 10}, '价格串客')
             step("客户多收货地址列表与客户隔离")
             status, body = client.get("/v1/customers/7/shipping-addresses")
             assert_ok_status(status, body, 200, "客户7地址列表")
@@ -966,13 +1040,25 @@ def run_self_test(bridge_bin):
             assert_true(ord1 == 49 and state.contracts[48]['number'] == 'LOOPBACK-48', '预置合同被覆盖')
             step('客户缺失或无效必须零创建、零设址')
             before = dict(state.counters)
-            for value in [None, False, 0, -1, 99, '7', 7.0, {}]:
+            for value in [None, False, 0, -1, 99, '7', 7.0, {}, 8]:
                 payload = {'HTId': 'INVALID', 'CompanyName': '样例客户'}
                 if value is not None:
                     payload['CompanyId'] = value
                 status, result = client.post('/v1/openapi/sale/contract/add', payload)
                 assert_true(status == 200 and result['Code'] == 300, '客户无效仍创建')
             assert_true(before == state.counters and len(state.contracts) == 2, '无效创建产生副作用')
+
+            step('第二客户创建绑定及独立回读')
+            ord8 = create_and_receipt(client, state, 'LOOP-SECOND', CUSTOMER_NAMES[8], 8)
+            path8 = '/v1/contracts/%s/shipping-address' % ord8
+            status, result = client.put(path8, set_payload(8, addr8))
+            assert_ok_status(status, result, 200, '客户8设址')
+            status, result = client.get(path8)
+            assert_ok_status(status, result, 200, '客户8回读')
+            assert_true(result['customer_id'] == 8 and result['ord'] == ord8
+                        and five_fields(result['shipping_address']) == five_fields(addr8)
+                        and state.save_count_for(ord8) == 1 and state.save_count_for(ord1) == 0,
+                        '客户8合同归属或五字段异常')
 
             step('不完整列表和矛盾详情禁止进入设址')
             class CorruptReceipt:
@@ -1233,6 +1319,8 @@ def run_serve(bridge_bin):
         "state_dir": state_dir,
         "contract_version": runtime.health["features"]["shipping_addresses"]["contract_version"],
         "features": runtime.health["features"],
+        "catalog": {"customers": CUSTOMER_NAMES, "product_id": 1, "logistics_company": "模拟物流",
+                    "synthetic": True, "creation_requires_integer_company_id": True},
         "customers": {"7": ["张三", "李四"], "8": ["王五"]},
         "contracts": {"48": "LOOPBACK-48"},
     }

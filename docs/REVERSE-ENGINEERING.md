@@ -364,10 +364,13 @@ GET /SYSN/view/sales/contract/contract.ashx?view=Add
   **没有证据不猜测路由**（`/v1/openapi` 只转发 `/webapi/v3`，`/v1/mobile` 只转发
   `/sysa/mobilephone`，`/v1/raw` 仅 GET/HEAD）。
 
+**2026-12-17 补测**（脱敏细节见 [SHIPPING-ADDRESSES.md](SHIPPING-ADDRESSES.md) §1）
+
+限定客户的本地只读候选验证了 `MainList/keyfield=id` 与一次列表 POST，12 列、`id` 首列、单页两行。浏览器加载后的模型有 14 列，正整数 `id` 为第十列。解析按列名匹配，`AllAddress` 含地区和详细地址。网页重复加载及独立候选的主键和五字段均一致。隐藏 `IsTelDefault` 的空串不推断为布尔。未保存合同选址后 `addressId=id`，`receiver.links[0].title` 为显示名，`fieldvalue` 为空。此形态仅在未保存界面观察到，不证明持久化方式。正式旧网关无此路由。
+
 **仍未验证（不得当成已证实）：**
 
-- `sendaddresslist.ashx?company={id}&jax=zb` 列表回调的实际 JSON 结构、请求表单/ViewState、
-  行主键类型、`__json`/空值形态、分页与默认标记、`company` 参数服务端过滤隔离性；
+- `sendaddresslist.ashx?company={id}&jax=zb` 多页和空列表、默认标记及 `company` 参数服务端过滤隔离性；
   在过滤隔离性验证前真实进程列表读取硬禁用，不能仅凭请求参数返回地址。
 - 非空合同 `addresslist` 的单元格形态（linkbox 非空 `fieldvalue/links`、`addressId` 与客户地址
   `id` 关系、`Areaid` 含义、备注/邮编格式）。

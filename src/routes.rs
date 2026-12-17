@@ -1476,6 +1476,7 @@ mod tests {
             let page = serde_json::json!({
                 "listview": {
                     "id": "MainList",
+                    "keyfield": "id",
                     "viewstate": "GZ$test-address-list",
                     "headers": [],
                     "rows": []

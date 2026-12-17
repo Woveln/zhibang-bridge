@@ -33,11 +33,10 @@ use crate::upstream::Upstream;
 
 /// 合同添加页 receiver linkbox 的实际自动完成来源（按客户过滤的收货地址列表）。
 /// 实测 GET `?company={id}` 返回列表壳，数据由同路径 `?company={id}&jax=zb` 列表回调返回；
-/// 真实回调行结构仍待逐项核验（当前只允许离线模拟器/显式只读开关下使用）。
-/// 收货地址能力契约版本；healthz 暴露，新增字段只增不改。
-pub const CONTRACT_VERSION: &str = "shipping-addresses/v1";
-
+/// 单客户单页已核对，跨客户隔离仍待验证。
 pub const CUSTOMER_ADDRESSES_PATH: &str = "/SYSN/view/store/sent/sendaddresslist.ashx";
+/// 收货地址能力契约版本。
+pub const CONTRACT_VERSION: &str = "shipping-addresses/v1";
 /// 合同列表页 `detailsurl` 指向的只读详情页。
 pub const CONTRACT_DETAILS_PATH: &str = "/SYSN/view/sales/contract/ContractDetails.ashx";
 /// 合同页里的收货地址网格名（添加/详情页实测）。
@@ -524,10 +523,10 @@ fn hidden_viewstate(html: &str, expected_id: Option<&str>) -> Option<(String, St
 fn parse_address_list_state(html: &str) -> Result<ListState> {
     let root = parse_page_root(html, "客户收货地址列表页")?;
     let listview = root.get("listview").and_then(Value::as_object);
-    let list_view_id = listview
-        .and_then(|lv| scalar_trim(lv.get("id")))
-        .or_else(|| hidden_viewstate(html, None).map(|(id, _)| id))
-        .ok_or_else(|| anyhow!("客户收货地址列表页缺少 listview.id，页面结构可能已变化"))?;
+    if root["listview"]["id"] != "MainList" || root["listview"]["keyfield"] != "id" {
+        bail!("客户收货地址页缺少已核对的 MainList 或 keyfield=id");
+    }
+    let list_view_id = String::from("MainList");
     let hidden = hidden_viewstate(html, Some(&list_view_id)).map(|(_, value)| value);
     let model_viewstate = listview
         .and_then(|lv| scalar_trim(lv.get("viewstate")))
@@ -1771,7 +1770,7 @@ mod tests {
     fn parses_addresses_from_real_columns_and_normalizes_blank_cells() {
         let page = synthetic_page(json!({
             "listview": {
-                "id": "MainList",
+                "id": "MainList", "keyfield":"id",
                 "viewstate": "GZ$synthetic",
                 "headers": address_headers(),
                 "rows": []
@@ -1805,6 +1804,46 @@ mod tests {
             first.address_id, second.address_id,
             "不同行主键必须生成不同地址标识"
         );
+    }
+
+    #[test]
+    fn list_callback_and_browser_layout_match_by_dbname() {
+        let mut headers = address_headers();
+        for key in ["areaId", "address", "IsTelDefault", "CanDel", "inx"] {
+            headers.push(json!({"dbname":key}));
+        }
+        let cells = json!([
+            101,
+            "样例甲",
+            "12000000000",
+            "000-00000000",
+            "合成区域 详细地址",
+            "000000",
+            "",
+            1,
+            "详细地址",
+            "",
+            0,
+            1
+        ]);
+        let parse = |headers: &[Value], row: Value| {
+            let columns = parse_address_columns(headers).unwrap();
+            let rows = parse_address_rows(&json!({"rows":[row]}), &columns, 1).unwrap();
+            address_from_row(7, &rows[0])
+        };
+        let callback = parse(&headers, cells.clone());
+        assert_eq!(callback.address.as_deref(), Some("合成区域 详细地址"));
+        assert_eq!(callback.is_default, None);
+        assert_eq!(callback.address_id, make_address_id(7, "101"));
+        let mut browser = cells.as_array().unwrap().clone();
+        headers.extend([
+            json!({"dbname":"@allselectcol"}),
+            json!({"dbname":"__sys_powers_canmodify"}),
+        ]);
+        browser.extend([json!(0), json!("0")]);
+        headers.swap(0, 9);
+        browser.swap(0, 9);
+        assert_eq!(parse(&headers, json!(browser)), callback);
     }
 
     #[test]
@@ -2189,7 +2228,7 @@ mod tests {
     #[test]
     fn address_list_page_state_accepts_model_or_hidden_viewstate() {
         let model = synthetic_page(json!({
-            "listview": {"id": "MainList", "viewstate": "GZ$model", "headers": [], "rows": []}
+            "listview": {"id": "MainList", "keyfield":"id", "viewstate": "GZ$model", "headers": [], "rows": []}
         }));
         assert_eq!(
             parse_address_list_state(&model).unwrap(),
@@ -2198,7 +2237,9 @@ mod tests {
                 list_view_id: "MainList".into()
             }
         );
-        let hidden = r#"<script>window.PageInitParams[0]={};</script><input type="hidden" id="__viewstate_lvw_MainList" value="GZ$hidden"/>"#;
+        assert!(parse_address_list_state(&model.replace("MainList", "Other")).is_err());
+        assert!(parse_address_list_state(&model.replace("keyfield", "unknown")).is_err());
+        let hidden = r#"<script>window.PageInitParams[0]={"listview":{"id":"MainList","keyfield":"id"}};</script><input type="hidden" id="__viewstate_lvw_MainList" value="GZ$hidden"/>"#;
         assert_eq!(
             parse_address_list_state(hidden).unwrap(),
             ListState {
@@ -2583,7 +2624,7 @@ mod tests {
             state.list_get_uris.push(uri.to_string());
             state.requests.push(format!("GET {}", uri.path()));
             let page = json!({
-                "listview": {"id": "MainList", "viewstate": "GZ$mock-list", "headers": [], "rows": []}
+                "listview": {"id": "MainList", "keyfield":"id", "viewstate": "GZ$mock-list", "headers": [], "rows": []}
             });
             format!("<html><script>window.PageInitParams[0]={page};</script></html>")
         }

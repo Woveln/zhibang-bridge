@@ -500,7 +500,7 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
 
 | 环境变量 | 默认 | 作用 |
 | --- | --- | --- |
-| `ZB_SHIPPING_ADDRESSES_ENABLED` | 关 | 仅测试专用离线模拟器有效；真实进程硬禁用（客户列表响应无客户列，`company` 归属过滤与回调结构未验；合同页 `lockwatch` 未验） |
+| `ZB_SHIPPING_ADDRESSES_ENABLED` | 关 | 仅测试专用离线模拟器有效；真实进程硬禁用（客户列表响应无客户列，`company` 归属过滤与多页结构未验；合同页 `lockwatch` 未验） |
 | `ZB_SHIPPING_ADDRESS_WRITE_ENABLED` | 关 | 仅测试专用离线模拟器有效；真实进程因未验证可靠锁/条件更新、且真实页快照列 `cansave` 不足而硬拒绝 |
 
 - `GET /healthz` 的 `features.shipping_addresses.{contract_version,simulator,read_enabled,write_enabled}`
@@ -524,6 +524,13 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
 - 请求/响应 JSON 中 `ord`、`customer_id` 都是 `u64` **数字**（不是字符串）；`PUT` 请求体
   `customer_id` 也必须是 JSON 数字，传 `"7"`/`"001"` 等字符串返回 `400 bad_request`，传 `0`
   返回 `422 invalid`。
+
+#### 本机合成档案与开单客户端
+
+用上面的 `--serve` 命令启动。仅向临时开单进程传入 manifest 的 `bridge` 作为 `ZHIBANG_URL`、`token` 作为 `ZHIBANG_BRIDGE_TOKEN`，使用开单 `mock/e2e-stack.mjs` 的 `CATALOG_FIELDS`、`CONTRACT_LIST_FIELDS`、`CONTRACT_WRITE`、`CONTRACT_POLICY_FIELDS`。`catalog` 为合成档案声明，`simulator=true` 不能用作真实创建授权。
+
+- `POST /sysa/mobilephone/salesmanage/custom/list.asp` 最小示例 `{"cmdkey":"refresh","datas":[{"id":"telord","val":"7"}]}`，商品 `POST /sysa/mobilephone/salesmanage/product/billlist.asp` 将 `telord` 改为 `company`，可加 `ords=1`。两者返回 `body.source.table`。合成客户 7、8 的商品 1 分别为每箱 90、100 元，件价分别 9、10 元，档案单位键 107、106。数量组详情由 `/v1/raw` 读取回环商品页。
+- 开单 `/api/quote` 请求可用 `{"customer_id":7,"items":[{"product_id":1,"quantity":3}],"delivery_method":"delivery","logistics_company":"模拟物流","header":{"date":"2026-12-17","invoice_type":"模拟票据","invoice_tax_rate":13}}`，另带唯一 `request_id`。需要选址时加同客 `shipping_selection` 的 `address_id/address_version`，提交 `/api/orders` 时加 `expected` 为本次试算响应。送货需选模拟物流。开单侧还需具备合同写入权限的模拟员工身份、可信归属能力、整数 `CompanyId` 及回执校验。下方创建协议为独立客户端合成证据。
 
 #### GET /v1/customers/{customer_id}/shipping-addresses
 
@@ -554,15 +561,13 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
 
 - 来源：合同添加页 `receiver` linkbox autocomplete 指向 `sendaddresslist.ashx?company={customer_id}`
   （**不是**「收货信息管理」页）；代码先 GET 列表壳，再 POST 同路径
-  `?company={customer_id}&jax=zb` 读取列表 JSON。真实列表壳与 7 列 `dbname` 已只读抽查，
-  但**回调的完整 JSON 形态、分页、默认标记与 `company` 服务端过滤隔离性尚未经真实环境执行验证**；
+  `?company={customer_id}&jax=zb` 读取列表 JSON。要求壳 `MainList/keyfield=id`。限定候选已验证单客户单页回调，按 `dbname` 读取 7 个必需列，保留完整 `AllAddress`，不使用隐藏的局部 `address`。多页、默认标记与 `company` 服务端隔离仍未验证；
   响应结构不符会显式报错。
 - `address_id` 是稳定不透明字符串（`sa_` + 43 位 base64url 哈希），绑定客户与上游行主键；客户端
   只保存/回传，不解析。测试样本里的行主键是合成值，**不是**已实证的真实客户地址主键。
 - `address_version` 是 `v1_` + 43 位哈希，绑定客户、`address_id`、全部收件字段与 `is_default`；
   同一地址 ID 任一收件字段变化都会换版本；不包含可逆 PII。
-- `is_default` 当前恒为 `null`：地址添加页存在 `istelDefault` 复选框，但列表回调是否返回默认
-  标记字段尚未验证，不猜造。
+- `is_default` 当前恒为 `null`。单客户列表已见 `IsTelDefault`，网页中两条未勾默认的行均为空串，尚无已知默认项作对照。
 - 列表请求按 `company={customer_id}` 查询，页面/表头没有关联客户或供应商列；不在本地按客户名
   或哈希推断归属。客户隔离依赖上游对该参数的过滤（尚未用多客户样本交叉验证），因此真实进程
   目前硬禁用本接口，只允许离线模拟器。
@@ -635,7 +640,7 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
 语义与顺序：
 
 回环客户端示例（仅合成协议）向 `POST /v1/openapi/sale/contract/add` 提交
-`{"HTId":"DEMO-001","CompanyName":"样例客户","CompanyId":7}`。`CompanyId` 必须显式传入数字 7 或 8，缺失或无效返回 HTTP 200、`Code=300`，不创建、不设址。预置合同 48 保留，新合同从 49 开始。仅当 `Code=200`、创建响应 `Data.Ord`、完整列表唯一行 `Id`、详情 `Data.ord` 一致，编号、客户名称与客户 ID 均通过校验，才允许继续。列表 `pagecount` 可省略，存在时必须为整数 1，否则停止设址。模拟详情中的 `CompanyId` 尚无真实证据。
+`{"HTId":"DEMO-001","CompanyName":"样例客户","CompanyId":7}`。`CompanyId` 必须显式传入整数 7 或 8，`CompanyName` 分别为 `样例客户` 或 `样例客户B`，缺失或无效返回 HTTP 200、`Code=300`，不创建、不设址。预置合同 48 保留，新合同从 49 开始。仅当 `Code=200`、创建响应 `Data.Ord`、完整列表唯一行 `Id`、详情 `Data.ord` 一致，编号、客户名称与客户 ID 均通过校验，才允许继续。创建 `Data` 含 `Ord/HTID/HTId/CompanyId/CompanyName`，列表兼容 `Id/ord` 与 `company/CompanyName`，详情 `Data` 含 `ord/Htid/HTId/CompanyId/CompanyName`。列表 `pagecount` 可省略，存在时必须为整数 1，否则停止设址。模拟详情中的 `CompanyId` 尚无真实证据。
 
 0. **创建回执依赖（调用方必须保证）**：`ord` 必须来自可信创建回执，唯一回查与详情用于交叉核对。
    开单侧应先通过 OpenAPI 创建合同，再用唯一外部编号回查合同列表并确认**恰好一条**、客户与详情
