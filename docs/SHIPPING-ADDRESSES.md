@@ -1,9 +1,23 @@
 # 客户收货地址与合同收货地址：证据边界与验收清单
 
-本文件说明 `GET /v1/customers/{customer_id}/shipping-addresses`、
-`GET /v1/contracts/{ord}/shipping-address` 与 `PUT /v1/contracts/{ord}/shipping-address`
-的**当前实现边界**。对外字段与错误码契约以 [API.md](API.md) 为准；本文记录哪些结论有证据、
-哪些仍是未验项，以及为什么真实进程的收货地址读取/写入默认被硬拒绝。
+## 普通构建只读验收
+
+`cargo build --release --locked` 无需模拟特性。沿用已授权的 `ZB_WEB_USER` 和 `ZB_WEB_PASSWORD`，配置 `ZB_ACCESS_TOKEN`、`ZB_SHIPPING_ADDRESSES_ENABLED=1`，保持 `ZB_SHIPPING_ADDRESS_WRITE_ENABLED=0`。仅授权开单服务访问，调用方需先校验客户权限。列表依赖上游按 `company` 过滤。双客样本已核对 2/0，缺少独立归属列，不能据此自动设址。合同地址读写仍关闭。下文旧版禁用结论以本节和 [API.md](API.md) 为准。
+
+在可信主机预置 `BRIDGE_URL`、`ZB_ACCESS_TOKEN` 和两名已授权样本客户的数字键 `CUSTOMER_A`、`CUSTOMER_B`，关闭 shell 跟踪。串行只读验收仅输出状态和计数。
+
+```bash
+set -eo pipefail
+bridge_read() {
+  printf 'Authorization: Bearer %s\n' "$ZB_ACCESS_TOKEN" | curl -fsS -H @- "$BRIDGE_URL$1"
+}
+bridge_read /v1/contracts/capabilities | jq -e '.shipping | .list == true and .read == false and .write_guard == "none"'
+for customer in "$CUSTOMER_A" "$CUSTOMER_B"; do
+  bridge_read "/v1/customers/$customer/shipping-addresses" | jq -e --arg id "$customer" '
+    select(.ok == true and (.customer_id|tostring) == $id and (.addresses|type) == "array") |
+    .addresses | select(all(.[]; (.address_id|length)>0 and (.address_version|length)>0)) | length'
+done
+```
 
 ## 1. 当前状态（重要）
 

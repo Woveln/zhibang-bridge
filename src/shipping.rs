@@ -950,7 +950,7 @@ pub async fn list_customer_addresses(
     if !cfg.shipping_customer_list_read_enabled() {
         return Err(config_disabled(
             "客户收货地址列表读取已禁用",
-            "客户地址列表响应无客户列，company 请求参数的客户过滤归属尚未验证；真实进程即使设置 ZB_SHIPPING_ADDRESSES_ENABLED=1 也硬禁用，仅测试专用离线模拟器可用",
+            "请设置 ZB_SHIPPING_ADDRESSES_ENABLED=1 并配置 ZB_ACCESS_TOKEN；隔离模拟器保留原配置",
         ));
     }
     let rows = fetch_customer_address_rows(upstream, customer_id)
@@ -1400,7 +1400,7 @@ pub async fn get_contract_shipping_address(
     if !cfg.shipping_addresses_enabled {
         return Err(config_disabled(
             "收货地址能力未启用",
-            "真实进程的收货地址读取/写入均硬禁用（列表响应无客户列、归属过滤未验，合同页 lockwatch 未验）；仅测试专用离线模拟器可用",
+            "合同页锁语义未验，合同地址读取仅隔离模拟器可用",
         ));
     }
     if !cfg.shipping_contract_read_enabled() {

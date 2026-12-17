@@ -96,6 +96,7 @@ pub fn router(state: Arc<AppState>) -> Router {
 
 async fn observation_cache_policy(request: axum::extract::Request, next: Next) -> Response {
     let observation = request.uri().path().ends_with("/shipping-observation")
+        || request.uri().path().ends_with("/shipping-addresses")
         || request.uri().path().contains("/detail-submissions")
         || request.uri().path().contains("/completion-submissions");
     let mut response = next.run(request).await;
@@ -124,6 +125,13 @@ async fn guard(
 ) -> Response {
     if auth_exempt(request.uri().path()) {
         return next.run(request).await;
+    }
+    if request.uri().path().ends_with("/shipping-addresses")
+        && !state.cfg.shipping_simulator()
+        && state.cfg.shipping_customer_list_read_enabled()
+        && headers.get_all("authorization").iter().count() != 1
+    {
+        return ApiError::unauthorized("客户地址列表需要唯一 Bearer 鉴权").into_response();
     }
     if (request.uri().path().contains("/detail-submissions")
         || request.uri().path().contains("/completion-submissions"))
@@ -192,7 +200,7 @@ async fn contract_capabilities(State(state): State<Arc<AppState>>) -> ApiResult<
         "completion":{"submission_schema":if contracts::submissions::completion_enabled(&state) {contracts::submissions::COMPLETION} else {""},"write_guard":"none"},
         "detail":{"read_schema":if simulator {"contract-detail/v1"} else {""},"write_guard":"none","proof_ref":"",
             "submission_schema":if contracts::submissions::enabled(&state) {contracts::submissions::SCHEMA} else {""}},
-        "shipping":{"version":shipping::CONTRACT_VERSION,"list":simulator && state.cfg.shipping_customer_list_read_enabled(),"read":simulator && state.cfg.shipping_contract_read_enabled(),"write_guard":if simulator && state.cfg.shipping_write_available() {"atomic_version"} else {"none"},"proof_ref":if simulator && state.cfg.shipping_write_available() {"loopback/shipping/atomic/v1"} else {""}}
+        "shipping":{"version":shipping::CONTRACT_VERSION,"list":state.cfg.shipping_customer_list_read_enabled(),"read":simulator && state.cfg.shipping_contract_read_enabled(),"write_guard":if simulator && state.cfg.shipping_write_available() {"atomic_version"} else {"none"},"proof_ref":if simulator && state.cfg.shipping_write_available() {"loopback/shipping/atomic/v1"} else {""}}
     });
     Ok((
         [(axum::http::header::CACHE_CONTROL, "no-store")],
@@ -1845,8 +1853,6 @@ mod tests {
             assert_eq!(body["error"]["code"], "config_error", "{path}: {body}");
         }
 
-        // 仅环境读开关（非模拟器）：即使两个环境开关都打开，真实进程的列表/合同/写入均硬禁用。
-        // 列表响应无客户列，绝不能凭 company 请求参数向调用方返回归属未确认的地址。
         let real_like = shipping_gateway(&upstream, false, true).await;
         let health: Value = client
             .get(format!("{real_like}/healthz"))
@@ -2012,6 +2018,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn production_list_requires_auth_and_keeps_contract_disabled() {
+        let (upstream, _, saves, requests) = fake_shipping_upstream().await;
+        let mut cfg = Config::for_test(&upstream);
+        cfg.shipping_addresses_enabled = true;
+        cfg.access_token = Some("test-token".into());
+        let gateway = gateway_url_with_cfg(cfg).await;
+        let client = reqwest::Client::new();
+        let url = format!("{gateway}/v1/customers/7/shipping-addresses");
+        for request in [
+            client.get(&url),
+            client.get(&url).bearer_auth("wrong"),
+            client
+                .get(&url)
+                .bearer_auth("test-token")
+                .header("authorization", "Bearer test-token"),
+        ] {
+            let response = request.send().await.unwrap();
+            assert_eq!(response.status(), 401);
+            assert_eq!(response.headers()["cache-control"], "no-store");
+        }
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let response = client
+            .get(&url)
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let data: Value = response.json().await.unwrap();
+        assert_eq!(data["customer_id"], 7, "{data}");
+        assert_eq!(data["addresses"].as_array().unwrap().len(), 1);
+        let caps: Value = client
+            .get(format!("{gateway}/v1/contracts/capabilities"))
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(caps["shipping"]["list"], true);
+        assert_eq!(caps["shipping"]["read"], false);
+        assert_eq!(caps["shipping"]["write_guard"], "none");
+        assert_eq!(saves.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
     async fn route_shipping_real_process_is_hard_refused_without_upstream_calls() {
         let (upstream, _state, saves, requests) = fake_shipping_upstream().await;
         let gateway = shipping_gateway(&upstream, false, true).await;
@@ -2058,8 +2111,6 @@ mod tests {
             response.json::<Value>().await.unwrap()["error"]["code"],
             "config_error"
         );
-        // 即使两个环境开关都打开，真实模式列表/合同读取都在访问上游前 500 config_error，
-        // 不能凭未验证的 company 参数返回归属不确定的地址。
         for path in [
             "/v1/customers/7/shipping-addresses",
             "/v1/contracts/48/shipping-address",

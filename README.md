@@ -72,7 +72,7 @@ docker compose -f deploy/docker-compose.yml up -d
 | GET | `/v1/price-schemes/lookup` | 按 `customer_id`+`product_id`+`unit_id` 取价 |
 | POST | `/v1/price-schemes/refresh` | 立即刷新镜像 |
 | POST | `/v1/contracts/{ord}/detail-fields` | 经老版「合同修改」页补写合同明细业务类型（4102） |
-| GET | `/v1/customers/{customer_id}/shipping-addresses` | 客户收货地址列表（仅离线模拟器验证；真实进程硬禁用） |
+| GET | `/v1/customers/{customer_id}/shipping-addresses` | 客户收货地址列表，需 `ZB_SHIPPING_ADDRESSES_ENABLED=1` 和 Bearer 鉴权，见 [只读验收](docs/SHIPPING-ADDRESSES.md) |
 | GET | `/v1/contracts/{ord}/shipping-address` | 合同收货地址快照（仅离线模拟器验证，真实进程禁用） |
 | PUT | `/v1/contracts/{ord}/shipping-address` | 设置合同收货地址（仅离线模拟器验证，真实进程强制拒写） |
 | GET | `/v1/fields/{dbname}/options` | 读合同添加页，返回自定义字段下拉选项（TTL + `refresh=1`） |

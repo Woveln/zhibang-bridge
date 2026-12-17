@@ -41,7 +41,7 @@
 | `not_found` | 404 | 镜像里没有该方案，或客户收货地址/合同不存在 | 取价改用"按客户+商品+单位取价"；收货地址检查 `address_id`/`ord`，不要按 Id 猜 |
 | `field_not_found` | 404 | 字段在合同添加页不存在，或存在但没有 `source.options`（不是下拉） | 检查 `dbname`；不要按字段名猜下拉值 |
 | `upstream_error` | 502 | 智邦不可达、返回登录页、返回非 JSON | 可重试 1 次；持续失败查 [OPERATIONS.md](OPERATIONS.md#排障) |
-| `config_error` | 500 | 网关自身配置缺失：需要以网关身份访问智邦，但没配 `ZB_API_USER`/`ZB_API_PASSWORD`，调用方也没自带身份；或收货地址读取/写入被配置或安全边界禁用 | 按 `hint` 补齐配置；真实进程的收货地址列表/合同读取与写入当前均硬禁用，禁止绕过 |
+| `config_error` | 500 | 网关配置缺失或功能关闭 | 按 `hint` 补齐配置。正式合同地址读写保持关闭 |
 | `invalid` | 422 | 格式合法但语义无效（如路径/请求里的 `ord`、`customer_id` 为 0，地址/版本格式非法，来源地址全空） | 修正参数后由用户重新选择，不要重试写入 |
 | `address_changed` | 409 | 写前重读来源地址发现版本变化（含同 ID 修改任一收件字段） | 重新拉取地址列表并让用户重新选择，禁止自动刷新覆盖 |
 | `address_conflict` | 409 | 目标合同已有不同/部分/仅备注人工收货信息，或读后出现人工修改 | 不覆盖；先 GET 核对，由人工决定 |
@@ -144,7 +144,7 @@ curl -s localhost:8099/healthz | jq
 | --- | --- |
 | `contract_version` | 收货地址能力契约版本，当前固定为 `shipping-addresses/v1`；后续只增字段不改语义 |
 | `simulator` | 仅在隔离回环联调二进制（`--features shipping-simulator` 构建 + `--shipping-simulator` 启动且 `ZB_BASE_URL` 为回环地址）中为 `true`；默认/生产构建与真实进程恒为 `false` |
-| `read_enabled` | 仅测试专用离线模拟器同时打开读取开关时为 `true`；真实进程恒为 `false`。真实列表响应无客户列、`company` 归属过滤尚未验证，即使设置 `ZB_SHIPPING_ADDRESSES_ENABLED=1`，真实进程的列表 GET 与合同 GET 仍返回 `500 config_error` |
+| `read_enabled` | 表示客户列表已配置。普通构建需启用读取开关并配置 Bearer。合同地址读取另看 `shipping.read` |
 | `write_enabled` | 仅测试专用离线模拟器同时打开读取与写入开关时为 `true`；真实进程恒为 `false`，即使设置 `ZB_SHIPPING_ADDRESS_WRITE_ENABLED=1` 也不会变成 `true` |
 
 能力探测以 `healthz.features.shipping_addresses` 为准，调用方需区分三种不可用形态：
@@ -574,14 +574,12 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
 
 | 环境变量 | 默认 | 作用 |
 | --- | --- | --- |
-| `ZB_SHIPPING_ADDRESSES_ENABLED` | 关 | 仅测试专用离线模拟器有效；真实进程硬禁用（客户列表响应无客户列，`company` 归属过滤与多页结构未验；合同页 `lockwatch` 未验） |
+| `ZB_SHIPPING_ADDRESSES_ENABLED` | 关 | 普通构建可启用客户列表，需配置 `ZB_ACCESS_TOKEN` 和 Web 读取身份 |
 | `ZB_SHIPPING_ADDRESS_WRITE_ENABLED` | 关 | 仅测试专用离线模拟器有效；真实进程因未验证可靠锁/条件更新、且真实页快照列 `cansave` 不足而硬拒绝 |
 
 - `features.shipping_addresses.observation_enabled` 表示独立核对开关。`trusted_creation_enabled` 和 `approval_submission_enabled` 目前均为 `false`。下游在建单前核对能力，缺失或为假时不得自动新增并接续设址。原始转发接口不会代调用方执行该预检。
 - `GET /healthz` 的 `features.shipping_addresses.{contract_version,simulator,read_enabled,write_enabled}`
-  表示能力状态；默认与真实进程 `read_enabled/write_enabled` 两项**恒为 `false`**，三条收货地址路径
-  在访问上游前返回 `500 config_error`：不会返回归属未确认的客户地址，不会打开可能锁单的
-  `view=Modify`，不会提交整单保存。
+  表示配置状态。普通构建 `write_enabled=false`，合同地址 GET 和 PUT 均关闭。
 - **隔离可执行回环入口**（仅离线联调，不连真实智邦）：默认构建不含模拟器入口；隔离二进制需显式
   开启 Cargo 特性，且启动时 `--shipping-simulator` 会硬校验 `ZB_BASE_URL` 必须为
   `127.0.0.1` 或 `[::1]`，监听也必须为回环 IP。模拟客户端禁用代理、自动跳转与传输重试。正式发布二进制不带该特性，仍恒硬禁用。
@@ -609,9 +607,7 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
 
 #### GET /v1/customers/{customer_id}/shipping-addresses
 
-**真实进程硬禁用**：即使设置 `ZB_SHIPPING_ADDRESSES_ENABLED=1`，生产二进制也在访问上游前返回
-`500 config_error`，不返回任何地址；只有测试专用离线模拟器可执行。列表页/回调没有客户列，
-不能仅凭请求参数 `company` 声称地址归属已确认（服务端过滤隔离性尚未验证）。
+普通构建设置 `ZB_SHIPPING_ADDRESSES_ENABLED=1` 和 `ZB_ACCESS_TOKEN` 后使用既有 Web 读取身份。唯一 Bearer 缺失或错误返回 401，读取未启用返回 500，回调错误、归属列冲突或分页不完整返回 502。响应 `Cache-Control: no-store`。
 
 成功响应（字段键恒存在；空串/空白单元格归一为 `null`）：
 
@@ -644,8 +640,7 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
   同一地址 ID 任一收件字段变化都会换版本；不包含可逆 PII。
 - `is_default` 当前恒为 `null`。单客户列表已见 `IsTelDefault`，网页中两条未勾默认的行均为空串，尚无已知默认项作对照。
 - 列表请求按 `company={customer_id}` 查询，页面/表头没有关联客户或供应商列；不在本地按客户名
-  或哈希推断归属。客户隔离依赖上游对该参数的过滤（尚未用多客户样本交叉验证），因此真实进程
-  目前硬禁用本接口，只允许离线模拟器。
+  或哈希推断归属。客户隔离依赖上游过滤，已有双客样本交叉验证，无法独立证明每行归属。
 - 客户不存在与客户没有地址当前不可区分；只有回调结构完整且 `recordcount=0` 时才返回 200 空数组
   （调用方不要把空数组当客户存在证明）。
 - 缺表头/必需列（`id/receiver/mobile/phone/AllAddress/zip/DeliveryRemark`）/重复列/缺行主键/
