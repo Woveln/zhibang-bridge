@@ -1,8 +1,28 @@
 # 逆向笔记
 
+2026-12-17 单次授权 Web Add 观测。主表点击一次保存后出现审批人指派窗口，此时独立查号未命中。精确选定授权人员后仅确认一次同流程弹窗的保存按钮，未回主表重发，未执行审批。弹窗确认后 HTTP 200 返回非 JSON `ajaxscript`，未观察到 HTTP 重定向。所检查的 `ord/id` 数字字面量均非正，页面进入合同列表，未证实直接响应有可绑定的正整数主键。未留原文，不能排除嵌套字段或其他字符串标识。独立查回的列表 `ord` 与查看页根 `ord` 均为数字且相符，不能据此补造直接回执。查看页 `Company` 为字符串，`addresslist` 为空数组，`SpStatus/CurSp` 可核对。明细 `4023` 为非空字符串，`4093/4103/4091/4955/4962` 均为字符串零。新增阶段未验证 OpenAPI 明细等价、锁释放或外部通知。后续单独授权审批通过，详情与策略见[审批前后核对](SHIPPING-ADDRESSES.md#单张授权合同的证据采集顺序)。
+
+2026-12-17 正常收货信息管理页检索两条授权合成样本，逐条唯一命中。页面向 `/SYSN/uview/stock/Pages/Logistics/ReceiveGoodsList.ashx?jax=zb` 发送 POST。`__Command` 为空，`__SearchDatas` 数组按 `n/v` 承载 `Company` 页面上下文和 `Receiver/Mobile/Phone/Address`，本次填前两个可见条件。分页字段 `__ListViewPageInfo`，回调 `page` 中 `pageindex/pagesize/pagecount/recordcount` 为 1/10/1/1。列表 `keyfield=Id`，响应 `headers[].dbname` 为小写 `id`。`id/Company/AreaId` 为数字，`Customer` 非空字符串，`Supplier` 为空字符串，`Receiver/Mobile/Phone/Address/Zip` 均为字符串。未见独立地区层级、详细地址列或同源查看链接。管理页使用 `__msgid`，尚未验证独立构造请求的完整上下文，不复用选择页表单。
+
+2026-12-17 管理页 `ReceiveGoodsList.ashx` 正常检索后的模型中，两条虚构样本 `id`、`Company`、`AreaId` 和四项文本相符。`Address` 与选择页 `AllAddress` 均以选择页 `address` 结尾，地区前缀不同。管理页请求映射和地区层级未证，禁止按后缀放行。
+
+2026-12-17 双客独立网页与本机只读候选均得到 2/0，首客逐键五项相符。选择页无客户归属列，物流设置的关联客户列尚无地址键同源证据。详见 [双客核验与单张合同验收](SHIPPING-ADDRESSES.md)。
+
+受限候选离线空页夹具要求完整表头、空 `rows` 和零记录、零页数，允许此时页码及页大小为零。默认仅核对两客列表。显式回环详情还要求根 `ord`，该字段与锁释放均未做现场验证。
+
+仅在隔离模拟器中，详情与 Web `savetimestamp` 同版。保存持锁复查客户、审批、合同版本、来源五项及版本、空址后写入一次性提交版本。回读须命中该版本。真实上游未证实此能力，不开放写入。
+
+离线回归（2026-12-17）验证合同新增成功正文也可含 `token expired`，不能据此重发。原生详情先逐层排除重复键，再用任意精度 JSON 数字核对。合成上游在保存时为详情分配正整数地址行键，Web 快照的空引用哨兵不作为详情主键。以上均未访问现场。
+
 记录"智邦 ERP 没有公开接口、但我们确实需要"的那部分：**怎么发现、怎么验证、字段怎么映射、哪里容易踩坑**。
 
 > 约定：本文件只写结论和可复现步骤，不写任何真实账号口令。所有示例账号都用占位符。
+
+### 明细单次提交的隔离证据
+
+旧版 `054d2c09` 用原 URL 的哈希创建 `.claim`，可能在修改页校验失败后只有占键和锁文件。离线真实旧二进制以尾 `/.` 的来源、无目标行的合同生成此格式，再升级新版：原地址与 `/./.` 的跨单同键及新键均在出站前 409，零保存。新版占键使用 `claim-v2`；首次兼容检查不能归属的旧占键持久阻断新提交，已校验历史仍可本地查询。新版本校验失败仅保留自己的版本化占键，不阻断无关新键。此验证不涉及正式实例。
+
+`detail-submission/v1` 仅在回环验证。每个模拟来源对应一个 `loopback` 账套。跨进程先锁合同并在打开修改页前排他创建请求键文件，发送前将状态写入临时文件、同步、原子替换并同步目录。模拟明细、旧明细和设址共用合同锁，未决时拒绝新写。单发使用原有明细校验及建表，模拟上游只接受明确成功正文后再以独立详情核对。仅模拟上游按合同分别计收件与落地，Bridge 不推断落地次数。此机制依赖同机共享可靠文件锁与持久目录，不覆盖其他客户端或人工写入。真实上游的编辑锁、释放及原子版本条件仍未证实。
 
 ## 0. 适用实例
 
@@ -310,6 +330,81 @@ GET /SYSN/view/sales/contract/contract.ashx?view=Add
 实现见 `logistics.rs`（`parse_list_state` / `build_form` / `parse_rows`）；
 接口契约见 [API.md](API.md#get-v1logistics-companies)。
 
+### 3.7 客户收货地址与合同收货地址（2026-12-16 只读抽查 + 未验边界）
+
+实现与验收边界见 [SHIPPING-ADDRESSES.md](SHIPPING-ADDRESSES.md)，对外契约见 [API.md](API.md)。
+离线契约版本 `shipping-addresses/v1` 的隔离回环入口见 API.md/`tools/shipping-loopback/loopback.py`；
+它只连接本机合成假上游，不代表生产页面结构或真实可写性。
+2026-12-16 通过现有生产网关做了严格只读抽查（单并发、未新增登录或重登、未打开 `view=Modify`、
+未写入；仅记录结构/字段名，不保留真实行值）。结论与未验项分开记录如下：
+
+**已有实证：**
+
+- 客户收货地址来源不是「库存 › 物流管理 › 物流设置 › 收货信息管理」
+  (`/SYSN/uview/stock/Pages/Logistics/ReceiveGoodsList.ashx`)；后者列含收货人/手机/电话/地址/
+  关联客户/关联供应商/备注，是另一套物流设置页。
+- 销售合同添加页 `contract.ashx?view=Add` 的 `addresslist` 中 `receiver` 列是 linkbox，
+  autocomplete `url` 指向 `../../../../SYSN/view/store/sent/sendaddresslist.ashx?company=@[company]`，
+  `returndatacols` 映射 `addressId=id, receiver=receiver, mobile=mobile, phone=phone,
+  AllAddress=AllAddress, zip=zip, DeliveryRemark=DeliveryRemark`。因此客户多收货地址列表来源是
+  `/SYSN/view/store/sent/sendaddresslist.ashx?company={customer_id}`。
+- 该地址列表壳 `GET ?company={id}` 返回 200，标题「收货地址」，`PageInitParams` 中
+  `listview` 为 `MainList`（`keyfield=id`、`loadstate=noload`、空行 `rows=0`、
+  `page{recordcount:0,pagesize:10,pageindex:1,pagecount:0}`），可见列
+  `receiver/手机/固定电话/收货地址/邮编/DeliveryRemark` 加隐藏 `id`，**没有客户/供应商列**；
+  按钮「添加收货地址」指向 `SendAddress.ashx?fromtype=list&company={id}&dataType=0`，该添加页
+  `uistate=add`，含 `receiver/phone/mobile/AreaIds/AreaSelect_0..3/Address2/Address/zip/
+  istelDefault`（设为默认复选框）与 `DeliveryRemark`。列表 `editmodel=false`、`caninsert=false`。
+  列表回调 `?company={id}&jax=zb` 的真实 POST 响应在本轮**未能经现有网关执行**
+  （`/v1/raw` 仅 GET/HEAD、无 WebForms POST 转发、独立身份未确定），协议/行结构/分页/默认
+  标记仍待管理员按 [SHIPPING-ADDRESSES.md](SHIPPING-ADDRESSES.md) 第 4 节回传最小结构。
+  列表没有客户列，无法从响应复核归属；在 `company` 服务端过滤隔离性未验证前，真实进程的
+  客户列表读取硬禁用（即使打开环境开关也返回 `500 config_error`、不访问上游），仅离线模拟器可用。
+- 合同添加/详情页 `addresslist` 真实列（按顺序）：
+  `addressId`(hidden, cansave=true)、`receiver`(linkbox, cansave=true)、`mobile`、
+  `phone`、`AllAddress`、`zip`、`DeliveryRemark`、`Areaid`(hidden, cansave=true)。
+  **只有 `addressId/receiver/Areaid` 可保存**，其余收件快照列无 `cansave`。空白行形态为
+  `addressId=0`、`receiver="__json:{\"fieldvalue\":\"\",\"links\":[]}"`、`AllAddress=" "`、
+  `Areaid="0"`。非空 `addresslist` 行尚未观察到（两份授权只读历史合同均为空白行）。
+- 合同列表页 `detailsurl` 指向 `/SYSN/view/sales/contract/ContractDetails.ashx?ord={ord}`；
+  该页标题「合同详情」，存在 `Company`（标题「关联主客户」）、`SpStatus`（标题「审批状态」）、
+  `Complete1Name`、`mZt1`、`mZt2`、`PlanPreStatus` 与 `addresslist`，但页面仍返回
+  `uistate=modify` 且 `control.lockwatch=true`，含「修改」按钮指向
+  `contract.ashx?view=Modify&ord=...`。GET 是否加锁、锁释放方式未证实，已停止重复打开。
+- OpenAPI `POST /webapi/v3/sales/contract/detail` 传 `ord` 返回 200 JSON（`Data/Code/Msg`），
+  `Data` 含 `Htid/SpStatus/Complete1Name/mZt1/mZt2/PlanPreStatus/contractlist/addresslist/
+  paybacklist/paybackInvoicelist/execListview/sendlist/kuoutlist/Changelist` 等；两份授权历史合同
+  `Data.addresslist` 均为 `[]`，**没有客户 ID 字段**。`contract/detail` 空 body 可能返回任意
+  真实合同（既有坑），调用必须传 `ord` 并回查 `Data.Htid`。
+- 移动端 `POST /sysa/mobilephone/salesmanage/contract/billlist.asp` 的 `htbh` 和 `title` 都是模糊条件（帮助 50）。输入完整编号曾返回
+  `body.source.table.{cols,rows,page}`，`cols[].id` 含 `ord/htid/khmc/moneyall/...`，`ord`
+  为字符串；负例空结果 `recordcount=0, cols=0, rows=0`。列中没有收货地址，`khmc` 为散列化
+  客户名，不能当客户主键或归属校验依据。
+- 帮助 50 的 `datatype=tel` 模式用输入 `ord` 指定客户数字主键，输出 `ord` 仍是合同主键。已有只读核对用空 `session` 和 `cmdkey=refresh`，`datas` 依次传 `htbh`、`pagesize=50`、`pageindex=1`、`datatype=tel`、`ord`。同一完整编号两轮主客和异客分别返回 1/0/1/0 行，命中时 25 列且 `htid` 精确一致，未命中时零列零行。该条件供交叉核对客户，不能证明本次请求创建了该合同。回环保留普通查询和原兼容列，按客户过滤后分页，仅接收正整数客户键。
+- 离线核对帮助 47，移动新增有 `company/htid/title/@contractlist` 和交货地址 `jh_intro4`。帮助 313 的 OpenAPI 新增列出 `CompanyName/HTId/Title/contractList/DeliveryAddress`，返回列出 `Code/Msg`。未见原子请求流水、直接返回合同主键的选项、合同收货五项输入或逐行 4023 的写入承诺。
+- 帮助 269 的详情以 `ord` 入参，返回列出 `Htid/Title/SpStatus/CurSp/FkDays`、`contractlist` 下的 4023、4093、4103、4091、4955、4962 及 `addresslist` 下的 `receiver/mobile/phone/AllAddress/zip`。未列出返回的合同 `ord`、`CompanyId` 和明细 `Id`。可读字段不能证明新增可写，列表不能补足直接回执。
+- `completion-submission/v1` 仅在隔离上游模拟同一修改表单保存明细与地址。模拟专用参数 `__completion` 和 `__commit_version` 没有正式协议依据。保存响应、独立详情和 Web 地址回读、是否进入待审批分别记录。待审批即使整单一致仍阻止新写。正式地址列可保存性、条件校验、锁释放及审批人绑定均未证实。
+- 同品拆赠的 4102、4089、4023、4090、4091 在帮助 269 可读。帮助 313 及移动商品操作 42、43、45 未承诺新增保留这五项、`IsGift` 或请求行映射。既有修改页保存回读证据只覆盖补写。隔离回环以一条付费行（数量 1 或 2）和一条赠送行（数量 1）验证，按商品编码、单位、数量、单价、优惠、赠品标志唯一匹配，再核对五项及行键。允许换序，缺字段、合并、角色或金额错配均拒绝。无原生映射时相同签名无法认领。复跑 `cargo build --locked --offline --features shipping-simulator && python3 -B tools/shipping-loopback/loopback.py --bridge target/debug/zhibang-bridge`，不代表正式新增已支持。
+- 仓库已有文档与功能手册中未发现已文档化的等价只读 OpenAPI 或移动端客户地址查询；
+  **没有证据不猜测路由**（`/v1/openapi` 只转发 `/webapi/v3`，`/v1/mobile` 只转发
+  `/sysa/mobilephone`，`/v1/raw` 仅 GET/HEAD）。
+
+**2026-12-17 补测**（脱敏细节见 [SHIPPING-ADDRESSES.md](SHIPPING-ADDRESSES.md) §1）
+
+限定客户的本地只读候选验证了 `MainList/keyfield=id` 与一次列表 POST，12 列、`id` 首列、单页两行。浏览器加载后的模型有 14 列，正整数 `id` 为第十列。解析按列名匹配，`AllAddress` 含地区和详细地址。网页重复加载及独立候选的主键和五字段均一致。隐藏 `IsTelDefault` 的空串不推断为布尔。未保存合同选址后 `addressId=id`，`receiver.links[0].title` 为显示名，`fieldvalue` 为空。正式旧网关无此路由。
+
+后续授权的专用零元单经 Web 选择地址、补齐明细必填物流说明，并在 `newApprovers_0` 选择本人后提交一次。候选由共享审批节点决定，个人审批权限不足以保证入选。网页详情通过 `receiver.links[0].title` 确认显示名，Bridge 转发 OpenAPI 详情中 `addresslist` 从空数组变一行，主键和五项、配送备注均与来源匹配，`SpStatus` 为待审批，`CurSp` 与指定人相符。账期、备注及五项计算字段亦有差异，前值类型未留存。详见 [脱敏差异表](SHIPPING-ADDRESSES.md)。Bridge 保存身份未执行此次提交。
+
+**仍未验证（不得当成已证实）：**
+
+- `sendaddresslist.ashx?company={id}&jax=zb` 多页及空列表权限语义、默认标记及 `company` 参数服务端过滤隔离性；
+  在过滤隔离性验证前真实进程列表读取硬禁用，不能仅凭请求参数返回地址。
+- 非空合同 `addresslist` 原始 HTML 中 linkbox 包装、`fieldvalue` 与显示名的关系、跨单和审批后的快照稳定性。
+- 合同详情/修改页的加锁与释放、审批状态实际枚举与保存是否重审、是否存在专用设址入口、
+  `cansave` 限制下如何安全写入；真实写入当前硬禁用。
+- 测试夹具已改用合成正整数行主键；`address_id`/`address_version` 是绑定客户+
+  行主键/快照的本地哈希。真实样本只能进入脱敏合成夹具，不提交含客户名、电话、地址的页面。
+
 ## 4. 移动端接口
 
 ```
@@ -417,6 +512,10 @@ def login(user, password):
       记录实测结果（`CustomerDimension`、客户表行数、是否命中）以决定后续是否要加维度过滤
 - [ ] `GET /v1/logistics-companies` **按 id 去重后的行数**等于页面 recordcount，`enabled_count` 与页面「启用」一致；
       `sort1` 仍带 `<font color=red>（手动）</font>` / `（未对接）` 后缀（后缀变了对应 `manual`/`connected` 要改）
+- [ ] 收货地址（只读证据见 §3.7）：`sendaddresslist.ashx?company={id}&jax=zb` 列表回调需按管理员
+      最小脱敏结构清单核对 `headers/rows/page`、行主键、`__json`/空值、分页与默认标记及客户过滤；
+      合同 `addresslist` 非空快照、合同详情页 `lockwatch`/锁释放、审批字段实际取值与自动审核/重审、
+      专用设址入口与真实 `cansave` 限制仍待验证；真实进程列表/合同读取与写入均硬禁用
 - [ ] 物流公司页仍有 `PageInitParams[0].listview.viewstate`（或隐藏域 `__viewstate_lvw_MainList`），
       `POST ...?jax=zb` 仍返回 `headers` + `rows` + `page`；`__HeadersConfig=[]`、`__ListViewUiInfo={}` 仍被接受
 - [ ] `POST /v1/mobile/salesmanage/product/billlist.asp` 返回 `body.source.table.rows`

@@ -1,0 +1,223 @@
+//! 设址需要重建整单。只接受能明确还原的值，独立于明细补写的兼容解析。
+use super::*;
+use anyhow::ensure;
+
+fn name(field: &Value) -> Result<&str> {
+    let key = field["dbname"].as_str().context("缺少 dbname")?;
+    ensure!(
+        !key.is_empty()
+            && key.trim() == key
+            && !key.starts_with('@')
+            && !key.chars().any(char::is_control),
+        "无效字段名"
+    );
+    Ok(key)
+}
+
+fn text(value: &Value) -> Result<String> {
+    let raw = match value {
+        Value::String(s) => s.clone(),
+        Value::Number(n) if n.is_i64() || n.is_u64() => n.to_string(),
+        Value::Bool(b) => b.to_string(),
+        _ => bail!("缺失或无法无损还原的值"),
+    };
+    let result = if let Some(encoded) = raw.strip_prefix("__json:") {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Cell {
+            fieldvalue: String,
+            #[serde(default)]
+            links: Vec<Value>,
+        }
+        let cell: Cell = serde_json::from_str(encoded).map_err(|_| anyhow!("无法确认包装值"))?;
+        ensure!(
+            cell.links.is_empty() && !cell.fieldvalue.starts_with("__json:"),
+            "无法保留关联值"
+        );
+        cell.fieldvalue
+    } else {
+        raw
+    };
+    ensure!(
+        !result.contains(['\x01', '\x02', '\x03', '\x04', '\0']),
+        "字段含表格控制符"
+    );
+    Ok(result)
+}
+
+#[derive(Default)]
+struct Layout<'a> {
+    keys: HashSet<String>,
+    fields: Vec<(String, String)>,
+    tables: Vec<&'a str>,
+    grids: BTreeMap<&'a str, contracts::GridView<'a>>,
+}
+
+impl<'a> Layout<'a> {
+    fn fields(&mut self, fields: &'a Value) -> Result<()> {
+        for field in fields.as_array().context("字段列表损坏")? {
+            if let Some(children) = field.get("children") {
+                if !children.as_array().context("子字段列表损坏")?.is_empty() {
+                    ensure!(
+                        field.get("value").is_none() && field.get("dbname").is_none(),
+                        "分组有独立值或字段名"
+                    );
+                    self.fields(children)?;
+                    continue;
+                }
+            }
+            let key = name(field)?;
+            ensure!(self.keys.insert(key.to_ascii_lowercase()), "表头字段重复");
+            if field["uitype"] == "listview" {
+                ensure!(field.get("value").is_none_or(|v| v == ""), "表格占位含值");
+                self.tables.push(key);
+            } else {
+                self.fields
+                    .push((format!("b_f_sv_{key}"), text(&field["value"])?));
+            }
+        }
+        Ok(())
+    }
+
+    fn grids(&mut self, node: &'a Value) -> Result<()> {
+        match node {
+            Value::Object(obj) => {
+                if obj.contains_key("headers") || obj.contains_key("rows") {
+                    let id = node["id"].as_str().context("缺少表格 ID")?;
+                    let grid = contracts::GridView {
+                        headers: node["headers"].as_array().context("表格缺少列")?,
+                        rows: node["rows"].as_array().context("表格缺少行")?,
+                    };
+                    ensure!(self.grids.insert(id, grid).is_none(), "表格 ID 重复");
+                }
+                for child in obj.values() {
+                    self.grids(child)?;
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    self.grids(item)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+// 只排除保存时间戳和唯一地址表的行。保留字段是否存在及 JSON 类型，
+// 不用表单字符串比较，避免将数值 0、字符串 "0" 等视为相同。
+fn baseline(root: &Value) -> Result<Value> {
+    fn clear_rows(node: &mut Value) -> usize {
+        match node {
+            Value::Object(obj) => {
+                let grid = obj.get("id").is_some_and(|id| id == ADDRESS_LIST_ID)
+                    && obj.get("headers").is_some_and(Value::is_array)
+                    && obj.get("rows").is_some_and(Value::is_array);
+                let nested: usize = obj.values_mut().map(clear_rows).sum();
+                if grid {
+                    obj.remove("rows");
+                }
+                nested + usize::from(grid)
+            }
+            Value::Array(items) => items.iter_mut().map(clear_rows).sum(),
+            _ => 0,
+        }
+    }
+    let mut page = root.clone();
+    ensure!(clear_rows(&mut page) == 1, "地址表不唯一");
+    page.as_object_mut()
+        .context("页面根节点损坏")?
+        .remove("savetimestamp");
+    Ok(page)
+}
+
+pub(super) fn unchanged(before: &Value, after: &Value) -> bool {
+    matches!((baseline(before), baseline(after)), (Ok(a), Ok(b)) if a == b)
+}
+
+pub(super) fn digest(
+    context: &ContractContext,
+    target: &ShippingSnapshot,
+    version: &str,
+) -> Result<[u8; 32]> {
+    ensure!(!version.trim().is_empty(), "缺少提交版本");
+    let bytes = serde_json::to_vec(&(
+        context.customer_id,
+        baseline(&context.page.root)?,
+        target,
+        version,
+    ))?;
+    Ok(Sha256::digest(bytes).into())
+}
+
+pub(super) fn form(
+    root: &Value,
+    info: &ContractAddressInfo,
+    desired: &ShippingSnapshot,
+) -> Result<Vec<(String, String)>> {
+    let mut layout = Layout::default();
+    for group in root["groups"].as_array().context("缺少表头")? {
+        layout.fields(&group["fields"])?;
+    }
+    layout.grids(root)?;
+    ensure!(
+        layout.tables.contains(&ADDRESS_LIST_ID)
+            && layout.tables.contains(&contracts::CONTRACT_LIST),
+        "缺少地址或明细声明"
+    );
+    for id in layout.tables {
+        let grid = layout.grids.remove(id).context("声明的表格缺失")?;
+        let mut names = HashSet::new();
+        ensure!(!grid.headers.is_empty(), "空表头");
+        for header in grid.headers {
+            ensure!(
+                names.insert(name(header)?.to_ascii_lowercase()) && header["cansave"] == true,
+                "列重复或无法保存"
+            );
+        }
+        let columns = contracts::save_columns(grid);
+        let mut rows = Vec::new();
+        for row in grid.rows {
+            let cells = row.as_array().context("表格行损坏")?;
+            ensure!(cells.len() == columns.len(), "行宽与列数不符");
+            rows.push(cells.iter().map(text).collect::<Result<Vec<_>>>()?);
+        }
+        ensure!(
+            id != contracts::CONTRACT_LIST || !rows.is_empty(),
+            "合同明细为空"
+        );
+        ensure!(
+            !rows.iter().any(|row| row.len() == 1 && row[0].is_empty()),
+            "单列空行无法与空表区分"
+        );
+        if id == ADDRESS_LIST_ID {
+            if rows.is_empty() {
+                rows.push(vec![String::new(); columns.len()]);
+            }
+            ensure!(rows.len() == 1, "地址行不唯一");
+            for (column, value) in [
+                (&info.columns.recipient, &desired.recipient),
+                (&info.columns.mobile, &desired.mobile),
+                (&info.columns.phone, &desired.phone),
+                (&info.columns.address, &desired.address),
+                (&info.columns.postal_code, &desired.postal_code),
+            ] {
+                ensure!(columns[column.index].0 == column.dbname, "地址列不一致");
+                let value = value.as_deref().unwrap_or_default();
+                ensure!(
+                    !value.contains(['\x01', '\x02', '\x03', '\x04', '\0'])
+                        && !value.starts_with("__json:"),
+                    "地址值无法安全编码"
+                );
+                rows[0][column.index] = value.to_owned();
+            }
+        }
+        layout.fields.push((
+            format!("b_f_sv_{id}"),
+            contracts::table_text(&columns, &rows),
+        ));
+    }
+    ensure!(layout.grids.is_empty(), "存在未声明表格");
+    Ok(layout.fields)
+}

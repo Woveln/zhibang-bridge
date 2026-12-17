@@ -42,6 +42,33 @@ impl ApiError {
         Self::new(StatusCode::BAD_GATEWAY, "upstream_error", message)
     }
 
+    /// 语义无效（格式合法但值不可用）：422 + invalid。
+    pub fn unprocessable(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid", message)
+    }
+
+    /// 409 冲突族：code 区分 address_changed / address_conflict / customer_mismatch /
+    /// state_conflict / upstream_rejected / upstream_duplicate。
+    pub fn conflict(code: &'static str, message: impl Into<String>) -> Self {
+        Self::new(StatusCode::CONFLICT, code, message)
+    }
+
+    /// 上游报告保存成功，但回读与目标快照不符：502 + readback_mismatch。
+    pub fn readback_mismatch(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_GATEWAY, "readback_mismatch", message)
+    }
+
+    /// 写提交超时且回读未确认：504 + upstream_timeout（结果未知，禁止盲重发）。
+    pub fn upstream_timeout(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::GATEWAY_TIMEOUT, "upstream_timeout", message)
+    }
+
+    /// 写提交后上游返回临时错误/响应无法识别且回读未确认：502 + upstream_uncertain
+    /// （已提交，结果未知，只能 GET 对账，禁止自动重发）。
+    pub fn upstream_uncertain(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_GATEWAY, "upstream_uncertain", message)
+    }
+
     /// 网关自身配置缺失（不是上游故障）：500 + config_error。
     pub fn config(message: impl Into<String>) -> Self {
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, "config_error", message)

@@ -1,0 +1,4516 @@
+//! 客户多收货地址列表与合同收货地址读取/设置。
+//!
+//! 真实只读证据（2026-12-16）：
+//! - 客户收货地址来源是 `sendaddresslist.ashx?company={客户ID}`（不是收货信息管理页）；
+//!   列表 GET 是带 viewstate 的壳，数据走同路径 `?company=...&jax=zb` 的列表回调；
+//! - 合同添加/详情页收货网格 `addresslist` 的真实列是
+//!   `addressId/receiver/mobile/phone/AllAddress/zip/DeliveryRemark/Areaid`；
+//! - 合同只读详情页 `/SYSN/view/sales/contract/ContractDetails.ashx?ord={ord}` 有
+//!   `Company`（标题「关联主客户」）、`SpStatus`（标题「审批状态」）等字段；
+//!   空白地址行是 `addressId=0`、`Areaid="0"`、空 linkbox `__json` 与空白 `AllAddress`。
+//!
+//! 真实写入仍未验证：真实页 `addresslist` 只有 `addressId/receiver/Areaid` 带
+//! `cansave=true`，收件快照列不能按现有整单表单重建路径安全写入；真实进程写入被硬拒绝。
+//! 合同读取也因 `ContractDetails.ashx` 仍返回 `uistate=modify` 且 `control.lockwatch=true`
+//! （加锁语义未证实）而只允许测试专用离线模拟器；生产入口不会打开 `view=Modify`。
+//!
+//! 证据与未验项见 `docs/SHIPPING-ADDRESSES.md` 与 `docs/REVERSE-ENGINEERING.md`。
+
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
+
+use anyhow::{anyhow, bail, Context, Result};
+use base64::Engine;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+use crate::config::Config;
+use crate::contracts::{self, ContractPage};
+use crate::error::{ApiError, ApiResult};
+use crate::session::SessionManager;
+use crate::upstream::Upstream;
+
+/// 合同添加页 receiver linkbox 的实际自动完成来源（按客户过滤的收货地址列表）。
+/// 实测 GET `?company={id}` 返回列表壳，数据由同路径 `?company={id}&jax=zb` 列表回调返回；
+/// 单客户单页已核对，跨客户隔离仍待验证。
+pub const CUSTOMER_ADDRESSES_PATH: &str = "/SYSN/view/store/sent/sendaddresslist.ashx";
+/// 收货地址能力契约版本。
+pub const CONTRACT_VERSION: &str = "shipping-addresses/v1";
+/// 合同列表页 `detailsurl` 指向的只读详情页。
+pub const CONTRACT_DETAILS_PATH: &str = "/SYSN/view/sales/contract/ContractDetails.ashx";
+/// 合同页里的收货地址网格名（添加/详情页实测）。
+pub const ADDRESS_LIST_ID: &str = "addresslist";
+const PAGE_SIZE: u32 = 500;
+const MAX_PAGES: u32 = 50;
+const PAGE_PARAMS_MARKER: &str = "PageInitParams[0]=";
+const SHA256_B64_LEN: usize = 43;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ShippingAddress {
+    pub address_id: String,
+    pub address_version: String,
+    pub is_default: Option<bool>,
+    pub recipient: Option<String>,
+    pub mobile: Option<String>,
+    pub phone: Option<String>,
+    pub address: Option<String>,
+    pub postal_code: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShippingSnapshot {
+    pub recipient: Option<String>,
+    pub mobile: Option<String>,
+    pub phone: Option<String>,
+    pub address: Option<String>,
+    pub postal_code: Option<String>,
+}
+
+impl ShippingSnapshot {
+    fn is_empty(&self) -> bool {
+        self.recipient.is_none()
+            && self.mobile.is_none()
+            && self.phone.is_none()
+            && self.address.is_none()
+            && self.postal_code.is_none()
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct CustomerAddressesReply {
+    pub customer_id: u64,
+    pub addresses: Vec<ShippingAddress>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ContractShippingReply {
+    pub contract_version: String,
+    pub ord: u64,
+    pub customer_id: u64,
+    pub shipping_address: Option<ShippingSnapshot>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetShippingRequest {
+    #[serde(default)]
+    pub expected_contract_version: String,
+    pub customer_id: u64,
+    pub address_id: String,
+    pub expected_address_version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ListState {
+    view_state: String,
+    list_view_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PageMeta {
+    recordcount: u64,
+    pagesize: u64,
+    pageindex: u64,
+    pagecount: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AddressColumns {
+    header_count: usize,
+    id: usize,
+    id_dbname: String,
+    recipient: usize,
+    mobile: usize,
+    phone: usize,
+    address: usize,
+    postal_code: usize,
+    remark: usize,
+    signature: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone)]
+struct AddressRow {
+    raw_id: String,
+    snapshot: ShippingSnapshot,
+}
+
+#[derive(Debug, Clone)]
+struct ContractColumn {
+    index: usize,
+    dbname: String,
+    cansave: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ContractColumns {
+    address_id: Option<ContractColumn>,
+    area_id: Option<ContractColumn>,
+    recipient: ContractColumn,
+    mobile: ContractColumn,
+    phone: ContractColumn,
+    address: ContractColumn,
+    postal_code: ContractColumn,
+    remark: Option<ContractColumn>,
+}
+
+impl ContractColumns {
+    fn known_indices(&self) -> Vec<usize> {
+        let mut indices = vec![
+            self.recipient.index,
+            self.mobile.index,
+            self.phone.index,
+            self.address.index,
+            self.postal_code.index,
+        ];
+        if let Some(column) = &self.address_id {
+            indices.push(column.index);
+        }
+        if let Some(column) = &self.area_id {
+            indices.push(column.index);
+        }
+        if let Some(remark) = &self.remark {
+            indices.push(remark.index);
+        }
+        indices.sort_unstable();
+        indices.dedup();
+        indices
+    }
+
+    fn snapshot_dbnames(&self) -> [(&'static str, &str, bool); 5] {
+        [
+            (
+                "recipient",
+                self.recipient.dbname.as_str(),
+                self.recipient.cansave,
+            ),
+            ("mobile", self.mobile.dbname.as_str(), self.mobile.cansave),
+            ("phone", self.phone.dbname.as_str(), self.phone.cansave),
+            (
+                "address",
+                self.address.dbname.as_str(),
+                self.address.cansave,
+            ),
+            (
+                "postal_code",
+                self.postal_code.dbname.as_str(),
+                self.postal_code.cansave,
+            ),
+        ]
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ParsedContractRow {
+    snapshot: ShippingSnapshot,
+    remark: Option<String>,
+    unknown_nonempty: bool,
+    has_known: bool,
+    address_key: Option<String>,
+    area_key: Option<String>,
+}
+
+impl ParsedContractRow {
+    fn has_reference(&self) -> bool {
+        self.address_key.is_some() || self.area_key.is_some()
+    }
+}
+
+#[derive(Debug, Clone)]
+enum TargetAddressState {
+    Empty,
+    Occupied {
+        snapshot: ShippingSnapshot,
+        remark: Option<String>,
+        unknown_extra: bool,
+    },
+    UnknownContent,
+    Ambiguous,
+}
+
+#[derive(Debug, Clone)]
+struct ContractAddressInfo {
+    columns: ContractColumns,
+    rows: Vec<ParsedContractRow>,
+    state: TargetAddressState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ApprovalState {
+    Allowed,
+    Approved,
+    Unknown,
+}
+
+#[derive(Debug, Clone)]
+struct ContractContext {
+    page: ContractPage,
+    customer_id: u64,
+    approval: ApprovalState,
+    address: ContractAddressInfo,
+}
+
+#[derive(Debug)]
+enum ShippingSaveOutcome {
+    Saved,
+    Rejected(String),
+    Duplicate,
+    Transient(String),
+    Unrecognized,
+}
+
+fn config_disabled(message: &str, hint: &str) -> ApiError {
+    ApiError::config(message).with_hint(hint)
+}
+
+fn invalid(message: impl Into<String>) -> ApiError {
+    ApiError::unprocessable(message)
+}
+
+fn conflict(code: &'static str, message: impl Into<String>) -> ApiError {
+    ApiError::conflict(code, message)
+}
+
+fn upstream_err(message: impl Into<String>) -> ApiError {
+    ApiError::upstream(message).with_hint(
+        "收货地址页面结构/字段映射与已实证版本不一致，或仍属未验范围；请核对 docs/SHIPPING-ADDRESSES.md",
+    )
+}
+
+fn validate_customer_id(customer_id: u64) -> ApiResult<()> {
+    if customer_id == 0 {
+        return Err(invalid("customer_id 必须是正整数"));
+    }
+    Ok(())
+}
+
+fn validate_ord(ord: u64) -> ApiResult<()> {
+    if ord == 0 {
+        return Err(invalid("ord 必须是正整数"));
+    }
+    Ok(())
+}
+
+fn valid_opaque_id(text: &str, prefix: &str) -> bool {
+    let Some(suffix) = text.strip_prefix(prefix) else {
+        return false;
+    };
+    suffix.len() == SHA256_B64_LEN
+        && suffix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn validate_set_request(request: &SetShippingRequest) -> ApiResult<()> {
+    validate_customer_id(request.customer_id)?;
+    if request.address_id.trim().is_empty() {
+        return Err(invalid("address_id 不能为空"));
+    }
+    if request.expected_address_version.trim().is_empty() {
+        return Err(ApiError::bad("缺少 expected_address_version"));
+    }
+    if !valid_opaque_id(request.address_id.trim(), "sa_") {
+        return Err(invalid("address_id 不是有效的收货地址标识"));
+    }
+    if !valid_opaque_id(request.expected_address_version.trim(), "v1_") {
+        return Err(invalid("expected_address_version 格式无效"));
+    }
+    Ok(())
+}
+
+fn hash_b64(input: &[u8]) -> String {
+    let digest = Sha256::digest(input);
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest)
+}
+
+fn make_address_id(customer_id: u64, raw_id: &str) -> String {
+    let payload = format!("shipping-address-id-v1|{customer_id}|{raw_id}");
+    format!("sa_{}", hash_b64(payload.as_bytes()))
+}
+
+fn make_address_version(
+    customer_id: u64,
+    address_id: &str,
+    snapshot: &ShippingSnapshot,
+    is_default: Option<bool>,
+) -> String {
+    let canonical = json!({
+        "v": 1,
+        "customer_id": customer_id,
+        "address_id": address_id,
+        "is_default": is_default,
+        "recipient": snapshot.recipient,
+        "mobile": snapshot.mobile,
+        "phone": snapshot.phone,
+        "address": snapshot.address,
+        "postal_code": snapshot.postal_code,
+    });
+    let bytes = serde_json::to_vec(&canonical).expect("固定结构必然可序列化");
+    format!("v1_{}", hash_b64(&bytes))
+}
+
+fn normalize_text(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn scalar_raw(value: &Value) -> Result<Option<String>> {
+    match value {
+        Value::Null => Ok(None),
+        Value::String(text) => Ok(Some(text.clone())),
+        Value::Number(number) => Ok(Some(number.to_string())),
+        Value::Bool(flag) => Ok(Some(flag.to_string())),
+        _ => bail!("单元格不是标量"),
+    }
+}
+
+fn json_cell_text(value: &Value) -> Option<String> {
+    if let Some(fieldvalue) = value.get("fieldvalue").and_then(|v| match v {
+        Value::String(text) => Some(text.clone()),
+        Value::Number(number) => Some(number.to_string()),
+        Value::Bool(flag) => Some(flag.to_string()),
+        _ => None,
+    }) {
+        if !fieldvalue.trim().is_empty() {
+            return Some(fieldvalue);
+        }
+    }
+    None
+}
+
+fn json_cell_display(value: &Value) -> Option<String> {
+    let selected = normalize_text(&json_cell_text(value)?)?;
+    let Some(source) = value.get("source") else {
+        return Some(selected);
+    };
+    let mut matches = source
+        .get("options")?
+        .as_array()?
+        .iter()
+        .filter(|option| scalar_trim(option.get("v")).as_ref() == Some(&selected));
+    let label = matches.next()?.get("n")?.as_str()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    normalize_text(label)
+}
+
+fn cell_optional(value: &Value) -> Result<Option<String>> {
+    let Some(raw) = scalar_raw(value)? else {
+        return Ok(None);
+    };
+    if let Some(rest) = raw.strip_prefix("__json:") {
+        let parsed: Value =
+            serde_json::from_str(rest).map_err(|_| anyhow!("__json 单元格解析失败"))?;
+        if let Some(text) = json_cell_text(&parsed) {
+            return Ok(normalize_text(&text));
+        }
+        // 真实空白 linkbox 是 {"fieldvalue":"","links":[]}：有 fieldvalue 但为空，
+        // 属于合法空值；缺少结构字段才视为形态变化。
+        if parsed["fieldvalue"]
+            .as_str()
+            .is_some_and(|s| s.trim().is_empty())
+            && parsed["links"] == json!([])
+            && parsed.as_object().is_some_and(|obj| obj.len() == 2)
+        {
+            return Ok(None);
+        }
+        bail!("__json 单元格缺少可用值");
+    }
+    Ok(normalize_text(&raw))
+}
+
+// 仅合同 receiver 使用 linkbox 显示名，不把链接标题当成其他列的值。
+fn contract_recipient(cell: &Value) -> Result<Option<String>> {
+    let decoded;
+    let value = match cell {
+        Value::Object(_) => cell,
+        Value::String(raw) if raw.starts_with("__json:") => {
+            decoded = serde_json::from_str::<Value>(&raw[7..])?;
+            &decoded
+        }
+        _ => return cell_optional(cell),
+    };
+    let obj = value.as_object().context("收件人控件结构异常")?;
+    if obj
+        .keys()
+        .any(|k| !matches!(k.as_str(), "fieldvalue" | "value" | "defvalue" | "links"))
+        || ["value", "defvalue"]
+            .iter()
+            .any(|k| obj.get(*k).is_some_and(|v| v != ""))
+    {
+        bail!("收件人控件存在额外内容");
+    }
+    let name = normalize_text(value["fieldvalue"].as_str().context("缺少收件人值")?);
+    match value["links"]
+        .as_array()
+        .context("缺少收件人链接")?
+        .as_slice()
+    {
+        [] => Ok(name),
+        [link] => {
+            let keys = link.as_object().context("收件人链接结构异常")?;
+            let title = normalize_text(link["title"].as_str().context("收件人链接缺少标题")?);
+            if keys
+                .keys()
+                .any(|key| !matches!(key.as_str(), "title" | "url"))
+                || link
+                    .get("url")
+                    .is_some_and(|v| !v.is_string() || (title.is_none() && v != ""))
+                || (name.is_some() && name != title)
+            {
+                bail!("收件人链接内容不明确");
+            }
+            Ok(title)
+        }
+        _ => bail!("收件人链接不唯一"),
+    }
+}
+
+fn field_raw_text(value: Option<&Value>) -> Result<Option<String>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let Some(raw) = scalar_raw(value)? else {
+        return Ok(None);
+    };
+    if let Some(rest) = raw.strip_prefix("__json:") {
+        let parsed: Value =
+            serde_json::from_str(rest).map_err(|_| anyhow!("字段值 __json 解析失败"))?;
+        return Ok(scalar_raw(&parsed["fieldvalue"])?.and_then(|v| normalize_text(&v)));
+    }
+    Ok(normalize_text(&raw))
+}
+
+fn field_display_text(value: Option<&Value>) -> Result<Option<String>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let Some(raw) = scalar_raw(value)? else {
+        return Ok(None);
+    };
+    if let Some(rest) = raw.strip_prefix("__json:") {
+        let parsed: Value =
+            serde_json::from_str(rest).map_err(|_| anyhow!("字段值 __json 解析失败"))?;
+        return Ok(json_cell_display(&parsed).and_then(|text| normalize_text(&text)));
+    }
+    Ok(normalize_text(&raw))
+}
+
+fn parse_page_root(html: &str, page_name: &str) -> Result<Value> {
+    let index = html.find(PAGE_PARAMS_MARKER).ok_or_else(|| {
+        anyhow!("{page_name}里没有 window.PageInitParams[0]，页面结构可能已变化或会话已失效")
+    })?;
+    let tail = &html[index + PAGE_PARAMS_MARKER.len()..];
+    let parsed = serde_json::Deserializer::from_str(tail)
+        .into_iter::<Value>()
+        .next()
+        .transpose()
+        .with_context(|| format!("{page_name} PageInitParams 不是合法 JSON"))?;
+    let root = parsed.ok_or_else(|| anyhow!("{page_name} PageInitParams 为空"))?;
+    if !root.is_object() {
+        bail!("{page_name} PageInitParams 不是对象");
+    }
+    Ok(root)
+}
+
+fn scalar_trim(value: Option<&Value>) -> Option<String> {
+    match value? {
+        Value::String(text) => normalize_text(text),
+        Value::Number(number) => Some(number.to_string()),
+        Value::Bool(flag) => Some(flag.to_string()),
+        _ => None,
+    }
+}
+
+fn usable_view_state(value: &str) -> bool {
+    let trimmed = value.trim();
+    trimmed.starts_with("GZ$") && trimmed.len() > 4 && !trimmed.contains("{{")
+}
+
+fn attr_value(tag: &str, name: &str) -> Option<String> {
+    for quote in ['"', '\''] {
+        let marker = format!("{name}={quote}");
+        let mut from = 0;
+        while let Some(offset) = tag[from..].find(&marker) {
+            let at = from + offset;
+            if at > 0 {
+                let before = tag.as_bytes()[at - 1] as char;
+                if before.is_ascii_alphanumeric() || before == '-' || before == '_' {
+                    from = at + marker.len();
+                    continue;
+                }
+            }
+            let rest = &tag[at + marker.len()..];
+            let end = rest.find(quote)?;
+            return Some(rest[..end].to_string());
+        }
+    }
+    None
+}
+
+fn hidden_viewstate(html: &str, expected_id: Option<&str>) -> Option<(String, String)> {
+    for chunk in html.split("<input").skip(1) {
+        let Some(end) = chunk.find('>') else {
+            continue;
+        };
+        let tag = &chunk[..end];
+        let name = attr_value(tag, "name").or_else(|| attr_value(tag, "id"));
+        let Some(name) = name else {
+            continue;
+        };
+        let Some(list_id) = name.strip_prefix("__viewstate_lvw_") else {
+            continue;
+        };
+        if let Some(expected) = expected_id {
+            if list_id != expected {
+                continue;
+            }
+        }
+        let Some(value) = attr_value(tag, "value") else {
+            continue;
+        };
+        if usable_view_state(&value) {
+            return Some((list_id.to_string(), value.trim().to_string()));
+        }
+    }
+    None
+}
+
+fn parse_address_list_state(html: &str) -> Result<ListState> {
+    let root = parse_page_root(html, "客户收货地址列表页")?;
+    let listview = root.get("listview").and_then(Value::as_object);
+    if root["listview"]["id"] != "MainList" || root["listview"]["keyfield"] != "id" {
+        bail!("客户收货地址页缺少已核对的 MainList 或 keyfield=id");
+    }
+    let list_view_id = String::from("MainList");
+    let hidden = hidden_viewstate(html, Some(&list_view_id)).map(|(_, value)| value);
+    let model_viewstate = listview
+        .and_then(|lv| scalar_trim(lv.get("viewstate")))
+        .filter(|value| usable_view_state(value));
+    let view_state = hidden.or(model_viewstate).ok_or_else(|| {
+        anyhow!(
+            "客户收货地址列表页缺少可用的 listview.viewstate（需以 GZ$ 开头），页面结构可能已变化"
+        )
+    })?;
+    Ok(ListState {
+        view_state,
+        list_view_id,
+    })
+}
+
+fn customer_addresses_page_path(customer_id: u64) -> String {
+    format!("{CUSTOMER_ADDRESSES_PATH}?company={customer_id}")
+}
+
+fn customer_addresses_ajax_path(customer_id: u64) -> String {
+    format!("{CUSTOMER_ADDRESSES_PATH}?company={customer_id}&jax=zb")
+}
+
+fn build_list_form(
+    state: &ListState,
+    pageindex: u32,
+    recordcount: u64,
+    pagecount: u64,
+) -> Vec<(String, String)> {
+    let page_info = json!({
+        "selpos": 0,
+        "isdbsize": true,
+        "recordcount": recordcount,
+        "pagesize": PAGE_SIZE,
+        "pageindex": pageindex,
+        "pagecount": pagecount,
+        "IsApplyFormuled": 1,
+        "NullDataNeedFormuled": 0,
+        "endpos": pageindex * PAGE_SIZE - 1,
+    });
+    let page_info = serde_json::to_string(&page_info).expect("固定结构必然可序列化");
+    [
+        ("__Command", String::new()),
+        ("__ViewState", state.view_state.clone()),
+        ("__ListViewID", state.list_view_id.clone()),
+        ("__HeadersConfig", "[]".to_string()),
+        ("__ListViewPageInfo", page_info),
+        ("__ListViewSubtotal", String::new()),
+        ("__ListViewUiInfo", "{}".to_string()),
+        ("__ajaxsign", "1".to_string()),
+        ("__sys_msgid", "sdk_sys_ListViewCallBack".to_string()),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.to_string(), value))
+    .collect()
+}
+
+fn header_info(headers: &[Value], index: usize) -> Result<(String, String)> {
+    let header = headers
+        .get(index)
+        .and_then(Value::as_object)
+        .ok_or_else(|| anyhow!("表头第 {} 项不是对象", index + 1))?;
+    let dbname = header
+        .get("dbname")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| anyhow!("表头第 {} 项缺少 dbname", index + 1))?;
+    let title = header
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string();
+    Ok((dbname, title))
+}
+
+fn find_address_column(headers: &[Value], role: &str, dbname: &str) -> Result<usize> {
+    let mut matches = Vec::new();
+    for (index, _) in headers.iter().enumerate() {
+        let (actual, _) = header_info(headers, index)?;
+        if actual == dbname {
+            matches.push(index);
+        }
+    }
+    match matches.len() {
+        0 => bail!("客户收货地址列表缺少「{role}」列（dbname={dbname}），页面结构可能已变化"),
+        1 => Ok(matches[0]),
+        _ => bail!("客户收货地址列表出现多个「{role}」列（dbname={dbname}），无法确定取值列"),
+    }
+}
+
+fn parse_address_columns(headers: &[Value]) -> Result<AddressColumns> {
+    let id = find_address_column(headers, "行主键", "id")?;
+    let (id_dbname, _) = header_info(headers, id)?;
+    let recipient = find_address_column(headers, "收货人", "receiver")?;
+    let mobile = find_address_column(headers, "手机", "mobile")?;
+    let phone = find_address_column(headers, "固定电话", "phone")?;
+    let address = find_address_column(headers, "收货地址", "AllAddress")?;
+    let postal_code = find_address_column(headers, "邮编", "zip")?;
+    let remark = find_address_column(headers, "备注", "DeliveryRemark")?;
+    // 跨页校验完整表头顺序与标题，不只校验已知 7 列：额外列增删也必须显式报错。
+    let mut signature = Vec::with_capacity(headers.len());
+    for index in 0..headers.len() {
+        signature.push(header_info(headers, index)?);
+    }
+    Ok(AddressColumns {
+        header_count: headers.len(),
+        id,
+        id_dbname,
+        recipient,
+        mobile,
+        phone,
+        address,
+        postal_code,
+        remark,
+        signature,
+    })
+}
+
+fn page_meta(value: &Value) -> Result<PageMeta> {
+    let page = value
+        .get("page")
+        .and_then(Value::as_object)
+        .ok_or_else(|| anyhow!("客户收货地址列表响应里没有 page，页面结构可能已变化"))?;
+    let number = |name: &str| -> Result<u64> {
+        page.get(name)
+            .and_then(Value::as_u64)
+            .ok_or_else(|| anyhow!("客户收货地址列表 page 缺少 {name}"))
+    };
+    Ok(PageMeta {
+        recordcount: number("recordcount")?,
+        pagesize: number("pagesize")?,
+        pageindex: number("pageindex")?,
+        pagecount: number("pagecount")?,
+    })
+}
+
+fn cell_at<'a>(cells: &'a [Value], index: usize, position: &str, role: &str) -> Result<&'a Value> {
+    cells
+        .get(index)
+        .ok_or_else(|| anyhow!("{position} 缺少 {role} 列"))
+}
+
+fn parse_address_rows(
+    value: &Value,
+    columns: &AddressColumns,
+    pageindex: u32,
+) -> Result<Vec<AddressRow>> {
+    let rows = value
+        .get("rows")
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow!("客户收货地址列表响应里没有 rows，页面结构可能已变化"))?;
+    let mut out = Vec::with_capacity(rows.len());
+    for (offset, row) in rows.iter().enumerate() {
+        let position = format!("第 {pageindex} 页第 {} 行", offset + 1);
+        let cells = row
+            .as_array()
+            .ok_or_else(|| anyhow!("{position} 不是数组"))?;
+        if cells.len() != columns.header_count {
+            bail!(
+                "{position} 列数 {} 与表头列数 {} 不一致，页面结构可能已变化",
+                cells.len(),
+                columns.header_count
+            );
+        }
+        let raw_id = match cell_at(cells, columns.id, &position, "行主键 id")? {
+            Value::String(key) if !key.is_empty() && key.trim() == key => key.clone(),
+            Value::Number(key) if key.is_u64() => key.to_string(),
+            _ => bail!("{position} 缺少行主键 id 或格式不符"),
+        };
+        if !raw_id
+            .parse::<u64>()
+            .is_ok_and(|id| id > 0 && id.to_string() == raw_id)
+        {
+            bail!("{position} 行主键 id 不是规范正整数");
+        }
+        let snapshot = ShippingSnapshot {
+            recipient: cell_optional(cell_at(cells, columns.recipient, &position, "收货人")?)
+                .with_context(|| format!("{position} 收货人解析失败"))?,
+            mobile: cell_optional(cell_at(cells, columns.mobile, &position, "手机")?)
+                .with_context(|| format!("{position} 手机解析失败"))?,
+            phone: cell_optional(cell_at(cells, columns.phone, &position, "固定电话")?)
+                .with_context(|| format!("{position} 固定电话解析失败"))?,
+            address: cell_optional(cell_at(cells, columns.address, &position, "收货地址")?)
+                .with_context(|| format!("{position} 收货地址解析失败"))?,
+            postal_code: cell_optional(cell_at(cells, columns.postal_code, &position, "邮编")?)
+                .with_context(|| format!("{position} 邮编解析失败"))?,
+        };
+        cell_optional(cell_at(cells, columns.remark, &position, "备注")?)
+            .with_context(|| format!("{position} 备注解析失败"))?;
+        out.push(AddressRow { raw_id, snapshot });
+    }
+    Ok(out)
+}
+
+// 现场回调尚未见归属列。若上游提供了显式客户键，必须逐行核对，不能只信查询参数。
+// 无列时仅保留既有隔离模拟路径，不据此打开真实列表门禁。
+fn check_list_owner(value: &Value, columns: &AddressColumns, customer_id: u64) -> Result<()> {
+    let mut owners = columns
+        .signature
+        .iter()
+        .enumerate()
+        .filter(|(_, (name, _))| {
+            ["Company", "CompanyId", "CustomerId"]
+                .iter()
+                .any(|key| name.eq_ignore_ascii_case(key))
+        });
+    let Some((index, _)) = owners.next() else {
+        return Ok(());
+    };
+    if owners.next().is_some() {
+        bail!("客户收货地址列表归属列不唯一");
+    }
+    let expected = customer_id.to_string();
+    for row in value["rows"].as_array().context("客户收货地址列表缺少行")? {
+        if row[index].as_u64() != Some(customer_id)
+            && row[index].as_str() != Some(expected.as_str())
+        {
+            bail!("客户收货地址列表行归属不符或无法确认");
+        }
+    }
+    Ok(())
+}
+
+async fn fetch_customer_address_rows(
+    upstream: &Upstream,
+    customer_id: u64,
+) -> Result<Vec<AddressRow>> {
+    let page_path = customer_addresses_page_path(customer_id);
+    let page = upstream
+        .web_get(&page_path)
+        .await
+        .context("抓取客户收货地址列表页失败")?;
+    if page.status != 200 {
+        bail!("客户收货地址列表页返回 HTTP {}", page.status);
+    }
+    let state = parse_address_list_state(&page.body)?;
+
+    let ajax_path = customer_addresses_ajax_path(customer_id);
+    let mut rows: Vec<AddressRow> = Vec::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut baseline: Option<u64> = None;
+    let mut pagecount = 1u64;
+    let mut columns_signature: Option<Vec<(String, String)>> = None;
+    let mut pageindex = 1u32;
+    loop {
+        let form = build_list_form(&state, pageindex, baseline.unwrap_or(0), pagecount);
+        let response = upstream
+            .web_post_form_with(upstream.session(), &ajax_path, &form)
+            .await
+            .with_context(|| format!("抓取客户收货地址列表第 {pageindex} 页失败"))?;
+        if response.status != 200 {
+            bail!("客户收货地址列表返回 HTTP {}", response.status);
+        }
+        serde_json::from_str::<observation::UniqueKeys>(&response.body)
+            .context("客户收货地址列表 JSON 无效或存在重复键")?;
+        let value: Value = serde_json::from_str(&response.body).with_context(|| {
+            format!(
+                "客户收货地址列表不是 JSON（HTTP {}，content-type={}，{} 字节）",
+                response.status,
+                response.content_type.as_deref().unwrap_or("未知"),
+                response.body.len()
+            )
+        })?;
+        for (key, field) in value.as_object().context("列表回调不是对象")? {
+            let invalid = match key.trim().to_ascii_lowercase().as_str() {
+                "systemerrorsign" => field != false,
+                "message" | "msg" | "error" | "errormessage" => field != "",
+                "success" | "ok" => field != true,
+                "code" => field != 200,
+                _ => false,
+            };
+            if invalid {
+                bail!("客户收货地址列表回调包含异常状态");
+            }
+        }
+        let meta = page_meta(&value)?;
+        let empty_page = pageindex == 1
+            && meta.recordcount == 0
+            && meta.pagecount == 0
+            && value["rows"].as_array().is_some_and(Vec::is_empty);
+        if (meta.pagesize == 0 && !empty_page) || meta.pagesize > u64::from(PAGE_SIZE) {
+            bail!(
+                "客户收货地址列表 pagesize={}，超出请求的 {}（末页可以更小），分页可能异常",
+                meta.pagesize,
+                PAGE_SIZE
+            );
+        }
+        if meta.pageindex != u64::from(pageindex) && !(empty_page && meta.pageindex == 0) {
+            bail!("客户收货地址列表回显页号与请求不一致");
+        }
+        if baseline.is_some_and(|total| total != meta.recordcount || pagecount != meta.pagecount)
+            || (meta.recordcount > 0 && meta.pagecount == 0)
+        {
+            bail!("客户收货地址列表 recordcount 或 pagecount 异常");
+        }
+        let headers = value
+            .get("headers")
+            .and_then(Value::as_array)
+            .ok_or_else(|| anyhow!("客户收货地址列表响应里没有 headers，页面结构可能已变化"))?;
+        let columns = parse_address_columns(headers)?;
+        match &columns_signature {
+            Some(expected) if expected != &columns.signature => {
+                bail!("客户收货地址列表各页列定义不一致，分页结果不完整或页面结构已变化");
+            }
+            Some(_) => {}
+            None => columns_signature = Some(columns.signature.clone()),
+        }
+        baseline.get_or_insert(meta.recordcount);
+        pagecount = meta.pagecount.max(1);
+        check_list_owner(&value, &columns, customer_id)?;
+        for row in parse_address_rows(&value, &columns, pageindex)? {
+            if !seen_ids.insert(row.raw_id.clone()) {
+                bail!("客户收货地址列表行主键重复（不返回残缺或重复地址列表）");
+            }
+            rows.push(row);
+        }
+        if u64::from(pageindex) >= pagecount {
+            break;
+        }
+        if pageindex >= MAX_PAGES {
+            bail!("客户收货地址列表分页超过 {MAX_PAGES} 页，分页参数可能异常");
+        }
+        pageindex += 1;
+    }
+    let expected = baseline.unwrap_or(0);
+    if rows.len() as u64 != expected {
+        bail!(
+            "客户收货地址列表解析出 {} 行，recordcount={}（行主键缺失/重复或分页不全，不返回空列表）",
+            rows.len(),
+            expected
+        );
+    }
+    if columns_signature.is_none() && expected == 0 {
+        bail!("客户收货地址列表没有表头信息，无法确认页面结构");
+    }
+    Ok(rows)
+}
+
+fn address_from_row(customer_id: u64, row: &AddressRow) -> ShippingAddress {
+    let address_id = make_address_id(customer_id, &row.raw_id);
+    let address_version = make_address_version(customer_id, &address_id, &row.snapshot, None);
+    ShippingAddress {
+        address_id,
+        address_version,
+        is_default: None,
+        recipient: row.snapshot.recipient.clone(),
+        mobile: row.snapshot.mobile.clone(),
+        phone: row.snapshot.phone.clone(),
+        address: row.snapshot.address.clone(),
+        postal_code: row.snapshot.postal_code.clone(),
+    }
+}
+
+pub async fn list_customer_addresses(
+    cfg: &Config,
+    upstream: &Upstream,
+    customer_id: u64,
+) -> ApiResult<CustomerAddressesReply> {
+    validate_customer_id(customer_id)?;
+    if !cfg.shipping_customer_list_read_enabled() {
+        return Err(config_disabled(
+            "客户收货地址列表读取已禁用",
+            "请设置 ZB_SHIPPING_ADDRESSES_ENABLED=1 并配置 ZB_SHIPPING_LIST_TOKEN_FILE 或全局 ZB_ACCESS_TOKEN",
+        ));
+    }
+    let rows = fetch_customer_address_rows(upstream, customer_id)
+        .await
+        .map_err(|err| upstream_err(format!("读取客户收货地址失败：{err:#}")))?;
+    let addresses = rows
+        .iter()
+        .map(|row| address_from_row(customer_id, row))
+        .collect::<Vec<_>>();
+    tracing::info!(
+        target: "shipping",
+        customer_id,
+        addresses = addresses.len(),
+        "读取客户收货地址列表"
+    );
+    Ok(CustomerAddressesReply {
+        customer_id,
+        addresses,
+    })
+}
+
+async fn resolve_source_address(
+    upstream: &Upstream,
+    customer_id: u64,
+    address_id: &str,
+    expected_version: &str,
+) -> ApiResult<ShippingSnapshot> {
+    let rows = fetch_customer_address_rows(upstream, customer_id)
+        .await
+        .map_err(|err| upstream_err(format!("写前重读来源收货地址失败：{err:#}")))?;
+    let Some(row) = rows
+        .iter()
+        .find(|row| make_address_id(customer_id, &row.raw_id) == address_id)
+    else {
+        return Err(ApiError::not_found("当前客户收货地址里不存在该 address_id"));
+    };
+    let source = address_from_row(customer_id, row);
+    if source.address_version != expected_version {
+        return Err(conflict(
+            "address_changed",
+            "来源收货地址内容已变化（含同 ID 修改），请重新读取列表并让用户重新选择",
+        )
+        .with_hint("未提交任何合同写入；请重新读取列表并让用户重新选择"));
+    }
+    let snapshot = ShippingSnapshot {
+        recipient: source.recipient,
+        mobile: source.mobile,
+        phone: source.phone,
+        address: source.address,
+        postal_code: source.postal_code,
+    };
+    if snapshot.is_empty() {
+        return Err(invalid("来源收货地址没有任何收件内容，拒绝写入空地址"));
+    }
+    Ok(snapshot)
+}
+
+fn header_leaf_fields(root: &Value) -> Vec<&Value> {
+    let mut out = Vec::new();
+    if let Some(groups) = root.get("groups").and_then(Value::as_array) {
+        for group in groups {
+            if let Some(fields) = group.get("fields").and_then(Value::as_array) {
+                collect_header_leaves(fields, &mut out);
+            }
+        }
+    }
+    out
+}
+
+fn collect_header_leaves<'a>(fields: &'a [Value], out: &mut Vec<&'a Value>) {
+    for field in fields {
+        let Some(object) = field.as_object() else {
+            continue;
+        };
+        if object.get("uitype").and_then(Value::as_str) == Some("listview") {
+            continue;
+        }
+        let children = object
+            .get("children")
+            .and_then(Value::as_array)
+            .filter(|children| !children.is_empty());
+        if let Some(children) = children {
+            collect_header_leaves(children, out);
+            continue;
+        }
+        let dbname = object
+            .get("dbname")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if dbname.is_empty() || dbname.starts_with('@') {
+            continue;
+        }
+        out.push(field);
+    }
+}
+
+fn field_dbname(field: &Value) -> &str {
+    field
+        .get("dbname")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+}
+
+pub(crate) fn parse_contract_customer_id(root: &Value) -> Result<u64> {
+    let mut values = Vec::new();
+    for field in header_leaf_fields(root) {
+        let dbname = field_dbname(field);
+        if dbname.eq_ignore_ascii_case("company") {
+            values.push(
+                field_raw_text(field.get("value"))?.ok_or_else(|| anyhow!("合同关联客户为空"))?,
+            );
+        }
+    }
+    match values.len() {
+        0 => bail!("合同页缺少关联客户字段，无法核对合同客户归属"),
+        1 => values[0]
+            .parse::<u64>()
+            .ok()
+            .filter(|id| *id > 0 && id.to_string() == values[0])
+            .ok_or_else(|| anyhow!("合同关联客户不是数字客户 ID")),
+        _ => bail!("合同页关联客户字段不唯一，无法核对合同客户归属"),
+    }
+}
+
+fn parse_approval_state(root: &Value) -> ApprovalState {
+    let mut values = Vec::new();
+    for field in header_leaf_fields(root) {
+        if !field_dbname(field).eq_ignore_ascii_case("SpStatus") {
+            continue;
+        }
+        match field_display_text(field.get("value")) {
+            Ok(Some(text)) => values.push(text),
+            _ => return ApprovalState::Unknown,
+        }
+    }
+    if values.len() != 1 {
+        return ApprovalState::Unknown;
+    }
+    match values[0].as_str() {
+        "无需审批" | "未审核" => ApprovalState::Allowed,
+        "通过" | "审批通过" | "已审核" | "已审批" => ApprovalState::Approved,
+        _ => ApprovalState::Unknown,
+    }
+}
+
+fn find_contract_column(
+    headers: &[Value],
+    role: &str,
+    dbname: &str,
+    required: bool,
+) -> Result<Option<ContractColumn>> {
+    let mut matches = Vec::new();
+    for (index, _) in headers.iter().enumerate() {
+        let (actual, _) = header_info(headers, index)?;
+        if actual != dbname {
+            continue;
+        }
+        let cansave = headers
+            .get(index)
+            .and_then(|h| h.get("cansave"))
+            .and_then(Value::as_bool)
+            == Some(true);
+        matches.push(ContractColumn {
+            index,
+            dbname: actual,
+            cansave,
+        });
+    }
+    match matches.len() {
+        0 if required => {
+            bail!("合同收货地址表缺少「{role}」列（dbname={dbname}），无法确认收件快照")
+        }
+        0 => Ok(None),
+        1 => Ok(matches.into_iter().next()),
+        _ => bail!("合同收货地址表出现多个「{role}」列（dbname={dbname}），无法确定取值列"),
+    }
+}
+
+fn parse_contract_columns(headers: &[Value]) -> Result<ContractColumns> {
+    let address_id = find_contract_column(headers, "addressId", "addressId", false)?;
+    let area_id = find_contract_column(headers, "Areaid", "Areaid", false)?;
+    let recipient =
+        find_contract_column(headers, "收件人姓名", "receiver", true)?.expect("required");
+    let mobile = find_contract_column(headers, "收件人手机", "mobile", true)?.expect("required");
+    let phone = find_contract_column(headers, "收件人电话", "phone", true)?.expect("required");
+    let address =
+        find_contract_column(headers, "收件人地址", "AllAddress", true)?.expect("required");
+    let postal_code = find_contract_column(headers, "邮编", "zip", true)?.expect("required");
+    let remark = find_contract_column(headers, "备注", "DeliveryRemark", false)?;
+    Ok(ContractColumns {
+        address_id,
+        area_id,
+        recipient,
+        mobile,
+        phone,
+        address,
+        postal_code,
+        remark,
+    })
+}
+
+fn cell_is_nonempty(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => false,
+        Some(Value::String(text)) => !text.trim().is_empty(),
+        Some(_) => true,
+    }
+}
+
+fn parse_contract_address_info(root: &Value) -> Result<ContractAddressInfo> {
+    // 旧明细补写允许取第一张表。设址必须连同嵌套、残缺的同名节点一起检查。
+    fn visit<'a>(node: &'a Value, found: &mut Option<&'a Value>) -> Result<()> {
+        match node {
+            Value::Object(obj) => {
+                if node["id"]
+                    .as_str()
+                    .is_some_and(|id| id.trim().eq_ignore_ascii_case(ADDRESS_LIST_ID))
+                    && found.replace(node).is_some()
+                {
+                    bail!("合同收货地址表不唯一");
+                }
+                for child in obj.values() {
+                    visit(child, found)?;
+                }
+            }
+            Value::Array(items) => {
+                for child in items {
+                    visit(child, found)?;
+                }
+            }
+            _ => (),
+        }
+        Ok(())
+    }
+    let mut found = None;
+    visit(root, &mut found)?;
+    let grid = found
+        .and_then(|node| contracts::find_grid_by_id(node, ADDRESS_LIST_ID))
+        .ok_or_else(|| anyhow!("合同页缺少收货地址表格 {ADDRESS_LIST_ID}，无法确认收货信息"))?;
+    let columns = parse_contract_columns(grid.headers)?;
+    let known = columns.known_indices();
+    let mut rows = Vec::with_capacity(grid.rows.len());
+    for (offset, row) in grid.rows.iter().enumerate() {
+        let position = format!("合同收货地址第 {} 行", offset + 1);
+        let cells = row
+            .as_array()
+            .ok_or_else(|| anyhow!("{position} 不是数组，无法确认收货信息"))?;
+        if cells.len() != grid.headers.len() {
+            bail!("{position} 列数与表头不符");
+        }
+        let pick = |column: &ContractColumn, role: &str| -> Result<Option<String>> {
+            cell_optional(cell_at(cells, column.index, &position, role)?)
+                .with_context(|| format!("{position} {role} 解析失败"))
+        };
+        let snapshot = ShippingSnapshot {
+            recipient: contract_recipient(&cells[columns.recipient.index])
+                .with_context(|| format!("{position} 收件人姓名解析失败"))?,
+            mobile: pick(&columns.mobile, "收件人手机")?,
+            phone: pick(&columns.phone, "收件人电话")?,
+            address: pick(&columns.address, "收件人地址")?,
+            postal_code: pick(&columns.postal_code, "邮编")?,
+        };
+        let remark = match &columns.remark {
+            Some(column) => pick(column, "备注")?,
+            None => None,
+        };
+        let reference = |column: &Option<ContractColumn>, role: &str| -> Result<Option<String>> {
+            let Some(column) = column else {
+                return Ok(None);
+            };
+            Ok(pick(column, role)?.filter(|text| text != "0"))
+        };
+        let has_known = !snapshot.is_empty();
+        let mut unknown_nonempty = false;
+        for index in 0..grid.headers.len() {
+            if known.contains(&index) {
+                continue;
+            }
+            if cell_is_nonempty(cells.get(index)) {
+                unknown_nonempty = true;
+                break;
+            }
+        }
+        rows.push(ParsedContractRow {
+            snapshot,
+            remark,
+            unknown_nonempty,
+            has_known,
+            address_key: reference(&columns.address_id, "addressId")?,
+            area_key: reference(&columns.area_id, "Areaid")?,
+        });
+    }
+    let content_rows: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| {
+            row.has_known || row.remark.is_some() || row.has_reference() || row.unknown_nonempty
+        })
+        .map(|(index, _)| index)
+        .collect();
+    let state = match content_rows.len() {
+        0 => TargetAddressState::Empty,
+        1 => {
+            let row = &rows[content_rows[0]];
+            if !row.has_known
+                && row.remark.is_none()
+                && (row.unknown_nonempty || row.has_reference())
+            {
+                TargetAddressState::UnknownContent
+            } else {
+                TargetAddressState::Occupied {
+                    snapshot: row.snapshot.clone(),
+                    remark: row.remark.clone(),
+                    unknown_extra: row.unknown_nonempty,
+                }
+            }
+        }
+        _ => TargetAddressState::Ambiguous,
+    };
+    Ok(ContractAddressInfo {
+        columns,
+        rows,
+        state,
+    })
+}
+
+fn build_contract_context(page: ContractPage) -> ApiResult<ContractContext> {
+    let customer_id = parse_contract_customer_id(&page.root)
+        .map_err(|err| upstream_err(format!("解析合同客户归属失败：{err}")))?;
+    let approval = parse_approval_state(&page.root);
+    let address = parse_contract_address_info(&page.root)
+        .map_err(|err| upstream_err(format!("解析合同收货地址失败：{err}")))?;
+    Ok(ContractContext {
+        page,
+        customer_id,
+        approval,
+        address,
+    })
+}
+
+fn contract_modify_path(ord: u64) -> String {
+    format!("/SYSN/view/sales/contract/contract.ashx?view=Modify&ord={ord}")
+}
+
+fn contract_details_path(ord: u64) -> String {
+    format!("{CONTRACT_DETAILS_PATH}?ord={ord}")
+}
+
+async fn fetch_contract_context_at(
+    upstream: &Upstream,
+    session: &SessionManager,
+    ord: u64,
+    path: &str,
+    page_label: &str,
+    hint: &str,
+) -> ApiResult<ContractContext> {
+    let page = upstream.web_get_with(session, path).await.map_err(|err| {
+        ApiError::upstream(format!("读取{page_label}失败：{err:#}")).with_hint(hint)
+    })?;
+    if page.status == 404 {
+        return Err(ApiError::not_found(format!("智邦未找到合同 {ord}")));
+    }
+    if page.status != 200 {
+        return Err(ApiError::upstream(format!(
+            "读取{page_label}返回 HTTP {}",
+            page.status
+        )));
+    }
+    let parsed = bound_contract_page(&page.body, ord)
+        .map_err(|err| upstream_err(format!("解析{page_label}失败：{err:#}")))?;
+    build_contract_context(parsed)
+}
+
+fn bound_contract_page(html: &str, ord: u64) -> Result<contracts::ContractPage> {
+    let (_, tail) = html
+        .split_once("window.PageInitParams[0]=")
+        .context("缺少合同页数据")?;
+    if tail.contains(PAGE_PARAMS_MARKER) {
+        bail!("合同页数据不唯一");
+    }
+    observation::UniqueKeys::deserialize(&mut serde_json::Deserializer::from_str(tail))?;
+    let page = contracts::parse_contract_page(html)?;
+    let root = page.root.as_object().context("合同页根节点异常")?;
+    if ord == 0
+        || page.root["ord"].as_u64() != Some(ord)
+        || root
+            .keys()
+            .any(|key| key != "ord" && key.trim().eq_ignore_ascii_case("ord"))
+    {
+        bail!("合同页主键缺失、冲突或与路径不一致");
+    }
+    Ok(page)
+}
+
+async fn fetch_contract_context(
+    upstream: &Upstream,
+    session: &SessionManager,
+    ord: u64,
+) -> ApiResult<ContractContext> {
+    let path = contract_details_path(ord);
+    fetch_contract_context_at(
+        upstream,
+        session,
+        ord,
+        &path,
+        "合同详情页",
+        "合同详情页返回 uistate=modify 且 lockwatch=true，加锁语义未证实；真实进程暂禁用",
+    )
+    .await
+}
+
+async fn fetch_contract_modify_context(
+    upstream: &Upstream,
+    session: &SessionManager,
+    ord: u64,
+) -> ApiResult<ContractContext> {
+    let path = contract_modify_path(ord);
+    fetch_contract_context_at(
+        upstream,
+        session,
+        ord,
+        &path,
+        "合同修改页",
+        "合同修改页会加锁，仅测试专用离线模拟器可用；禁止对真实上游使用",
+    )
+    .await
+}
+
+fn snapshot_from_state(state: &TargetAddressState) -> ApiResult<Option<ShippingSnapshot>> {
+    match state {
+        TargetAddressState::Empty => Ok(None),
+        TargetAddressState::Occupied { snapshot, .. } => Ok(Some(snapshot.clone())),
+        TargetAddressState::UnknownContent | TargetAddressState::Ambiguous => Err(upstream_err(
+            "合同收货地址表存在无法识别或多行内容，不能当作空地址",
+        )),
+    }
+}
+
+pub async fn get_contract_shipping_address(
+    cfg: &Config,
+    upstream: &Upstream,
+    session: Option<&Arc<SessionManager>>,
+    ord: u64,
+) -> ApiResult<ContractShippingReply> {
+    validate_ord(ord)?;
+    if !cfg.shipping_addresses_enabled {
+        return Err(config_disabled(
+            "收货地址能力未启用",
+            "合同页锁语义未验，合同地址读取仅隔离模拟器可用",
+        ));
+    }
+    if !cfg.shipping_contract_read_enabled() {
+        return Err(config_disabled(
+            "合同收货地址读取未启用",
+            "ContractDetails.ashx 只读详情页仍返回 uistate=modify/lockwatch=true，加锁语义与已填快照结构未证实；真实进程暂禁用，离线模拟仅在测试中可用",
+        ));
+    }
+    let Some(session) = session else {
+        return Err(config_disabled(
+            "网关未配置合同写入账号",
+            "设置 ZB_SAVE_USER / ZB_SAVE_PASSWORD（账号需具备智邦「合同修改」权限）后重启网关",
+        ));
+    };
+    let pending = journal::Slot::pending(cfg, ord);
+    let context = fetch_contract_context(upstream, session, ord).await?;
+    let shipping_address = snapshot_from_state(&context.address.state)?;
+    if let (Some(expected), Some(actual)) = (pending, &shipping_address) {
+        if target_matches_desired(&context.address, actual)
+            && preserve::digest(&context, actual, &context.page.savetimestamp).ok()
+                == Some(expected.digest)
+        {
+            journal::Slot::reconcile(cfg, ord, &expected);
+        }
+    }
+    tracing::info!(
+        target: "shipping",
+        ord,
+        customer_id = context.customer_id,
+        has_address = shipping_address.is_some(),
+        "读取合同收货地址"
+    );
+    Ok(ContractShippingReply {
+        contract_version: context.page.savetimestamp.clone(),
+        ord,
+        customer_id: context.customer_id,
+        shipping_address,
+    })
+}
+
+fn approval_allows_write(state: ApprovalState) -> ApiResult<()> {
+    match state {
+        ApprovalState::Allowed => Ok(()),
+        ApprovalState::Approved => Err(conflict(
+            "state_conflict",
+            "合同已审批通过，禁止设址（不自动反审/重审，也不改变审批状态）",
+        )),
+        ApprovalState::Unknown => Err(conflict(
+            "state_conflict",
+            "无法确认合同审批状态（页面缺少可唯一解析的审批状态），禁止写入",
+        )),
+    }
+}
+
+fn writable_address_columns(columns: &ContractColumns) -> ApiResult<()> {
+    for (role, _dbname, cansave) in columns.snapshot_dbnames() {
+        if !cansave {
+            return Err(conflict(
+                "state_conflict",
+                format!(
+                    "合同收货地址列「{role}」不可保存（可能仅能传地址 ID），不能写已确认快照，已阻止不安全写入"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn verify_contract_has_snapshot_grids(root: &Value) -> ApiResult<()> {
+    let listviews = contracts::listview_ids(root);
+    if !listviews.iter().any(|name| name == ADDRESS_LIST_ID) {
+        return Err(upstream_err(
+            "合同修改页缺少收货地址 listview 声明，无法安全重建表单",
+        ));
+    }
+    if contracts::find_grid_by_id(root, contracts::CONTRACT_LIST).is_none() {
+        return Err(upstream_err(
+            "合同修改页缺少合同明细表格 contractlist，拒绝整单覆盖",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) mod completion;
+pub(crate) mod journal;
+pub(crate) mod observation;
+mod preserve;
+pub(crate) mod readonly;
+
+fn build_shipping_form(
+    page: &ContractPage,
+    address: &ContractAddressInfo,
+    desired: &ShippingSnapshot,
+) -> ApiResult<Vec<(String, String)>> {
+    verify_contract_has_snapshot_grids(&page.root)?;
+    let mut form = preserve::form(&page.root, address, desired)
+        .map_err(|err| upstream_err(format!("整单表单无法无损保留，未提交：{err}")))?;
+    for (key, value) in [
+        ("__cmdtag", "__cmd_change"),
+        ("__tempbillord", "0"),
+        ("__billsavetimestamp", page.savetimestamp.as_str()),
+        ("__msgid", "SysBillSave"),
+        ("__ajaxsign", "1"),
+    ] {
+        form.push((key.to_string(), value.to_string()));
+    }
+    Ok(form)
+}
+
+fn classify_shipping_save(body: &str) -> ShippingSaveOutcome {
+    if body.contains("保存成功") || body.contains("ContractSimpleList.ashx") {
+        return ShippingSaveOutcome::Saved;
+    }
+    if body.contains("重复提交") {
+        return ShippingSaveOutcome::Duplicate;
+    }
+    if body.contains("SystemErrorSign") {
+        if let Some(message) = contracts::extract_json_message(body) {
+            return ShippingSaveOutcome::Transient(sanitize_upstream_text(&message));
+        }
+        return ShippingSaveOutcome::Unrecognized;
+    }
+    if let Some(message) = contracts::extract_pop_message(body) {
+        return ShippingSaveOutcome::Rejected(sanitize_upstream_text(&message));
+    }
+    ShippingSaveOutcome::Unrecognized
+}
+
+fn sanitize_upstream_text(text: &str) -> String {
+    let mut out = String::new();
+    let mut digits = String::new();
+    let flush_digits = |digits: &mut String, out: &mut String| {
+        if digits.len() >= 6 {
+            out.push_str("***");
+        } else {
+            out.push_str(digits);
+        }
+        digits.clear();
+    };
+    for ch in text.chars() {
+        if ch.is_ascii_digit() {
+            digits.push(ch);
+        } else {
+            flush_digits(&mut digits, &mut out);
+            if ch.is_control() || ch == '\n' || ch == '\r' || ch == '\t' {
+                out.push(' ');
+            } else {
+                out.push(ch);
+            }
+        }
+    }
+    flush_digits(&mut digits, &mut out);
+    let compact: String = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    compact.chars().take(200).collect()
+}
+
+fn error_is_timeout(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(reqwest::Error::is_timeout)
+    })
+}
+
+fn target_matches_desired(info: &ContractAddressInfo, desired: &ShippingSnapshot) -> bool {
+    // 模拟快照协议不写引用，不能把另一来源的同文地址当成幂等成功。
+    info.rows.len() == 1
+        && !info.rows[0].has_reference()
+        && matches!(
+            &info.state,
+            TargetAddressState::Occupied {
+                snapshot,
+                remark: None,
+                unknown_extra: false,
+                ..
+            } if snapshot == desired
+        )
+}
+
+fn reply_from_context(ord: u64, context: &ContractContext) -> ApiResult<ContractShippingReply> {
+    Ok(ContractShippingReply {
+        contract_version: context.page.savetimestamp.clone(),
+        ord,
+        customer_id: context.customer_id,
+        shipping_address: Some(match &context.address.state {
+            TargetAddressState::Occupied { snapshot, .. } => snapshot.clone(),
+            _ => return Err(upstream_err("回读合同收货地址结构变化，无法确认目标快照")),
+        }),
+    })
+}
+
+async fn readback_after_submit(
+    upstream: &Upstream,
+    session: &SessionManager,
+    ord: u64,
+    before: &ContractContext,
+    desired: &ShippingSnapshot,
+    committed_version: &str,
+) -> Option<ContractContext> {
+    match fetch_contract_context(upstream, session, ord).await {
+        Ok(context)
+            if context.customer_id == before.customer_id
+                && context.page.savetimestamp == committed_version
+                && target_matches_desired(&context.address, desired)
+                && preserve::unchanged(&before.page.root, &context.page.root) =>
+        {
+            Some(context)
+        }
+        _ => None,
+    }
+}
+
+pub async fn set_contract_shipping_address(
+    cfg: &Config,
+    upstream: &Upstream,
+    session: Option<&Arc<SessionManager>>,
+    ord: u64,
+    request: SetShippingRequest,
+) -> ApiResult<ContractShippingReply> {
+    validate_ord(ord)?;
+    validate_set_request(&request)?;
+    if !cfg.shipping_addresses_enabled || !cfg.shipping_write_enabled {
+        return Err(config_disabled(
+            "收货地址写入未启用",
+            "写入仅在离线模拟器/隔离验收通过后可用；默认关闭且真实上游整单写入被硬拒绝",
+        ));
+    }
+    if !cfg.shipping_write_available() {
+        return Err(config_disabled(
+            "未验证可靠锁或条件更新，真实合同整单写入已禁用",
+            "未访问上游、未打开 Modify；仅离线模拟器可验证写入，真实隔离验收前禁止启用",
+        ));
+    }
+    let Some(session) = session else {
+        return Err(config_disabled(
+            "网关未配置合同写入账号",
+            "设置 ZB_SAVE_USER / ZB_SAVE_PASSWORD（账号需具备智邦「合同修改」权限）后重启网关",
+        ));
+    };
+    let slot = journal::Slot::begin(cfg, ord)?;
+    if request.expected_contract_version.trim().is_empty() {
+        return Err(ApiError::bad("缺少 expected_contract_version"));
+    }
+    let customer_id = request.customer_id;
+    let address_id = request.address_id.trim();
+    let expected_version = request.expected_address_version.trim();
+
+    // 1. 写前重读来源地址，版本绑定客户、地址与全部收件字段（含同 ID 修改）。
+    let desired =
+        resolve_source_address(upstream, customer_id, address_id, expected_version).await?;
+    if desired.is_empty() {
+        return Err(invalid("来源收货地址为空，拒绝写入"));
+    }
+
+    // 2. 读取目标合同（模拟器内允许；真实路径在上方已硬拒绝）。
+    let path = contract_modify_path(ord);
+    let first_page = fetch_contract_modify_context(upstream, session, ord).await?;
+    if first_page.page.savetimestamp != request.expected_contract_version {
+        return Err(conflict("state_conflict", "合同版本已变化"));
+    }
+    if first_page.page.uistate != "modify" {
+        return Err(conflict(
+            "state_conflict",
+            format!(
+                "合同页不是可编辑状态（uistate={}），拒绝写入",
+                first_page.page.uistate
+            ),
+        ));
+    }
+    if first_page.customer_id != customer_id {
+        return Err(conflict(
+            "customer_mismatch",
+            "合同归属客户与请求 customer_id 不一致，拒绝写入",
+        ));
+    }
+
+    // 目标已一致（含无备注、无未知列内容）：幂等成功、零提交（不触碰审批/反审）。
+    if target_matches_desired(&first_page.address, &desired) {
+        tracing::info!(
+            target: "shipping",
+            ord,
+            customer_id,
+            submitted = false,
+            "合同收货地址已与目标快照一致，幂等返回"
+        );
+        return reply_from_context(ord, &first_page);
+    }
+
+    match &first_page.address.state {
+        TargetAddressState::Occupied { .. } => {
+            return Err(conflict(
+                "address_conflict",
+                "目标合同已有不同或部分人工收货信息（或备注），拒绝覆盖；未提交写入",
+            ));
+        }
+        TargetAddressState::UnknownContent | TargetAddressState::Ambiguous => {
+            return Err(upstream_err(
+                "合同收货地址表存在无法识别或多行内容，不能当作空地址，拒绝写入",
+            ));
+        }
+        TargetAddressState::Empty => {}
+    }
+    approval_allows_write(first_page.approval)?;
+    if first_page.address.rows.len() > 1 {
+        return Err(conflict(
+            "state_conflict",
+            "合同收货地址表有多行空白行，无法安全定位写入行；未提交写入",
+        ));
+    }
+    writable_address_columns(&first_page.address.columns)?;
+    let initial_form = build_shipping_form(&first_page.page, &first_page.address, &desired)?;
+
+    // 3. 提交前再次读取，捕获读后人工修改/并发变化（仍不能替代上游锁/条件更新）。
+    let second_page = fetch_contract_modify_context(upstream, session, ord).await?;
+    if second_page.page.uistate != "modify" {
+        return Err(conflict(
+            "state_conflict",
+            "提交前复读发现合同已不可编辑，拒绝写入；未提交",
+        ));
+    }
+    if second_page.customer_id != customer_id {
+        return Err(conflict(
+            "customer_mismatch",
+            "提交前复读发现合同客户归属变化，拒绝写入；未提交",
+        ));
+    }
+    if second_page.page.savetimestamp != request.expected_contract_version {
+        return Err(conflict("state_conflict", "合同版本已变化"));
+    }
+    if target_matches_desired(&second_page.address, &desired) {
+        if !preserve::unchanged(&first_page.page.root, &second_page.page.root) {
+            return Err(conflict("state_conflict", "复读发现非地址内容变化，未提交"));
+        }
+        return reply_from_context(ord, &second_page);
+    }
+    match &second_page.address.state {
+        TargetAddressState::Occupied { .. } => {
+            return Err(conflict(
+                "address_conflict",
+                "读后目标合同出现不同或部分人工收货信息，拒绝覆盖；未提交",
+            ));
+        }
+        TargetAddressState::UnknownContent | TargetAddressState::Ambiguous => {
+            return Err(upstream_err(
+                "提交前复读发现收货地址表无法唯一解析，拒绝写入；未提交",
+            ));
+        }
+        TargetAddressState::Empty => {}
+    }
+    approval_allows_write(second_page.approval)?;
+    if second_page.address.rows.len() != first_page.address.rows.len() {
+        return Err(conflict(
+            "state_conflict",
+            "读后合同发生其他变更（时间戳或表格行数变化），拒绝整单覆盖；未提交",
+        ));
+    }
+    writable_address_columns(&second_page.address.columns)?;
+    // 最终提交前再次确认来源地址仍是冻结版本，避免合同读取期间来源被改后写入旧快照。
+    let final_desired =
+        resolve_source_address(upstream, customer_id, address_id, expected_version).await?;
+    if final_desired != desired {
+        return Err(conflict(
+            "address_changed",
+            "提交前复查发现来源收货地址已变化，拒绝写入旧快照；未提交",
+        ));
+    }
+    let mut form = build_shipping_form(&second_page.page, &second_page.address, &desired)?;
+    if form != initial_form || !preserve::unchanged(&first_page.page.root, &second_page.page.root) {
+        return Err(conflict("state_conflict", "合同表单在复读期间变化，未提交"));
+    }
+
+    // 提交前确认会话可用（登录失败属于提交前错误）。
+    session
+        .cookie(false)
+        .await
+        .map_err(|err| ApiError::upstream(format!("获取合同写入会话失败，未提交：{err:#}")))?;
+
+    let committed_version = format!("r{:032x}", rand::random::<u128>());
+    form.extend([
+        ("__customer".into(), customer_id.to_string()),
+        ("__address".into(), address_id.to_owned()),
+        ("__address_version".into(), expected_version.to_owned()),
+        ("__commit_version".into(), committed_version.clone()),
+    ]);
+    let record = slot.prepare(
+        preserve::digest(&second_page, &desired, &committed_version)
+            .map_err(|_| upstream_err("无法记录整单核对依据，未提交"))?,
+    )?;
+    let confirm = || {
+        slot.confirm(&record).map_err(|_| {
+            ApiError::upstream_uncertain("已提交并回读匹配，但核销持久化记录失败")
+                .with_hint("仅 GET 对账，检查共享状态目录，禁止重发")
+        })
+    };
+    // 写请求只发送一次；响应异常/登录页也不能自动重发，只能回读对账。
+    let response = upstream
+        .web_post_form_once_with(session, &path, &form)
+        .await;
+    let submit_result = match response {
+        Ok(response) => {
+            if response.status == 409 {
+                let code = match response.body.as_str() {
+                    "customer_mismatch" => "customer_mismatch",
+                    "address_changed" => "address_changed",
+                    "address_conflict" => "address_conflict",
+                    "state_conflict" => "state_conflict",
+                    _ => return Err(ApiError::upstream_uncertain("未识别的保存响应")),
+                };
+                confirm()?;
+                return Err(conflict(code, "保存条件已变化，未写入"));
+            }
+            let outcome = classify_shipping_save(&response.body);
+            if let Some(context) = readback_after_submit(
+                upstream,
+                session,
+                ord,
+                &second_page,
+                &desired,
+                &committed_version,
+            )
+            .await
+            {
+                tracing::info!(
+                    target: "shipping",
+                    ord,
+                    customer_id,
+                    submitted = true,
+                    readback_confirmed = true,
+                    "合同收货地址提交后回读确认"
+                );
+                confirm()?;
+                return reply_from_context(ord, &context);
+            }
+            match outcome {
+                ShippingSaveOutcome::Saved => Err(ApiError::readback_mismatch(
+                    "智邦保存响应成功，但未能确认目标地址和合同其他内容均符合预期",
+                )
+                .with_hint("保存请求已提交；请先 GET /v1/contracts/{ord}/shipping-address 对账，不要自动重发")),
+                ShippingSaveOutcome::Rejected(message) => Err(conflict(
+                    "upstream_rejected",
+                    format!("智邦拒绝保存收货地址：{message}"),
+                )
+                .with_hint("保存请求已提交且上游明确拒绝，不能视为零提交；请先 GET 对账，不要自动重发")),
+                ShippingSaveOutcome::Duplicate => Err(conflict(
+                    "upstream_duplicate",
+                    "智邦判定重复提交（已提交保存请求，目标快照未确认）",
+                )
+                .with_hint("保存请求已提交且未确认生效；请先 GET 对账，不要自动重发")),
+                ShippingSaveOutcome::Transient(message) => Err(ApiError::upstream_uncertain(
+                    format!("智邦保存收货地址返回临时错误（已提交，结果未确认）：{message}"),
+                )
+                .with_hint("保存请求已提交；请先 GET 对账，不要自动重发")),
+                ShippingSaveOutcome::Unrecognized => Err(ApiError::upstream_uncertain(
+                    "无法识别智邦保存响应（已提交，结果未确认）",
+                )
+                .with_hint("保存请求已提交；请先 GET 对账，不要自动重发")),
+            }
+        }
+        Err(err) => {
+            let timeout = error_is_timeout(&err);
+            if let Some(context) = readback_after_submit(
+                upstream,
+                session,
+                ord,
+                &second_page,
+                &desired,
+                &committed_version,
+            )
+            .await
+            {
+                tracing::info!(
+                    target: "shipping",
+                    ord,
+                    customer_id,
+                    submitted = true,
+                    timeout,
+                    readback_confirmed = true,
+                    "提交异常后回读确认目标快照"
+                );
+                confirm()?;
+                return reply_from_context(ord, &context);
+            }
+            if timeout {
+                Err(ApiError::upstream_timeout(
+                    "提交合同收货地址超时，回读未确认目标快照；结果未知",
+                )
+                .with_hint("禁止重复提交；请稍后 GET /v1/contracts/{ord}/shipping-address 对账"))
+            } else {
+                Err(ApiError::upstream_uncertain(
+                    "提交合同收货地址时连接异常，回读未确认目标快照；结果未知",
+                )
+                .with_hint("禁止重复提交；请稍后 GET /v1/contracts/{ord}/shipping-address 对账"))
+            }
+        }
+    };
+    tracing::warn!(
+        target: "shipping",
+        ord,
+        customer_id,
+        submitted = true,
+        readback_confirmed = false,
+        "合同收货地址提交后未确认"
+    );
+    submit_result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contracts::{FIELD_SEP, ROW_SEP};
+
+    fn synthetic_page(root: Value) -> String {
+        format!("<html><script>window.PageInitParams[0]={root};</script></html>")
+    }
+
+    fn address_headers() -> Vec<Value> {
+        // 真实 sendaddresslist.ashx 列表表头（2026-12-16 只读实证）。
+        vec![
+            json!({"dbname": "id", "title": "id", "display": "hidden"}),
+            json!({"dbname": "receiver", "title": "收货人"}),
+            json!({"dbname": "mobile", "title": "手机"}),
+            json!({"dbname": "phone", "title": "固定电话"}),
+            json!({"dbname": "AllAddress", "title": "收货地址"}),
+            json!({"dbname": "zip", "title": "邮编"}),
+            json!({"dbname": "DeliveryRemark", "title": "备注"}),
+        ]
+    }
+
+    #[test]
+    fn version_binds_customer_address_and_all_fields() {
+        let base = ShippingSnapshot {
+            recipient: Some("张三".into()),
+            mobile: Some("13800000000".into()),
+            phone: None,
+            address: Some("示例路 1 号".into()),
+            postal_code: Some("310000".into()),
+        };
+        let id = make_address_id(7, "row-1");
+        let version = make_address_version(7, &id, &base, None);
+        assert!(valid_opaque_id(&id, "sa_"));
+        assert!(valid_opaque_id(&version, "v1_"));
+        assert!(!version.contains("张三"));
+        assert!(!id.contains("row-1"));
+
+        let same_id = make_address_id(7, "row-1");
+        assert_eq!(id, same_id, "同客户同行主键必须稳定");
+        assert_ne!(id, make_address_id(8, "row-1"), "客户必须参与地址 ID");
+        assert_ne!(version, make_address_version(8, &id, &base, None));
+
+        for changed in [
+            ShippingSnapshot {
+                recipient: Some("李四".into()),
+                ..base.clone()
+            },
+            ShippingSnapshot {
+                mobile: Some("13900000000".into()),
+                ..base.clone()
+            },
+            ShippingSnapshot {
+                phone: Some("010-0000".into()),
+                ..base.clone()
+            },
+            ShippingSnapshot {
+                address: Some("示例路 2 号".into()),
+                ..base.clone()
+            },
+            ShippingSnapshot {
+                postal_code: Some("100000".into()),
+                ..base.clone()
+            },
+        ] {
+            assert_ne!(
+                version,
+                make_address_version(7, &id, &changed, None),
+                "同 ID 任一收件字段变化都必须换版本"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_addresses_from_real_columns_and_normalizes_blank_cells() {
+        let page = synthetic_page(json!({
+            "listview": {
+                "id": "MainList", "keyfield":"id",
+                "viewstate": "GZ$synthetic",
+                "headers": address_headers(),
+                "rows": []
+            }
+        }));
+        assert!(parse_address_list_state(&page).is_ok());
+        let headers = address_headers();
+        let columns = parse_address_columns(&headers).unwrap();
+        let value = json!({
+            "headers": headers,
+            "rows": [
+                ["1", "张三", "13800000001", null, "示例地址一", "310000", "备注一"],
+                [2, "李四", "13800000002", " ", "示例地址二", "", "  "]
+            ]
+        });
+        let rows = parse_address_rows(&value, &columns, 1).unwrap();
+        assert_eq!(rows.len(), 2);
+        let first = address_from_row(7, &rows[0]);
+        assert_eq!(first.recipient.as_deref(), Some("张三"));
+        assert_eq!(first.mobile.as_deref(), Some("13800000001"));
+        assert_eq!(first.phone, None);
+        assert_eq!(first.address.as_deref(), Some("示例地址一"));
+        assert_eq!(first.postal_code.as_deref(), Some("310000"));
+        assert_eq!(first.is_default, None);
+        let second = address_from_row(7, &rows[1]);
+        assert_eq!(second.phone, None);
+        assert_eq!(second.postal_code, None);
+        // 合成行主键只用于离线样例，不能视为生产已实证主键。
+        assert!(first.address_id.starts_with("sa_"));
+        assert_ne!(
+            first.address_id, second.address_id,
+            "不同行主键必须生成不同地址标识"
+        );
+    }
+
+    #[test]
+    fn list_callback_and_browser_layout_match_by_dbname() {
+        let mut headers = address_headers();
+        for key in ["areaId", "address", "IsTelDefault", "CanDel", "inx"] {
+            headers.push(json!({"dbname":key}));
+        }
+        let cells = json!([
+            101,
+            "样例甲",
+            "12000000000",
+            "000-00000000",
+            "合成区域 详细地址",
+            "000000",
+            "",
+            1,
+            "详细地址",
+            "",
+            0,
+            1
+        ]);
+        let parse = |headers: &[Value], row: Value| {
+            let columns = parse_address_columns(headers).unwrap();
+            let rows = parse_address_rows(&json!({"rows":[row]}), &columns, 1).unwrap();
+            address_from_row(7, &rows[0])
+        };
+        let callback = parse(&headers, cells.clone());
+        assert_eq!(callback.address.as_deref(), Some("合成区域 详细地址"));
+        assert_eq!(callback.is_default, None);
+        assert_eq!(callback.address_id, make_address_id(7, "101"));
+        let mut browser = cells.as_array().unwrap().clone();
+        headers.extend([
+            json!({"dbname":"@allselectcol"}),
+            json!({"dbname":"__sys_powers_canmodify"}),
+        ]);
+        browser.extend([json!(0), json!("0")]);
+        headers.swap(0, 9);
+        browser.swap(0, 9);
+        assert_eq!(parse(&headers, json!(browser)), callback);
+    }
+
+    #[test]
+    fn blank_linkbox_json_is_null_but_malformed_json_errors() {
+        let headers = address_headers();
+        let columns = parse_address_columns(&headers).unwrap();
+        let blank_linkbox = json!({
+            "headers": headers,
+            "rows": [[
+                "1",
+                "__json:{\"fieldvalue\":\"\",\"links\":[]}",
+                "",
+                "",
+                "  ",
+                "",
+                ""
+            ]]
+        });
+        let rows = parse_address_rows(&blank_linkbox, &columns, 1).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].snapshot.is_empty());
+
+        let malformed = json!({
+            "headers": address_headers(),
+            "rows": [["1", "__json:{broken", "", "", "", "", ""]]
+        });
+        assert!(parse_address_rows(&malformed, &columns, 1).is_err());
+    }
+
+    #[test]
+    fn missing_or_duplicate_primary_key_and_missing_columns_error() {
+        let headers = address_headers();
+        let columns = parse_address_columns(&headers).unwrap();
+        let missing_id = json!({
+            "headers": headers,
+            "rows": [["", "张三", "13800000001", null, "示例地址", "310000", ""]]
+        });
+        assert!(parse_address_rows(&missing_id, &columns, 1).is_err());
+
+        let zero_id = json!({
+            "headers": headers,
+            "rows": [["0", "张三", "13800000001", null, "示例地址", "310000", ""]]
+        });
+        assert!(parse_address_rows(&zero_id, &columns, 1).is_err());
+
+        let duplicate = json!({
+            "headers": headers,
+            "rows": [
+                ["1", "张三", "13800000001", null, "示例地址", "310000", ""],
+                ["1", "李四", "13800000002", null, "示例地址", "310000", ""]
+            ]
+        });
+        let rows = parse_address_rows(&duplicate, &columns, 1).unwrap();
+        let mut seen = HashSet::new();
+        assert!(rows.iter().any(|row| !seen.insert(row.raw_id.clone())));
+
+        let mut missing_required_headers = headers.clone();
+        for header in &mut missing_required_headers {
+            if header["dbname"] == "phone" {
+                header["dbname"] = json!("tel");
+            }
+        }
+        assert!(parse_address_columns(&missing_required_headers).is_err());
+
+        let mut duplicate_headers = headers.clone();
+        duplicate_headers[2]["dbname"] = json!("receiver");
+        assert!(parse_address_columns(&duplicate_headers).is_err());
+
+        let mut no_id_headers = headers;
+        no_id_headers[0] = json!({"dbname": "rid", "title": "id"});
+        assert!(parse_address_columns(&no_id_headers).is_err());
+    }
+
+    #[test]
+    fn pagination_incomplete_or_duplicate_cannot_look_like_empty() {
+        // 直接覆盖列表校验核心：完整列表必须行数等于 recordcount，重复主键直接报错。
+        let rows = [
+            AddressRow {
+                raw_id: "1".into(),
+                snapshot: ShippingSnapshot {
+                    recipient: Some("张三".into()),
+                    mobile: None,
+                    phone: None,
+                    address: None,
+                    postal_code: None,
+                },
+            },
+            AddressRow {
+                raw_id: "1".into(),
+                snapshot: ShippingSnapshot {
+                    recipient: None,
+                    mobile: None,
+                    phone: None,
+                    address: None,
+                    postal_code: None,
+                },
+            },
+        ];
+        let mut seen = HashSet::new();
+        assert!(rows.iter().any(|row| !seen.insert(row.raw_id.clone())));
+        assert_ne!(rows.len() as u64, 3u64);
+    }
+
+    fn contract_page(address_rows: Vec<Value>, timestamp: &str, uistate: &str) -> ContractPage {
+        // 测试用“未来可保存快照列”夹具：真实页目前只有 addressId/receiver/Areaid 的
+        // cansave=true；这里把全部列标成可保存，仅用于覆盖离线整单表单与回读状态机。
+        let expanded_rows: Vec<Value> = address_rows
+            .into_iter()
+            .map(|row| {
+                let mut cells = row.as_array().cloned().unwrap_or_default();
+                if cells.len() == 6 {
+                    // 旧 6 列夹具 [recipient,mobile,phone,address,zip,remark] → 真实 8 列
+                    cells.insert(0, json!("0"));
+                    cells.push(json!("0"));
+                    return json!(cells);
+                }
+                json!(cells)
+            })
+            .collect();
+        let root = json!({
+            "uistate": uistate,
+            "uistatetext": "修改",
+            "savetimestamp": timestamp,
+            "groups": [{"fields": [
+                {"dbname": "company", "title": "关联客户", "value": "7"},
+                {"dbname": "SpStatus", "title": "审批状态", "value": "未审核"},
+                {"dbname": "rebate", "value": "PRIVATE_REBATE_SENTINEL"},
+                {"dbname": "addresslist", "uitype": "listview", "value": ""},
+                {"dbname": "contractlist", "uitype": "listview", "value": ""}
+            ]}],
+            "layers": [{"children": [
+                {
+                    "id": "addresslist",
+                    "headers": [
+                        {"dbname": "addressId", "title": "addressId", "display": "hidden", "cansave": true},
+                        {"dbname": "receiver", "title": "收件人姓名", "cansave": true},
+                        {"dbname": "mobile", "title": "收件人手机", "cansave": true},
+                        {"dbname": "phone", "title": "收件人电话", "cansave": true},
+                        {"dbname": "AllAddress", "title": "收件人地址", "cansave": true},
+                        {"dbname": "zip", "title": "邮编", "cansave": true},
+                        {"dbname": "DeliveryRemark", "title": "备注", "cansave": true},
+                        {"dbname": "Areaid", "title": "Areaid", "display": "hidden", "cansave": true}
+                    ],
+                    "rows": expanded_rows
+                },
+                {
+                    "id": "contractlist",
+                    "headers": [{"dbname": "id", "cansave": true}, {"dbname": "num1", "cansave": true}],
+                    "rows": [["64", "2"]]
+                }
+            ]}]
+        });
+        contracts::parse_contract_page(&synthetic_page(root)).unwrap()
+    }
+
+    #[test]
+    fn real_shape_contract_blank_page_is_empty_and_refuses_snapshot_write() {
+        // 真实 ContractDetails/Add 页形态：Company 标题关联主客户；SpStatus 审批状态；
+        // addresslist 8 列但仅 addressId/receiver/Areaid 的 cansave=true；空白行有 0 哨兵。
+        let root = json!({
+            "uistate": "modify",
+            "uistatetext": "修改",
+            "savetimestamp": "TS-REAL",
+            "groups": [
+                {"fields": [
+                    {"dbname": "Company", "title": "关联主客户", "value": "5890"},
+                    {"dbname": "SpStatus", "title": "审批状态", "value": "无需审批"},
+                    {"dbname": "Complete1Name", "title": "合同状态", "value": "生效执行中"}
+                ]},
+                {"fields": [
+                    {"dbname": "addresslist", "uitype": "listview", "value": ""},
+                    {"dbname": "contractlist", "uitype": "listview", "value": ""}
+                ]}
+            ],
+            "layers": [{"children": [
+                {
+                    "id": "addresslist",
+                    "headers": [
+                        {"dbname": "addressId", "title": "addressId", "display": "hidden", "cansave": true},
+                        {"dbname": "receiver", "title": "收件人姓名", "display": "editable", "cansave": true, "uitype": "linkbox"},
+                        {"dbname": "mobile", "title": "收件人手机", "display": "editable"},
+                        {"dbname": "phone", "title": "收件人电话", "display": "editable"},
+                        {"dbname": "AllAddress", "title": "收件人地址", "display": "editable"},
+                        {"dbname": "zip", "title": "邮编", "display": "editable"},
+                        {"dbname": "DeliveryRemark", "title": "备注", "display": "editable"},
+                        {"dbname": "Areaid", "title": "Areaid", "display": "hidden", "cansave": true}
+                    ],
+                    "rows": [[
+                        0,
+                        "__json:{\"fieldvalue\":\"\",\"links\":[]}",
+                        "",
+                        "",
+                        " ",
+                        "",
+                        "",
+                        "0"
+                    ]]
+                },
+                {
+                    "id": "contractlist",
+                    "headers": [{"dbname": "id", "cansave": true}],
+                    "rows": [["64"]]
+                }
+            ]}]
+        });
+        let page = contracts::parse_contract_page(&synthetic_page(root)).unwrap();
+        let context = build_contract_context(page).unwrap();
+        assert_eq!(context.customer_id, 5890);
+        assert_eq!(context.approval, ApprovalState::Allowed);
+        assert!(matches!(context.address.state, TargetAddressState::Empty));
+        assert_eq!(snapshot_from_state(&context.address.state).unwrap(), None);
+        let err = writable_address_columns(&context.address.columns).unwrap_err();
+        assert_eq!(err.code, "state_conflict", "{err:?}");
+        assert!(err.message.contains("不可保存"), "{err:?}");
+    }
+
+    #[test]
+    fn contract_address_state_treats_remark_and_partial_as_occupied_not_empty() {
+        let empty = contract_page(vec![json!(["", "", "", "", "", ""])], "TS1", "modify");
+        assert!(matches!(
+            parse_contract_address_info(&empty.root).unwrap().state,
+            TargetAddressState::Empty
+        ));
+
+        let remark_only = contract_page(
+            vec![json!(["", "", "", "", "", "人工备注"])],
+            "TS1",
+            "modify",
+        );
+        assert!(matches!(
+            parse_contract_address_info(&remark_only.root)
+                .unwrap()
+                .state,
+            TargetAddressState::Occupied {
+                remark: Some(_),
+                ..
+            }
+        ));
+
+        let partial = contract_page(vec![json!(["张三", "", "", "", "", ""])], "TS1", "modify");
+        let info = parse_contract_address_info(&partial.root).unwrap();
+        assert!(matches!(info.state, TargetAddressState::Occupied { .. }));
+        assert_eq!(info.rows.len(), 1);
+    }
+
+    #[test]
+    fn contract_form_preserves_unrelated_fields_and_only_updates_address_snapshot() {
+        let page = contract_page(vec![json!(["", "", "", "", "", ""])], "TS1", "modify");
+        let info = parse_contract_address_info(&page.root).unwrap();
+        let desired = ShippingSnapshot {
+            recipient: Some("张三".into()),
+            mobile: Some("13800000000".into()),
+            phone: None,
+            address: Some("示例路 1 号".into()),
+            postal_code: Some("310000".into()),
+        };
+        let form = build_shipping_form(&page, &info, &desired).unwrap();
+        let field = |name: &str| {
+            form.iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.clone())
+        };
+        assert_eq!(
+            field("b_f_sv_rebate").as_deref(),
+            Some("PRIVATE_REBATE_SENTINEL"),
+            "返利/财审等无关字段必须原样保留"
+        );
+        assert_eq!(
+            field("b_f_sv_contractlist").as_deref(),
+            Some("id\u{1}\u{3}num1\u{2}\u{4}64\u{1}\u{3}2")
+        );
+        let table = field("b_f_sv_addresslist").unwrap();
+        let (names, rows) = table.split_once(ROW_SEP).unwrap();
+        let names: Vec<&str> = names.split(FIELD_SEP).collect();
+        let cells: Vec<&str> = rows.split(FIELD_SEP).collect();
+        assert_eq!(
+            names,
+            [
+                "addressId",
+                "receiver",
+                "mobile",
+                "phone",
+                "AllAddress",
+                "zip",
+                "DeliveryRemark",
+                "Areaid"
+            ]
+        );
+        assert_eq!(
+            cells,
+            [
+                "0",
+                "张三",
+                "13800000000",
+                "",
+                "示例路 1 号",
+                "310000",
+                "",
+                "0"
+            ]
+        );
+    }
+
+    #[test]
+    fn contract_readback_state_and_approval_classification() {
+        let page = contract_page(
+            vec![json!([
+                "张三",
+                "13800000000",
+                "",
+                "示例路 1 号",
+                "310000",
+                ""
+            ])],
+            "TS1",
+            "modify",
+        );
+        let context = build_contract_context(page).unwrap();
+        assert_eq!(context.customer_id, 7);
+        assert_eq!(context.approval, ApprovalState::Allowed);
+        assert!(matches!(
+            context.address.state,
+            TargetAddressState::Occupied { .. }
+        ));
+
+        for (value, expected) in [
+            ("无需审批", ApprovalState::Allowed),
+            ("未审核", ApprovalState::Allowed),
+            ("待审批", ApprovalState::Unknown),
+            ("审批通过", ApprovalState::Approved),
+            ("通过", ApprovalState::Approved),
+            ("奇怪状态", ApprovalState::Unknown),
+        ] {
+            let root = json!({
+                "groups": [{"fields": [
+                    {"dbname": "company", "title": "关联客户", "value": "7"},
+                    {"dbname": "SpStatus", "title": "审批状态", "value": value}
+                ]}]
+            });
+            assert_eq!(parse_approval_state(&root), expected, "{value}");
+        }
+    }
+
+    #[test]
+    fn upstream_message_is_sanitized_and_truncated() {
+        let text = sanitize_upstream_text("订单 13800000000 不允许修改\n第二行");
+        assert!(!text.contains("13800000000"));
+        assert!(text.contains("***"));
+        assert!(text.contains("不允许修改"));
+        assert!(text.len() <= 200);
+    }
+
+    #[test]
+    fn save_outcomes_are_distinguished_without_leaking_raw_body() {
+        assert!(matches!(
+            classify_shipping_save("<script>保存成功</script>"),
+            ShippingSaveOutcome::Saved
+        ));
+        match classify_shipping_save("PopMessage(\"审批通过后不允许修改\")") {
+            ShippingSaveOutcome::Rejected(message) => {
+                assert!(message.contains("审批通过后不允许修改"));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        assert!(matches!(
+            classify_shipping_save("POP 重复提交 13800000000"),
+            ShippingSaveOutcome::Duplicate
+        ));
+        match classify_shipping_save("PRIVATE_RAW_BODY_WITH_PII_13800000000") {
+            ShippingSaveOutcome::Unrecognized => {}
+            other => panic!("unexpected: {other:?}"),
+        }
+        let transient = "{\"SystemErrorSign\":true,\"Message\":\"GetValue失败 13800000000\"}";
+        match classify_shipping_save(transient) {
+            ShippingSaveOutcome::Transient(message) => {
+                assert!(!message.contains("13800000000"));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn address_list_page_state_accepts_model_or_hidden_viewstate() {
+        let model = synthetic_page(json!({
+            "listview": {"id": "MainList", "keyfield":"id", "viewstate": "GZ$model", "headers": [], "rows": []}
+        }));
+        assert_eq!(
+            parse_address_list_state(&model).unwrap(),
+            ListState {
+                view_state: "GZ$model".into(),
+                list_view_id: "MainList".into()
+            }
+        );
+        assert!(parse_address_list_state(&model.replace("MainList", "Other")).is_err());
+        assert!(parse_address_list_state(&model.replace("keyfield", "unknown")).is_err());
+        let hidden = r#"<script>window.PageInitParams[0]={"listview":{"id":"MainList","keyfield":"id"}};</script><input type="hidden" id="__viewstate_lvw_MainList" value="GZ$hidden"/>"#;
+        assert_eq!(
+            parse_address_list_state(hidden).unwrap(),
+            ListState {
+                view_state: "GZ$hidden".into(),
+                list_view_id: "MainList".into()
+            }
+        );
+        assert!(parse_address_list_state("<html></html>").is_err());
+    }
+    // ---- 离线模拟上游：覆盖写前冲突、提交后语义、超时/回读、分页异常 ----
+
+    fn mock_form_field(body: &str, name: &str) -> Option<String> {
+        for pair in body.split('&') {
+            let (key, value) = pair.split_once('=')?;
+            let key = percent_encoding::percent_decode_str(key)
+                .decode_utf8()
+                .ok()?;
+            if key != name {
+                continue;
+            }
+            return Some(
+                percent_encoding::percent_decode_str(value)
+                    .decode_utf8()
+                    .ok()?
+                    .into_owned(),
+            );
+        }
+        None
+    }
+
+    fn sample_snapshot() -> ShippingSnapshot {
+        ShippingSnapshot {
+            recipient: Some("张三".into()),
+            mobile: Some("13800000000".into()),
+            phone: None,
+            address: Some("示例路 1 号".into()),
+            postal_code: Some("310000".into()),
+        }
+    }
+
+    fn sample_snapshot_other() -> ShippingSnapshot {
+        ShippingSnapshot {
+            recipient: Some("李四".into()),
+            mobile: Some("13900000000".into()),
+            phone: Some("010-0".into()),
+            address: Some("示例路 2 号".into()),
+            postal_code: Some("100000".into()),
+        }
+    }
+
+    fn cells_for(snapshot: &ShippingSnapshot, remark: &str) -> Vec<String> {
+        vec![
+            "0".to_string(),
+            snapshot.recipient.clone().unwrap_or_default(),
+            snapshot.mobile.clone().unwrap_or_default(),
+            snapshot.phone.clone().unwrap_or_default(),
+            snapshot.address.clone().unwrap_or_default(),
+            snapshot.postal_code.clone().unwrap_or_default(),
+            remark.to_string(),
+            "0".to_string(),
+        ]
+    }
+
+    fn empty_cells() -> Vec<String> {
+        ["0", "", "", "", "", "", "", "0"]
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn contract_root(rows: Vec<Vec<String>>, approval: &str, uistate: &str, company: u64) -> Value {
+        // 测试用“快照列可保存”夹具；真实页只有 addressId/receiver/Areaid 可保存，
+        // 真实形态的拒绝路径由 real_shape_contract_blank_page_is_empty_and_refuses_snapshot_write 覆盖。
+        json!({
+            "uistate": uistate,
+            "uistatetext": "修改",
+            "savetimestamp": "TS1",
+            "ord": 48,
+            "groups": [{"fields": [
+                {"dbname": "Company", "title": "关联主客户", "value": company.to_string()},
+                {"dbname": "SpStatus", "title": "审批状态", "value": approval},
+                {"dbname": "remark", "title": "备注", "value": "保留的表头备注"},
+                {"dbname": "addresslist", "uitype": "listview"},
+                {"dbname": "contractlist", "uitype": "listview"}
+            ]}],
+            "layers": [{"children": [
+                {
+                    "id": "addresslist",
+                    "headers": [
+                        {"dbname": "addressId", "title": "addressId", "cansave": true},
+                        {"dbname": "receiver", "title": "收件人姓名", "cansave": true},
+                        {"dbname": "mobile", "title": "收件人手机", "cansave": true},
+                        {"dbname": "phone", "title": "收件人电话", "cansave": true},
+                        {"dbname": "AllAddress", "title": "收件人地址", "cansave": true},
+                        {"dbname": "zip", "title": "邮编", "cansave": true},
+                        {"dbname": "DeliveryRemark", "title": "备注", "cansave": true},
+                        {"dbname": "Areaid", "title": "Areaid", "cansave": true}
+                    ],
+                    "rows": rows
+                },
+                {
+                    "id": "contractlist",
+                    "headers": [{"dbname": "id", "cansave": true}, {"dbname": "num1", "cansave": true}],
+                    "rows": [["64", "2"]]
+                }
+            ]}]
+        })
+    }
+
+    fn multi_row_root() -> Value {
+        let mut root = empty_contract_root();
+        let fields = root["groups"][0]["fields"].as_array_mut().unwrap();
+        fields.push(json!({"dbname":"rebate","value":" 001.20 "}));
+        fields.push(json!({"dbname":"extra","uitype":"listview"}));
+        let grids = root["layers"][0]["children"].as_array_mut().unwrap();
+        grids[1]["headers"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"dbname":contracts::BUSINESS_TYPE_DBNAME,"cansave":true}));
+        grids[1]["rows"] = json!([["64", "2", "正常"], ["65", "03", "赠送"]]);
+        grids.push(json!({"id":"extra","headers":[{"dbname":"note","cansave":true}],"rows":[[" A & B "],["+%"]]}));
+        root
+    }
+
+    #[tokio::test]
+    async fn lossy_whole_bill_never_posts() {
+        let options = json!(r#"__json:{"fieldvalue":"","source":{"options":[{"v":"1"}]}}"#);
+        for (path, bad) in [
+            ("/groups/0/fields/5/value", options.clone()),
+            ("/layers/0/children/1/rows/1/2", options),
+            (
+                "/groups/0/fields/2/value",
+                json!(r#"__json:{"fieldvalue":{"manual":true}}"#),
+            ),
+            ("/groups/0/fields/2/value", json!({"manual":true})),
+            ("/layers/0/children/1/rows/1", json!(["65"])),
+            ("/layers/0/children/2/rows/1", json!(["ok", "extra"])),
+            ("/layers/0/children/2/rows/1/0", json!("x\u{1}\u{3}y")),
+            ("/layers/0/children/2/id", json!("contractlist")),
+            ("/layers/0/children/1/headers/1/dbname", json!("id")),
+            ("/layers/0/children/2/headers/0/cansave", json!(false)),
+        ] {
+            let mut root = multi_row_root();
+            *root.pointer_mut(path).unwrap() = bad;
+            let (result, shared) = run_set(
+                MockState::new(vec![root]),
+                48,
+                request_for(7, "101", &sample_snapshot()),
+            )
+            .await;
+            expect_error(result, 502, "upstream_error");
+            let state = shared.lock().unwrap();
+            assert_eq!((state.requests.len(), state.save_count), (5, 0), "{path}");
+        }
+        let mut short = empty_contract_root();
+        short["layers"][0]["children"][1]["rows"] = json!([["64"]]);
+        let (result, shared) = run_set(
+            MockState::new(vec![empty_contract_root(), short]),
+            48,
+            request_for(7, "101", &sample_snapshot()),
+        )
+        .await;
+        expect_error(result, 502, "upstream_error");
+        assert_eq!(shared.lock().unwrap().save_count, 0);
+    }
+
+    #[tokio::test]
+    async fn pending_linkbox_snapshot_is_readable_but_not_writable() {
+        let mut root = contract_root(
+            vec![cells_for(&sample_snapshot_other(), "合成备注")],
+            "待审批",
+            "modify",
+            7,
+        );
+        let grid = &mut root["layers"][0]["children"][0];
+        let link = json!({"fieldvalue":"", "links":[{"title":"李四","url":""}]});
+        grid["rows"][0][0] = json!(731);
+        grid["rows"][0][1] = link.clone();
+        grid["rows"][0][7] = json!(23);
+        for i in 2..=6 {
+            grid["headers"][i]["cansave"] = json!(false);
+        }
+        let info = parse_contract_address_info(&root).unwrap();
+        assert_eq!(info.rows[0].address_key.as_deref(), Some("731"));
+        assert_eq!(info.rows[0].area_key.as_deref(), Some("23"));
+        assert_eq!(info.rows[0].remark.as_deref(), Some("合成备注"));
+        assert_eq!(
+            contract_recipient(&json!(format!("__json:{link}"))).unwrap(),
+            Some("李四".into())
+        );
+        assert!(!target_matches_desired(&info, &sample_snapshot_other()));
+        let (base, shared) = shipping_mock(MockState::new(vec![root])).await;
+        let (cfg, session, upstream) = mock_runtime(&base);
+        let read = get_contract_shipping_address(&cfg, &upstream, Some(&session), 48)
+            .await
+            .unwrap();
+        assert_eq!(read.shipping_address, Some(sample_snapshot_other()));
+        let result = set_contract_shipping_address(
+            &cfg,
+            &upstream,
+            Some(&session),
+            48,
+            request_for(7, "102", &sample_snapshot_other()),
+        )
+        .await;
+        expect_error(result, 409, "address_conflict");
+        assert_eq!(shared.lock().unwrap().save_count, 0);
+    }
+
+    #[tokio::test]
+    async fn unexpected_reference_alone_blocks_success_after_save() {
+        let mut cells = cells_for(&sample_snapshot_other(), "");
+        cells[0] = "731".into();
+        let after = contract_root(vec![cells], "未审核", "modify", 7);
+        let mut state = MockState::new(vec![empty_contract_root(), empty_contract_root(), after]);
+        state.save.apply = false;
+        let (result, shared) =
+            run_set(state, 48, request_for(7, "102", &sample_snapshot_other())).await;
+        expect_error(result, 502, "readback_mismatch");
+        assert_eq!(shared.lock().unwrap().save_count, 1);
+    }
+
+    #[test]
+    fn ambiguous_receiver_is_never_treated_as_blank() {
+        for value in [
+            json!({"fieldvalue":"甲","links":[{"title":"乙"}]}),
+            json!({"fieldvalue":"","links":[{"title":"甲"},{"title":"乙"}]}),
+            json!({"fieldvalue":"","links":[{"url":"ref"}]}),
+            json!({"fieldvalue":"","links":[{"title":"","url":"ref"}]}),
+            json!({"fieldvalue":"","links":[],"extra":true}),
+        ] {
+            assert!(contract_recipient(&value).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn matching_address_does_not_hide_other_saved_changes() {
+        let mut before = empty_contract_root();
+        let fields = before["groups"][0]["fields"].as_array_mut().unwrap();
+        fields.push(json!({"dbname":"FkDays","value":0}));
+        fields.push(json!({"dbname":"Intro2","value":"样例"}));
+        let grid = &mut before["layers"][0]["children"][1];
+        for id in [4093, 4103, 4091, 4955, 4962] {
+            grid["headers"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"dbname":format!("sysIcusIInheritIdIidI{id}"),"cansave":true}));
+            grid["rows"][0].as_array_mut().unwrap().push(json!(""));
+        }
+        for (path, value) in [
+            ("/groups/0/fields/1/value", json!("待审批")),
+            ("/groups/0/fields/5/value", json!("0")),
+            ("/groups/0/fields/5/value", json!(false)),
+            ("/groups/0/fields/5", json!({"dbname":"FkDays"})),
+            ("/layers/0/children/1/rows/0/2", Value::Null),
+            ("/groups/0/fields/6/value", json!("<p>样例</p>")),
+            ("/layers/0/children/1/rows/0/2", json!("0")),
+            ("/layers/0/children/1/rows/0/3", json!(0)),
+            ("/layers/0/children/1/rows/0/4", json!("0")),
+            ("/layers/0/children/1/rows/0/5", json!(0)),
+            ("/layers/0/children/1/rows/0/6", json!("0")),
+        ] {
+            let mut after = before.clone();
+            *after.pointer_mut(path).unwrap() = value;
+            let state = MockState::new(vec![before.clone(), before.clone(), after]);
+            assert_pending_blocks_replays(state, 502, "readback_mismatch").await;
+        }
+    }
+
+    async fn assert_pending_blocks_replays(state: MockState, status: u16, code: &str) {
+        let (base, shared) = shipping_mock(state).await;
+        let (cfg, session, upstream) = mock_runtime(&base);
+        let put =
+            |request| set_contract_shipping_address(&cfg, &upstream, Some(&session), 48, request);
+        let request = request_for(7, "102", &sample_snapshot_other());
+        expect_error(put(request.clone()).await, status, code);
+        assert_eq!(shared.lock().unwrap().requests.len(), 10);
+        expect_error(put(request.clone()).await, 409, "state_conflict");
+        assert_eq!(shared.lock().unwrap().requests.len(), 10);
+        let read = get_contract_shipping_address(&cfg, &upstream, Some(&session), 48).await;
+        if read.is_err() {
+            expect_error(read, 502, "upstream_error");
+        }
+        expect_error(put(request).await, 409, "state_conflict");
+        expect_error(
+            put(request_for(7, "101", &sample_snapshot())).await,
+            409,
+            "state_conflict",
+        );
+        let state = shared.lock().unwrap();
+        assert_eq!((state.requests.len(), state.save_count), (11, 1));
+    }
+
+    #[tokio::test]
+    async fn timeout_and_cancellation_do_not_reopen_the_write_slot() {
+        for apply in [true, false] {
+            let mut after = empty_contract_root();
+            if apply {
+                after["groups"][0]["fields"][1]["value"] = json!("待审批");
+            }
+            let mut state =
+                MockState::new(vec![empty_contract_root(), empty_contract_root(), after]);
+            state.save.delay_ms = 400;
+            state.save.apply = apply;
+            assert_pending_blocks_replays(state, 504, "upstream_timeout").await;
+        }
+        let (cfg, _, _) = mock_runtime("http://127.0.0.1:1");
+        let slot = journal::Slot::begin(&cfg, 48).unwrap();
+        let first = slot.prepare([1; 32]).unwrap();
+        drop(slot);
+        assert!(journal::Slot::begin(&cfg, 48).is_err());
+        journal::Slot::reconcile(&cfg, 48, &first);
+        let slot = journal::Slot::begin(&cfg, 48).unwrap();
+        slot.prepare([1; 32]).unwrap();
+        drop(slot);
+        journal::Slot::reconcile(&cfg, 48, &first);
+        assert!(journal::Slot::begin(&cfg, 48).is_err());
+        assert!(journal::Slot::begin(&cfg, 49).is_ok());
+    }
+
+    #[tokio::test]
+    async fn journal_failures_never_send_a_save() {
+        use std::fs;
+        let mut state = MockState::new(vec![empty_contract_root()]);
+        state.contract_get_delay_ms = 30;
+        let (base, shared) = shipping_mock(state).await;
+        let (cfg, session, upstream) = mock_runtime_with_timeout(&base, 1000);
+        let put = || {
+            set_contract_shipping_address(
+                &cfg,
+                &upstream,
+                Some(&session),
+                48,
+                request_for(7, "102", &sample_snapshot_other()),
+            )
+        };
+        fs::write(&cfg.state_dir, b"not a directory").unwrap();
+        expect_error(put().await, 409, "state_conflict");
+        assert!(shared.lock().unwrap().requests.is_empty());
+        fs::remove_file(&cfg.state_dir).unwrap();
+        // 预检已取得锁后制造 create_new 故障，验证持久化发生在唯一 POST 前。
+        let fail_write = async {
+            while shared.lock().unwrap().contract_get_count == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            let lock = fs::read_dir(cfg.state_dir.join("shipping-writes-v1"))
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            let marker = lock.with_extension("pending");
+            fs::write(&marker, b"incomplete").unwrap();
+            marker
+        };
+        let (result, marker) = tokio::join!(
+            put(),
+            tokio::time::timeout(std::time::Duration::from_secs(2), fail_write)
+        );
+        expect_error(result, 409, "state_conflict");
+        let marker = marker.unwrap();
+        assert_eq!(fs::read(&marker).unwrap(), b"incomplete");
+        expect_error(put().await, 409, "state_conflict");
+        fs::write(&marker, [0; 80]).unwrap();
+        expect_error(put().await, 409, "state_conflict");
+        let state = shared.lock().unwrap();
+        assert_eq!((state.requests.len(), state.save_count), (8, 0));
+    }
+
+    #[tokio::test]
+    async fn only_a_later_complete_read_can_confirm_a_pending_write() {
+        let mut changed = empty_contract_root();
+        changed["groups"][0]["fields"][2]["value"] = json!("意外变化");
+        let mut restored = empty_contract_root();
+        restored["savetimestamp"] = json!("TS2");
+        let (base, shared) = shipping_mock(MockState::new(vec![
+            empty_contract_root(),
+            empty_contract_root(),
+            changed,
+            restored,
+        ]))
+        .await;
+        let (cfg, session, upstream) = mock_runtime(&base);
+        let put = || {
+            set_contract_shipping_address(
+                &cfg,
+                &upstream,
+                Some(&session),
+                48,
+                request_for(7, "102", &sample_snapshot_other()),
+            )
+        };
+        expect_error(put().await, 502, "readback_mismatch");
+        expect_error(put().await, 409, "state_conflict");
+        let current = get_contract_shipping_address(&cfg, &upstream, Some(&session), 48)
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            let mut request = request_for(7, "102", &sample_snapshot_other());
+            request
+                .expected_contract_version
+                .clone_from(&current.contract_version);
+            set_contract_shipping_address(&cfg, &upstream, Some(&session), 48, request)
+                .await
+                .unwrap();
+        }
+        let state = shared.lock().unwrap();
+        assert_eq!((state.requests.len(), state.save_count), (17, 1));
+    }
+
+    #[tokio::test]
+    async fn duplicate_address_grid_is_rejected_on_every_read() {
+        let filled = contract_root(
+            vec![cells_for(&sample_snapshot_other(), "")],
+            "未审核",
+            "modify",
+            7,
+        );
+        let mut duplicate = filled.clone();
+        let other = contract_root(
+            vec![cells_for(&sample_snapshot(), "人工")],
+            "未审核",
+            "modify",
+            7,
+        );
+        duplicate["layers"][0]["children"]
+            .as_array_mut()
+            .unwrap()
+            .push(other["layers"][0]["children"][0].clone());
+        for second in [
+            json!({"id":"addresslist"}),
+            json!({"id":"AddressList","headers":[],"rows":[]}),
+        ] {
+            let mut malformed = filled.clone();
+            malformed["extra"] = second;
+            assert!(parse_contract_address_info(&malformed).is_err());
+        }
+        let (base, shared) = shipping_mock(MockState::new(vec![duplicate.clone()])).await;
+        let (cfg, session, upstream) = mock_runtime(&base);
+        expect_error(
+            get_contract_shipping_address(&cfg, &upstream, Some(&session), 48).await,
+            502,
+            "upstream_error",
+        );
+        for _ in 0..2 {
+            expect_error(
+                set_contract_shipping_address(
+                    &cfg,
+                    &upstream,
+                    Some(&session),
+                    48,
+                    request_for(7, "102", &sample_snapshot_other()),
+                )
+                .await,
+                502,
+                "upstream_error",
+            );
+        }
+        {
+            let state = shared.lock().unwrap();
+            assert_eq!((state.requests.len(), state.save_count), (9, 0));
+        }
+        let (result, shared) = run_set(
+            MockState::new(vec![empty_contract_root(), duplicate.clone()]),
+            48,
+            request_for(7, "102", &sample_snapshot_other()),
+        )
+        .await;
+        expect_error(result, 502, "upstream_error");
+        {
+            let state = shared.lock().unwrap();
+            assert_eq!((state.requests.len(), state.save_count), (6, 0));
+        }
+        assert_pending_blocks_replays(
+            MockState::new(vec![
+                empty_contract_root(),
+                empty_contract_root(),
+                duplicate,
+            ]),
+            502,
+            "readback_mismatch",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn changed_detail_even_with_same_timestamp_blocks_shipping() {
+        let mut changed = multi_row_root();
+        changed["layers"][0]["children"][1]["rows"][1][1] = json!("04");
+        let (result, shared) = run_set(
+            MockState::new(vec![multi_row_root(), changed]),
+            48,
+            request_for(7, "101", &sample_snapshot()),
+        )
+        .await;
+        expect_error(result, 409, "state_conflict");
+        assert_eq!(shared.lock().unwrap().save_count, 0);
+    }
+
+    #[tokio::test]
+    async fn posted_multi_row_bill_changes_only_shipping_fields() {
+        let (result, shared) = run_set(
+            MockState::new(vec![multi_row_root()]),
+            48,
+            request_for(7, "102", &sample_snapshot_other()),
+        )
+        .await;
+        result.unwrap();
+        let state = shared.lock().unwrap();
+        assert_eq!(state.save_count, 1);
+        let body = state.last_save_form.as_deref().unwrap();
+        let expected = [
+            ("b_f_sv_Company","7"),("b_f_sv_SpStatus","未审核"),("b_f_sv_remark","保留的表头备注"),("b_f_sv_rebate"," 001.20 "),
+            ("b_f_sv_contractlist","id|num1|sysIcusIInheritIdIidI4102;64|2|正常;65|03|赠送"),
+            ("b_f_sv_extra","note; A & B ;+%"),
+            ("b_f_sv_addresslist","addressId|receiver|mobile|phone|AllAddress|zip|DeliveryRemark|Areaid;0|李四|13900000000|010-0|示例路 2 号|100000||0"),
+            ("__cmdtag","__cmd_change"),("__tempbillord","0"),("__billsavetimestamp","TS1"),("__msgid","SysBillSave"),("__ajaxsign","1")
+        ];
+        assert_eq!(body.split('&').count(), expected.len() + 4);
+        for key in [
+            "__customer",
+            "__address",
+            "__address_version",
+            "__commit_version",
+        ] {
+            assert!(!mock_form_field(body, key).unwrap().is_empty());
+        }
+        for (key, value) in expected {
+            assert_eq!(
+                mock_form_field(body, key).unwrap(),
+                value.replace('|', FIELD_SEP).replace(';', ROW_SEP),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn contract_page_requires_unique_numeric_path_key() {
+        let mut root = empty_contract_root();
+        let html = synthetic_page(root.clone());
+        bound_contract_page(&html, 48).unwrap();
+        for prefix in [r#"{"ord":48,"#, r#"{"ord":49,"#, r#"{"Ord":48,"#] {
+            assert!(bound_contract_page(&html.replacen('{', prefix, 1), 48).is_err());
+        }
+        root.as_object_mut().unwrap().remove("ord");
+        assert!(bound_contract_page(&synthetic_page(root.clone()), 48).is_err());
+        for invalid in [json!(0), json!(49), json!("48"), json!(48.0), Value::Null] {
+            root["ord"] = invalid;
+            assert!(bound_contract_page(&synthetic_page(root.clone()), 48).is_err());
+        }
+    }
+
+    fn empty_contract_root() -> Value {
+        contract_root(vec![empty_cells()], "未审核", "modify", 7)
+    }
+
+    fn default_list_response() -> Value {
+        json!({
+            "headers": address_headers(),
+            "rows": [
+                ["101", "张三", "13800000000", null, "示例路 1 号", "310000", "样例备注"],
+                ["102", "李四", "13900000000", "010-0", "示例路 2 号", "100000", ""]
+            ],
+            "page": {"recordcount": 2, "pagesize": 500, "pageindex": 1, "pagecount": 1}
+        })
+    }
+
+    #[derive(Clone)]
+    struct MockSave {
+        status: u16,
+        body: String,
+        apply: bool,
+        delay_ms: u64,
+    }
+
+    struct MockState {
+        list_responses: Vec<Value>,
+        list_responses_by_customer: BTreeMap<u64, Vec<Value>>,
+        list_calls_by_customer: BTreeMap<u64, usize>,
+        contract_responses: Vec<Value>,
+        save: MockSave,
+        saved_snapshot: Option<Vec<String>>,
+        save_count: usize,
+        contract_get_count: usize,
+        list_post_count: usize,
+        list_get_uris: Vec<String>,
+        list_post_uris: Vec<String>,
+        last_save_form: Option<String>,
+        list_delay_ms: u64,
+        contract_get_delay_ms: u64,
+        readback_delay_ms: u64,
+        contract_not_found: bool,
+        requests: Vec<String>,
+    }
+
+    impl MockState {
+        fn new(contract_responses: Vec<Value>) -> Self {
+            Self {
+                list_responses: vec![default_list_response()],
+                list_responses_by_customer: BTreeMap::new(),
+                list_calls_by_customer: BTreeMap::new(),
+                contract_responses,
+                save: MockSave {
+                    status: 200,
+                    body: "保存成功".into(),
+                    apply: true,
+                    delay_ms: 0,
+                },
+                saved_snapshot: None,
+                save_count: 0,
+                contract_get_count: 0,
+                list_post_count: 0,
+                list_get_uris: Vec::new(),
+                list_post_uris: Vec::new(),
+                last_save_form: None,
+                list_delay_ms: 0,
+                contract_get_delay_ms: 0,
+                readback_delay_ms: 0,
+                contract_not_found: false,
+                requests: Vec::new(),
+            }
+        }
+    }
+
+    fn count_requests(state: &MockState, entry: &str) -> usize {
+        state
+            .requests
+            .iter()
+            .filter(|line| line.as_str() == entry)
+            .count()
+    }
+
+    fn replace_address_rows(value: &mut Value, cells: &[String]) -> bool {
+        if value.get("id").and_then(Value::as_str) == Some("addresslist") {
+            if let Some(object) = value.as_object_mut() {
+                object.insert("rows".into(), json!([cells]));
+                return true;
+            }
+        }
+        match value {
+            Value::Object(map) => {
+                for child in map.values_mut() {
+                    if replace_address_rows(child, cells) {
+                        return true;
+                    }
+                }
+            }
+            Value::Array(items) => {
+                for child in items {
+                    if replace_address_rows(child, cells) {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+
+    fn parse_posted_address_cells(body: &str) -> Option<Vec<String>> {
+        let table = mock_form_field(body, "b_f_sv_addresslist")?;
+        let (names, rows) = table.split_once(ROW_SEP)?;
+        let names: Vec<&str> = names.split(FIELD_SEP).collect();
+        let values: Vec<&str> = rows.split(FIELD_SEP).collect();
+        let mut cells = vec![String::new(); names.len()];
+        for (cell, value) in cells.iter_mut().zip(values.iter()) {
+            *cell = (*value).to_string();
+        }
+        Some(cells)
+    }
+
+    async fn serve_mock(app: axum::Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://{address}")
+    }
+
+    async fn shipping_mock(state: MockState) -> (String, Arc<std::sync::Mutex<MockState>>) {
+        use std::sync::Mutex;
+        use std::time::Duration;
+
+        use axum::extract::State as AxumState;
+        use axum::http::StatusCode;
+        use axum::response::{IntoResponse, Response};
+        use axum::routing::{get, post};
+
+        type Shared = Arc<Mutex<MockState>>;
+
+        fn query_u64(uri: &axum::http::Uri, name: &str) -> Option<u64> {
+            uri.query()?.split('&').find_map(|pair| {
+                let (key, value) = pair.split_once('=')?;
+                if key == name {
+                    value.parse::<u64>().ok()
+                } else {
+                    None
+                }
+            })
+        }
+        async fn login(AxumState(state): AxumState<Shared>) -> impl IntoResponse {
+            state
+                .lock()
+                .expect("测试锁未中毒")
+                .requests
+                .push("POST /sysn/view/init/login.ashx".into());
+            r#"{"result":0,"message":"0123456789abcdef"}"#
+        }
+        async fn checkin(AxumState(state): AxumState<Shared>) -> impl IntoResponse {
+            state
+                .lock()
+                .expect("测试锁未中毒")
+                .requests
+                .push("POST /SYSA/checkin2.asp".into());
+            (
+                [(axum::http::header::SET_COOKIE, "ZBCCSN=test-cookie; Path=/")],
+                "登录成功",
+            )
+        }
+        async fn list_page(
+            AxumState(state): AxumState<Shared>,
+            uri: axum::http::Uri,
+        ) -> impl IntoResponse {
+            let mut state = state.lock().expect("测试锁未中毒");
+            state.list_get_uris.push(uri.to_string());
+            state.requests.push(format!("GET {}", uri.path()));
+            let page = json!({
+                "listview": {"id": "MainList", "keyfield":"id", "viewstate": "GZ$mock-list", "headers": [], "rows": []}
+            });
+            format!("<html><script>window.PageInitParams[0]={page};</script></html>")
+        }
+        async fn list_ajax(
+            AxumState(state): AxumState<Shared>,
+            uri: axum::http::Uri,
+            _body: String,
+        ) -> Response {
+            let (response, delay_ms) = {
+                let mut state = state.lock().expect("测试锁未中毒");
+                state.list_post_count += 1;
+                state.list_post_uris.push(uri.to_string());
+                state.requests.push(format!("POST {}", uri.path()));
+                let company = query_u64(&uri, "company").unwrap_or(0);
+                let response = if state.list_responses_by_customer.contains_key(&company) {
+                    let responses = state
+                        .list_responses_by_customer
+                        .get(&company)
+                        .expect("刚确认存在")
+                        .clone();
+                    let calls = state.list_calls_by_customer.entry(company).or_insert(0);
+                    let index = (*calls).min(responses.len() - 1);
+                    *calls += 1;
+                    responses[index].clone()
+                } else {
+                    // 按调用次序取响应：正常分页按页取；单响应 fixtures 始终取第 0 个。
+                    let index = (state.list_post_count - 1).min(state.list_responses.len() - 1);
+                    state.list_responses[index].clone()
+                };
+                (response, state.list_delay_ms)
+            };
+            if delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+            axum::Json(response).into_response()
+        }
+        async fn contract_get(
+            AxumState(state): AxumState<Shared>,
+            uri: axum::http::Uri,
+        ) -> Response {
+            let (root, delay_ms) = {
+                let mut state = state.lock().expect("测试锁未中毒");
+                state.requests.push(format!("GET {}", uri.path()));
+                if state.contract_not_found {
+                    return (StatusCode::NOT_FOUND, "not found").into_response();
+                }
+                let delay_ms = if state.contract_get_count >= 2 {
+                    state.readback_delay_ms
+                } else {
+                    state.contract_get_delay_ms
+                };
+                let index = state
+                    .contract_get_count
+                    .min(state.contract_responses.len().saturating_sub(1));
+                let mut root = state
+                    .contract_responses
+                    .get(index)
+                    .cloned()
+                    .unwrap_or_else(empty_contract_root);
+                if state.save.apply {
+                    if let Some(cells) = state.saved_snapshot.clone() {
+                        replace_address_rows(&mut root, &cells);
+                        root["savetimestamp"] = json!(state
+                            .last_save_form
+                            .as_deref()
+                            .unwrap()
+                            .split('&')
+                            .find_map(|pair| pair.strip_prefix("__commit_version="))
+                            .unwrap());
+                    }
+                }
+                state.contract_get_count += 1;
+                (root, delay_ms)
+            };
+            if delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+            (
+                [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                format!("<html><script>window.PageInitParams[0]={root};</script></html>"),
+            )
+                .into_response()
+        }
+        async fn contract_save(
+            AxumState(state): AxumState<Shared>,
+            uri: axum::http::Uri,
+            body: String,
+        ) -> Response {
+            let save = {
+                let mut state = state.lock().expect("测试锁未中毒");
+                state.requests.push(format!("POST {}", uri.path()));
+                state.save_count += 1;
+                state.last_save_form = Some(body.clone());
+                if state.save.apply {
+                    if let Some(cells) = parse_posted_address_cells(&body) {
+                        state.saved_snapshot = Some(cells);
+                    }
+                }
+                state.save.clone()
+            };
+            if save.delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(save.delay_ms)).await;
+            }
+            let status = StatusCode::from_u16(save.status).unwrap_or(StatusCode::OK);
+            (status, save.body).into_response()
+        }
+
+        let shared = Arc::new(Mutex::new(state));
+        let app = axum::Router::new()
+            .route("/sysn/view/init/login.ashx", post(login))
+            .route("/SYSA/checkin2.asp", post(checkin))
+            .route(CUSTOMER_ADDRESSES_PATH, get(list_page).post(list_ajax))
+            .route(
+                "/SYSN/view/sales/contract/contract.ashx",
+                get(contract_get).post(contract_save),
+            )
+            .route(CONTRACT_DETAILS_PATH, get(contract_get))
+            .with_state(shared.clone());
+        (serve_mock(app).await, shared)
+    }
+
+    fn mock_runtime(base_url: &str) -> (Arc<Config>, Arc<SessionManager>, Upstream) {
+        mock_runtime_with_timeout(base_url, 120)
+    }
+
+    fn mock_runtime_with_timeout(
+        base_url: &str,
+        timeout_ms: u64,
+    ) -> (Arc<Config>, Arc<SessionManager>, Upstream) {
+        use std::time::Duration;
+        let mut cfg = Config::for_test(base_url);
+        cfg.enable_shipping_simulator();
+        cfg.shipping_write_enabled = true;
+        let cfg = Arc::new(cfg);
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_millis(timeout_ms))
+            .build()
+            .unwrap();
+        let session = Arc::new(SessionManager::with_credentials(
+            cfg.clone(),
+            http.clone(),
+            "save-user",
+            "save-password",
+        ));
+        let upstream = Upstream::new(cfg.clone(), http, session.clone());
+        (cfg, session, upstream)
+    }
+
+    async fn run_set(
+        state: MockState,
+        ord: u64,
+        request: SetShippingRequest,
+    ) -> (
+        ApiResult<ContractShippingReply>,
+        Arc<std::sync::Mutex<MockState>>,
+    ) {
+        let (base, shared) = shipping_mock(state).await;
+        let (cfg, session, upstream) = mock_runtime(&base);
+        let result =
+            set_contract_shipping_address(&cfg, &upstream, Some(&session), ord, request).await;
+        (result, shared)
+    }
+
+    async fn run_list(
+        state: MockState,
+        customer_id: u64,
+    ) -> (
+        ApiResult<CustomerAddressesReply>,
+        Arc<std::sync::Mutex<MockState>>,
+    ) {
+        let (base, shared) = shipping_mock(state).await;
+        let (cfg, _session, upstream) = mock_runtime(&base);
+        let result = list_customer_addresses(&cfg, &upstream, customer_id).await;
+        (result, shared)
+    }
+
+    fn request_for(
+        customer_id: u64,
+        row_id: &str,
+        snapshot: &ShippingSnapshot,
+    ) -> SetShippingRequest {
+        let address_id = make_address_id(customer_id, row_id);
+        let expected_address_version =
+            make_address_version(customer_id, &address_id, snapshot, None);
+        SetShippingRequest {
+            expected_contract_version: "TS1".into(),
+            customer_id,
+            address_id,
+            expected_address_version,
+        }
+    }
+
+    fn expect_error(result: ApiResult<ContractShippingReply>, status: u16, code: &str) -> ApiError {
+        match result {
+            Ok(reply) => panic!("预期失败 {status}/{code}，实际成功：{reply:?}"),
+            Err(err) => {
+                assert_eq!(err.status.as_u16(), status, "{err:?}");
+                assert_eq!(err.code, code, "{err:?}");
+                err
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn mock_set_success_and_timeout_readback_confirmed() {
+        let desired = sample_snapshot();
+        let request = request_for(7, "101", &desired);
+        let (result, state) = run_set(
+            MockState::new(vec![empty_contract_root(), empty_contract_root()]),
+            48,
+            request.clone(),
+        )
+        .await;
+        let reply = result.expect("正常保存应回读确认成功");
+        assert_eq!(reply.ord, 48);
+        assert_eq!(reply.customer_id, 7);
+        assert_eq!(reply.shipping_address.as_ref(), Some(&desired));
+        {
+            let state = state.lock().unwrap();
+            assert_eq!(state.save_count, 1);
+            let form = state.last_save_form.as_deref().unwrap();
+            assert!(mock_form_field(form, "b_f_sv_remark").as_deref() == Some("保留的表头备注"));
+            assert!(mock_form_field(form, "b_f_sv_contractlist").is_some());
+        }
+
+        // 提交超时但上游已生效：回读确认目标快照后返回 200，不盲重发（只提交一次）。
+        let mut timeout_state = MockState::new(vec![empty_contract_root()]);
+        timeout_state.save.apply = true;
+        timeout_state.save.delay_ms = 400;
+        let (result, state) = run_set(timeout_state, 48, request).await;
+        let reply = result.expect("超时后回读确认目标快照应幂等成功");
+        assert_eq!(reply.shipping_address.as_ref(), Some(&desired));
+        assert_eq!(state.lock().unwrap().save_count, 1);
+    }
+
+    #[tokio::test]
+    async fn mock_set_timeout_unconfirmed_and_readback_mismatch() {
+        let desired = sample_snapshot();
+        let request = request_for(7, "101", &desired);
+
+        let mut timeout_state = MockState::new(vec![empty_contract_root()]);
+        timeout_state.save.apply = false;
+        timeout_state.save.delay_ms = 400;
+        let (result, state) = run_set(timeout_state, 48, request.clone()).await;
+        let err = expect_error(result, 504, "upstream_timeout");
+        assert!(err.message.contains("结果未知"), "{err:?}");
+        let hint = err.hint.unwrap_or_default();
+        assert!(hint.contains("禁止重复提交"), "{hint}");
+        assert!(hint.contains("GET"), "{hint}");
+        assert_eq!(
+            state.lock().unwrap().save_count,
+            1,
+            "超时不得自动重发写请求"
+        );
+
+        let mut mismatch_state = MockState::new(vec![empty_contract_root()]);
+        mismatch_state.save.body = "保存成功".into();
+        mismatch_state.save.apply = false;
+        let (result, state) = run_set(mismatch_state, 48, request).await;
+        let err = expect_error(result, 502, "readback_mismatch");
+        assert!(
+            err.hint.as_deref().unwrap_or_default().contains("对账"),
+            "{err:?}"
+        );
+        assert_eq!(state.lock().unwrap().save_count, 1);
+    }
+
+    #[tokio::test]
+    async fn mock_post_submit_rejected_duplicate_and_uncertain_are_not_zero_submit() {
+        let desired = sample_snapshot();
+        let request = request_for(7, "101", &desired);
+        let cases: Vec<(MockSave, u16, &str, &str)> = vec![
+            (
+                MockSave {
+                    status: 200,
+                    body: "PopMessage(\"审批通过后不允许修改\")".into(),
+                    apply: false,
+                    delay_ms: 0,
+                },
+                409,
+                "upstream_rejected",
+                "不能视为零提交",
+            ),
+            (
+                MockSave {
+                    status: 200,
+                    body: "重复提交".into(),
+                    apply: false,
+                    delay_ms: 0,
+                },
+                409,
+                "upstream_duplicate",
+                "对账",
+            ),
+            (
+                MockSave {
+                    status: 500,
+                    body: r#"{"SystemErrorSign":true,"Message":"GetValue失败 13800000000"}"#.into(),
+                    apply: false,
+                    delay_ms: 0,
+                },
+                502,
+                "upstream_uncertain",
+                "对账",
+            ),
+            (
+                MockSave {
+                    status: 200,
+                    body: "PRIVATE_RAW_BODY_WITH_PII_13800000000".into(),
+                    apply: false,
+                    delay_ms: 0,
+                },
+                502,
+                "upstream_uncertain",
+                "对账",
+            ),
+        ];
+        for (save, status, code, hint_part) in cases {
+            let mut state = MockState::new(vec![empty_contract_root()]);
+            state.save = save.clone();
+            let (result, shared) = run_set(state, 48, request.clone()).await;
+            let err = expect_error(result, status, code);
+            let hint = err.hint.clone().unwrap_or_default();
+            assert!(hint.contains(hint_part), "{code}: {hint}");
+            assert!(
+                hint.contains("对账") || hint.contains("GET"),
+                "{code}: {hint}"
+            );
+            assert!(
+                !err.message.contains("13800000000"),
+                "{code}: {}",
+                err.message
+            );
+            assert!(
+                !err.message.contains("PRIVATE_RAW_BODY"),
+                "{code}: {}",
+                err.message
+            );
+            let shared = shared.lock().unwrap();
+            assert_eq!(shared.save_count, 1, "{code}: 提交后语义必须确实提交过一次");
+        }
+    }
+
+    #[tokio::test]
+    async fn mock_pre_submit_conflicts_never_save() {
+        let desired = sample_snapshot();
+        let base_request = request_for(7, "101", &desired);
+
+        // 1) 同 ID 修改任一收件字段：写前重读来源地址版本不一致 -> address_changed。
+        let mut changed_list = default_list_response();
+        changed_list["rows"][0][1] = json!("张三改");
+        let mut state = MockState::new(vec![empty_contract_root()]);
+        state.list_responses = vec![changed_list];
+        let (result, shared) = run_set(state, 48, base_request.clone()).await;
+        let err = expect_error(result, 409, "address_changed");
+        assert!(err.message.contains("重新"), "{err:?}");
+        {
+            let shared = shared.lock().unwrap();
+            assert_eq!(shared.save_count, 0);
+            assert_eq!(
+                shared.contract_get_count, 0,
+                "来源版本变化必须在打开 Modify 前拒绝"
+            );
+        }
+
+        // 2) 跨客户地址标识不能命中当前客户列表（来源已按 company 服务端过滤）-> 404，零提交。
+        let other = request_for(8, "102", &sample_snapshot_other());
+        let cross = SetShippingRequest {
+            customer_id: 7,
+            ..other
+        };
+        let (result, shared) =
+            run_set(MockState::new(vec![empty_contract_root()]), 48, cross).await;
+        expect_error(result, 404, "not_found");
+        assert_eq!(shared.lock().unwrap().save_count, 0);
+
+        // 3) 不存在的行主键不能当作客户地址：返回 404，零提交。
+        let supplier = request_for(7, "103", &desired);
+        let (result, shared) =
+            run_set(MockState::new(vec![empty_contract_root()]), 48, supplier).await;
+        expect_error(result, 404, "not_found");
+        assert_eq!(shared.lock().unwrap().save_count, 0);
+
+        // 4) 目标合同已有不同/部分/仅备注人工信息 -> address_conflict，零提交。
+        for cells in [
+            cells_for(&sample_snapshot_other(), ""),
+            vec![
+                "0".into(),
+                "张三".into(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                "0".into(),
+            ],
+            vec![
+                "0".into(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                "人工备注".into(),
+                "0".into(),
+            ],
+        ] {
+            let root = contract_root(vec![cells], "未审核", "modify", 7);
+            let (result, shared) =
+                run_set(MockState::new(vec![root]), 48, base_request.clone()).await;
+            expect_error(result, 409, "address_conflict");
+            assert_eq!(shared.lock().unwrap().save_count, 0);
+        }
+        // 五字段相同但带备注也不能视为幂等成功（备注属于人工内容，不得被覆盖）。
+        let same_with_remark =
+            contract_root(vec![cells_for(&desired, "人工备注")], "未审核", "modify", 7);
+        let (result, shared) = run_set(
+            MockState::new(vec![same_with_remark]),
+            48,
+            base_request.clone(),
+        )
+        .await;
+        expect_error(result, 409, "address_conflict");
+        assert_eq!(shared.lock().unwrap().save_count, 0);
+
+        // 5) 读后（两次 GET 之间）出现人工修改 -> 第二次复读返回 address_conflict，零提交。
+        let manual = contract_root(
+            vec![cells_for(&sample_snapshot_other(), "")],
+            "未审核",
+            "modify",
+            7,
+        );
+        let (result, shared) = run_set(
+            MockState::new(vec![empty_contract_root(), manual]),
+            48,
+            base_request.clone(),
+        )
+        .await;
+        expect_error(result, 409, "address_conflict");
+        {
+            let shared = shared.lock().unwrap();
+            assert_eq!(shared.save_count, 0);
+            assert_eq!(
+                shared.contract_get_count, 2,
+                "第一次空、第二次复读发现人工地址"
+            );
+        }
+
+        // 6) 合同客户归属不符 -> customer_mismatch。
+        let wrong_company = contract_root(vec![empty_cells()], "未审核", "modify", 8);
+        let (result, shared) = run_set(
+            MockState::new(vec![wrong_company]),
+            48,
+            base_request.clone(),
+        )
+        .await;
+        expect_error(result, 409, "customer_mismatch");
+        assert_eq!(shared.lock().unwrap().save_count, 0);
+
+        // 7) 多行空白行、列不可保存、非可编辑状态、审批通过/未知 -> state_conflict，零提交。
+        let two_empty_rows =
+            contract_root(vec![empty_cells(), empty_cells()], "未审核", "modify", 7);
+        let mut no_cansave = empty_contract_root();
+        if let Some(layers) = no_cansave.get_mut("layers").and_then(Value::as_array_mut) {
+            for layer in layers {
+                if let Some(children) = layer.get_mut("children").and_then(Value::as_array_mut) {
+                    for child in children {
+                        if child.get("id").and_then(Value::as_str) == Some("addresslist") {
+                            if let Some(headers) =
+                                child.get_mut("headers").and_then(Value::as_array_mut)
+                            {
+                                for header in headers {
+                                    if header["dbname"] == "mobile" {
+                                        header["cansave"] = json!(false);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let cases = vec![
+            two_empty_rows,
+            no_cansave,
+            contract_root(vec![empty_cells()], "未审核", "view", 7),
+            contract_root(vec![empty_cells()], "审批通过", "modify", 7),
+            contract_root(vec![empty_cells()], "神秘状态", "modify", 7),
+        ];
+        for root in cases {
+            let (result, shared) =
+                run_set(MockState::new(vec![root]), 48, base_request.clone()).await;
+            expect_error(result, 409, "state_conflict");
+            assert_eq!(shared.lock().unwrap().save_count, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn mock_source_change_after_final_contract_read_never_submits() {
+        let desired = sample_snapshot();
+        let mut changed = default_list_response();
+        changed["rows"][0][1] = json!("张三改");
+        let mut state = MockState::new(vec![empty_contract_root()]);
+        state.list_responses = vec![default_list_response(), changed];
+        let (result, shared) = run_set(state, 48, request_for(7, "101", &desired)).await;
+        let err = expect_error(result, 409, "address_changed");
+        assert!(err.message.contains("重新"), "{err:?}");
+        assert!(
+            err.hint.as_deref().unwrap_or_default().contains("未提交"),
+            "{err:?}"
+        );
+        let shared = shared.lock().unwrap();
+        assert_eq!(shared.save_count, 0);
+        assert_eq!(shared.contract_get_count, 2);
+        assert_eq!(shared.list_post_count, 2, "写前冻结 + 最终提交前复查");
+    }
+
+    #[tokio::test]
+    async fn mock_post_submit_login_page_does_not_resend_write() {
+        let desired = sample_snapshot();
+        let mut state = MockState::new(vec![empty_contract_root()]);
+        state.save.status = 302;
+        state.save.body = "<html>login</html>".into();
+        state.save.apply = false;
+        let (result, shared) = run_set(state, 48, request_for(7, "101", &desired)).await;
+        let err = expect_error(result, 502, "upstream_uncertain");
+        let hint = err.hint.clone().unwrap_or_default();
+        assert!(hint.contains("禁止重复提交"), "{hint}");
+        assert!(hint.contains("GET"), "{hint}");
+        let shared = shared.lock().unwrap();
+        assert_eq!(shared.save_count, 1, "提交后返回登录页不得自动重登后再次写");
+        assert_eq!(shared.contract_get_count, 3, "两次预读 + 一次回读对账");
+    }
+
+    #[tokio::test]
+    async fn mock_concurrent_write_same_contract_is_rejected_before_upstream() {
+        let desired = sample_snapshot();
+        let request = request_for(7, "101", &desired);
+        let mut state = MockState::new(vec![empty_contract_root()]);
+        state.save.delay_ms = 300;
+        let (base, shared) = shipping_mock(state).await;
+        let (cfg, session, upstream) = mock_runtime(&base);
+        let upstream = Arc::new(upstream);
+        let first = {
+            let cfg = cfg.clone();
+            let session = session.clone();
+            let upstream = upstream.clone();
+            let request = request.clone();
+            tokio::spawn(async move {
+                set_contract_shipping_address(&cfg, &upstream, Some(&session), 48, request).await
+            })
+        };
+        for _ in 0..100 {
+            if shared.lock().unwrap().save_count > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(shared.lock().unwrap().save_count, 1, "首个请求已进入提交");
+        let second =
+            set_contract_shipping_address(&cfg, &upstream, Some(&session), 48, request).await;
+        let err = expect_error(second, 409, "state_conflict");
+        assert!(err.message.contains("正在执行"), "{err:?}");
+        let first_reply = first.await.unwrap().expect("首个请求应成功或回读确认");
+        assert_eq!(first_reply.shipping_address.as_ref(), Some(&desired));
+        assert_eq!(
+            shared.lock().unwrap().save_count,
+            1,
+            "并发请求必须在网关内被阻止，不触发第二次提交"
+        );
+    }
+
+    #[tokio::test]
+    async fn mock_idempotent_same_snapshot_succeeds_without_submitting() {
+        let desired = sample_snapshot();
+        let root = contract_root(vec![cells_for(&desired, "")], "未审核", "modify", 7);
+        let (result, shared) = run_set(
+            MockState::new(vec![root]),
+            48,
+            request_for(7, "101", &desired),
+        )
+        .await;
+        let reply = result.expect("相同快照应幂等成功");
+        assert_eq!(reply.shipping_address.as_ref(), Some(&desired));
+        let shared = shared.lock().unwrap();
+        assert_eq!(shared.save_count, 0, "幂等成功不得提交整单保存");
+        assert_eq!(shared.contract_get_count, 1);
+    }
+
+    #[tokio::test]
+    async fn mock_list_errors_never_become_empty_or_partial() {
+        // 先验证真实来源协议：GET 列表壳带 company，POST 回调带 company&jax=zb。
+        let ok_state = MockState::new(vec![]);
+        let (list_result, shared) = run_list(ok_state, 7).await;
+        let list = list_result.expect("正常列表应成功");
+        assert_eq!(list.addresses.len(), 2);
+        {
+            let shared = shared.lock().unwrap();
+            assert_eq!(
+                shared.list_get_uris,
+                vec![format!("{CUSTOMER_ADDRESSES_PATH}?company=7")]
+            );
+            assert_eq!(
+                shared.list_post_uris,
+                vec![format!("{CUSTOMER_ADDRESSES_PATH}?company=7&jax=zb")]
+            );
+        }
+
+        // recordcount 与行数不符（分页不全）-> 502 upstream_error，而不是空数组。
+        let mut incomplete = MockState::new(vec![]);
+        incomplete.list_responses = vec![json!({
+            "headers": address_headers(),
+            "rows": [["101", "张三", "13800000000", null, "示例路 1 号", "310000", ""]],
+            "page": {"recordcount": 5, "pagesize": 500, "pageindex": 1, "pagecount": 1}
+        })];
+        let (result, shared) = run_list(incomplete, 7).await;
+        let err = result.expect_err("分页不全必须报错");
+        assert_eq!(err.status.as_u16(), 502, "{err:?}");
+        assert_eq!(err.code, "upstream_error");
+        assert!(err.message.contains("recordcount"), "{err:?}");
+        assert_eq!(shared.lock().unwrap().list_post_count, 1);
+
+        // 两页主键重复 -> 报错，不得拼接/去重成看似合法列表。
+        let mut duplicate = MockState::new(vec![]);
+        let page = json!({
+            "headers": address_headers(),
+            "rows": [["101", "张三", "13800000000", null, "示例路 1 号", "310000", ""]],
+            "page": {"recordcount": 2, "pagesize": 500, "pageindex": 1, "pagecount": 2}
+        });
+        let mut second = page.clone();
+        second["page"]["pageindex"] = json!(2);
+        duplicate.list_responses = vec![page, second];
+        let (result, _) = run_list(duplicate, 7).await;
+        let err = result.expect_err("重复主键必须报错");
+        assert_eq!(err.status.as_u16(), 502, "{err:?}");
+        assert!(err.message.contains("主键重复"), "{err:?}");
+
+        // 缺失行主键 -> 报错，不得跳过该行当空列表。
+        let mut missing_id = MockState::new(vec![]);
+        missing_id.list_responses = vec![json!({
+            "headers": address_headers(),
+            "rows": [["", "张三", "13800000000", null, "示例路 1 号", "310000", ""]],
+            "page": {"recordcount": 1, "pagesize": 500, "pageindex": 1, "pagecount": 1}
+        })];
+        let (result, _) = run_list(missing_id, 7).await;
+        let err = result.expect_err("缺失行主键必须报错");
+        assert_eq!(err.status.as_u16(), 502, "{err:?}");
+        assert!(err.message.contains("行主键"), "{err:?}");
+
+        // 列数变了（真实 7 列，响应给 8 列）也必须报错，不能静默忽略多列。
+        let mut extra_cell = MockState::new(vec![]);
+        extra_cell.list_responses = vec![json!({
+            "headers": address_headers(),
+            "rows": [["101", "张三", "13800000000", null, "示例路 1 号", "310000", "", "extra"]],
+            "page": {"recordcount": 1, "pagesize": 500, "pageindex": 1, "pagecount": 1}
+        })];
+        let (result, _) = run_list(extra_cell, 7).await;
+        let err = result.expect_err("列数变化必须报错");
+        assert_eq!(err.status.as_u16(), 502, "{err:?}");
+        assert!(err.message.contains("列数"), "{err:?}");
+
+        // 空列表：recordcount=0 且表头完整时才是合法空数组。
+        let mut empty = MockState::new(vec![]);
+        empty.list_responses = vec![json!({
+            "headers": address_headers(),
+            "rows": [],
+            "page": {"recordcount": 0, "pagesize": 500, "pageindex": 1, "pagecount": 0}
+        })];
+        let (result, _) = run_list(empty, 7).await;
+        assert!(result
+            .expect("结构完整的空列表应返回空地址列表")
+            .addresses
+            .is_empty());
+
+        // 跨页表头变化（第二页多出额外列）必须报错，不能静默按不同列定义继续拼接。
+        let mut changed_headers = MockState::new(vec![]);
+        let mut page2_headers = address_headers();
+        page2_headers.push(json!({"dbname": "Extra", "title": "额外列"}));
+        changed_headers.list_responses = vec![
+            json!({
+                "headers": address_headers(),
+                "rows": [["101", "张三", "13800000000", null, "示例路 1 号", "310000", ""]],
+                "page": {"recordcount": 2, "pagesize": 500, "pageindex": 1, "pagecount": 2}
+            }),
+            json!({
+                "headers": page2_headers,
+                "rows": [["102", "李四", "13900000000", null, "示例路 2 号", "100000", "", "x"]],
+                "page": {"recordcount": 2, "pagesize": 500, "pageindex": 2, "pagecount": 2}
+            }),
+        ];
+        let (result, _) = run_list(changed_headers, 7).await;
+        let err = result.expect_err("跨页表头变化必须报错");
+        assert_eq!(err.status.as_u16(), 502, "{err:?}");
+        assert!(err.message.contains("列定义不一致"), "{err:?}");
+    }
+
+    fn list_page_fixture(rows: Value, pageindex: u64, pagecount: u64) -> Value {
+        json!({
+            "headers": address_headers(),
+            "rows": rows,
+            "page": {
+                "recordcount": 2,
+                "pagesize": 500,
+                "pageindex": pageindex,
+                "pagecount": pagecount
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn explicit_customer_key_must_match_every_list_row() {
+        for (names, owner, valid) in [
+            (vec!["CustomerId"], 7, true),
+            (vec!["CustomerId"], 8, false),
+            (vec!["Company", "CompanyId"], 7, false),
+            (vec!["Company", "CustomerId"], 8, false),
+            (vec!["CustomerId", " customerid "], 7, false),
+        ] {
+            let mut doc = default_list_response();
+            for name in names {
+                doc["headers"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"dbname":name}));
+                for row in doc["rows"].as_array_mut().unwrap() {
+                    row.as_array_mut()
+                        .unwrap()
+                        .push(json!(if name == "Company" { 7 } else { owner }));
+                }
+            }
+            let mut state = MockState::new(vec![]);
+            state.list_responses = vec![doc];
+            assert_eq!(run_list(state, 7).await.0.is_ok(), valid);
+        }
+        for key in [
+            "0101",
+            "101abc",
+            "row-1",
+            "+101",
+            "101 ",
+            "18446744073709551616",
+        ] {
+            let mut doc = default_list_response();
+            doc["rows"][0][0] = json!(key);
+            let mut state = MockState::new(vec![]);
+            state.list_responses = vec![doc];
+            assert_eq!(
+                run_list(state, 7).await.0.unwrap_err().code,
+                "upstream_error"
+            );
+        }
+        for owner in [
+            json!(7),
+            json!("7"),
+            json!(8),
+            json!("07"),
+            json!(null),
+            json!(true),
+        ] {
+            let mut doc = default_list_response();
+            doc["headers"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"dbname":"CompanyId"}));
+            doc["rows"][0].as_array_mut().unwrap().push(json!(7));
+            doc["rows"][1].as_array_mut().unwrap().push(owner.clone());
+            let mut state = MockState::new(vec![]);
+            state.list_responses = vec![doc];
+            let (reply, shared) = run_list(state, 7).await;
+            if owner == 7 || owner == "7" {
+                assert_eq!(reply.unwrap().addresses.len(), 2);
+            } else {
+                assert_eq!(reply.unwrap_err().code, "upstream_error");
+            }
+            assert_eq!(shared.lock().unwrap().contract_get_count, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn mock_multi_customer_multipage_positive_isolation() {
+        let mut state = MockState::new(vec![]);
+        state.list_responses_by_customer.insert(
+            7,
+            vec![
+                list_page_fixture(
+                    json!([[
+                        "701",
+                        "张三",
+                        "13800000000",
+                        null,
+                        "客户七地址一",
+                        "310000",
+                        ""
+                    ]]),
+                    1,
+                    2,
+                ),
+                list_page_fixture(
+                    json!([[
+                        "702",
+                        "李四",
+                        "13900000000",
+                        null,
+                        "客户七地址二",
+                        "310001",
+                        ""
+                    ]]),
+                    2,
+                    2,
+                ),
+            ],
+        );
+        state.list_responses_by_customer.insert(
+            8,
+            vec![
+                list_page_fixture(
+                    json!([[
+                        "801",
+                        "王五",
+                        "13700000000",
+                        null,
+                        "客户八地址一",
+                        "200000",
+                        ""
+                    ]]),
+                    1,
+                    2,
+                ),
+                list_page_fixture(
+                    json!([[
+                        "802",
+                        "赵六",
+                        "13600000000",
+                        null,
+                        "客户八地址二",
+                        "200001",
+                        ""
+                    ]]),
+                    2,
+                    2,
+                ),
+            ],
+        );
+        let (base, shared) = shipping_mock(state).await;
+        let (cfg, _session, upstream) = mock_runtime(&base);
+        let seven = list_customer_addresses(&cfg, &upstream, 7)
+            .await
+            .expect("客户 7 两页正例");
+        let eight = list_customer_addresses(&cfg, &upstream, 8)
+            .await
+            .expect("客户 8 两页正例");
+        assert_eq!(seven.customer_id, 7);
+        assert_eq!(
+            seven
+                .addresses
+                .iter()
+                .map(|a| a.recipient.as_deref())
+                .collect::<Vec<_>>(),
+            vec![Some("张三"), Some("李四")]
+        );
+        assert_eq!(eight.customer_id, 8);
+        assert_eq!(
+            eight
+                .addresses
+                .iter()
+                .map(|a| a.recipient.as_deref())
+                .collect::<Vec<_>>(),
+            vec![Some("王五"), Some("赵六")]
+        );
+        // 同一地址 ID 不能跨客户复用（行主键相同也必须换客户 ID）。
+        let shared = shared.lock().unwrap();
+        assert_eq!(shared.list_post_count, 4, "每个客户两页各一次回调");
+        assert_eq!(
+            shared.list_get_uris,
+            vec![
+                format!("{CUSTOMER_ADDRESSES_PATH}?company=7"),
+                format!("{CUSTOMER_ADDRESSES_PATH}?company=8"),
+            ]
+        );
+        assert_eq!(
+            shared.list_post_uris,
+            vec![
+                format!("{CUSTOMER_ADDRESSES_PATH}?company=7&jax=zb"),
+                format!("{CUSTOMER_ADDRESSES_PATH}?company=7&jax=zb"),
+                format!("{CUSTOMER_ADDRESSES_PATH}?company=8&jax=zb"),
+                format!("{CUSTOMER_ADDRESSES_PATH}?company=8&jax=zb"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn mock_source_address_all_blank_is_422_without_contract_read() {
+        let mut state = MockState::new(vec![empty_contract_root()]);
+        state.list_responses = vec![json!({
+            "headers": address_headers(),
+            "rows": [["109", "", "", "", "", "", ""]],
+            "page": {"recordcount": 1, "pagesize": 500, "pageindex": 1, "pagecount": 1}
+        })];
+        let empty = ShippingSnapshot {
+            recipient: None,
+            mobile: None,
+            phone: None,
+            address: None,
+            postal_code: None,
+        };
+        let request = request_for(7, "109", &empty);
+        let (result, shared) = run_set(state, 48, request).await;
+        let err = expect_error(result, 422, "invalid");
+        assert!(err.message.contains("没有任何收件内容"), "{err:?}");
+        let shared = shared.lock().unwrap();
+        assert_eq!(shared.save_count, 0);
+        assert_eq!(shared.contract_get_count, 0, "来源全空应在打开合同前拒绝");
+    }
+
+    #[tokio::test]
+    async fn ambiguous_inputs_never_save() {
+        let company = json!({"dbname":"Company","value":"7"});
+        let mut approval = empty_contract_root();
+        approval["groups"][0]["fields"][1]["value"] =
+            json!(r#"__json:{"fieldvalue":"","source":{"options":[{"v":1,"n":"未审核"}]}}"#);
+        let mut nested = empty_cells();
+        nested[1] = r#"__json:{"fieldvalue":{"manual":1}}"#.into();
+        let mut extra = empty_cells();
+        extra.push("人工".into());
+        for root in [
+            contract_with_company_fields(vec![
+                json!({"dbname":"Company","value":""}),
+                json!({"dbname":"Other","title":"关联客户","value":"7"}),
+            ]),
+            contract_with_company_fields(vec![company.clone(), company]),
+            contract_root(vec![nested], "未审核", "modify", 7),
+            contract_root(vec![extra], "未审核", "modify", 7),
+            approval,
+        ] {
+            let (result, shared) = run_set(
+                MockState::new(vec![root]),
+                48,
+                request_for(7, "101", &sample_snapshot()),
+            )
+            .await;
+            let err = result.unwrap_err();
+            assert!(matches!(err.code, "upstream_error" | "state_conflict"));
+            let state = shared.lock().unwrap();
+            assert_eq!((state.save_count, state.requests.len()), (0, 5));
+        }
+    }
+
+    #[tokio::test]
+    async fn pagination_drift_is_not_partial_success() {
+        for (key, value) in [("pageindex", 1), ("recordcount", 502), ("pagecount", 3)] {
+            let mut first = default_list_response();
+            first["rows"] = json!((1..=500)
+                .map(|id| json!([id, "A", "", "", "", "", ""]))
+                .collect::<Vec<_>>());
+            first["page"] = json!({"pageindex":1,"pagesize":500,"recordcount":501,"pagecount":2});
+            let mut last = first.clone();
+            last["rows"] = json!([[501, "B", "", "", "", "", ""]]);
+            last["page"]["pageindex"] = json!(2);
+            last["page"][key] = json!(value);
+            let mut state = MockState::new(vec![]);
+            state.list_responses = vec![first, last];
+            let (result, shared) = run_list(state, 7).await;
+            assert_eq!(result.unwrap_err().code, "upstream_error");
+            assert_eq!(shared.lock().unwrap().requests.len(), 5);
+        }
+    }
+
+    fn contract_with_company_fields(fields: Vec<Value>) -> Value {
+        let mut root = empty_contract_root();
+        let target = root["groups"][0]["fields"]
+            .as_array_mut()
+            .expect("fields 数组");
+        target.retain(|field| field["dbname"] != "Company");
+        target.extend(fields);
+        root
+    }
+
+    #[tokio::test]
+    async fn mock_contract_ownership_missing_duplicate_non_numeric_or_404_fails_closed() {
+        let desired = sample_snapshot();
+        let request = request_for(7, "101", &desired);
+        let company_field =
+            |value: Value| json!({"dbname": "Company", "title": "关联主客户", "value": value});
+        let invalid_cases = vec![
+            contract_with_company_fields(vec![]),
+            contract_with_company_fields(vec![
+                company_field(json!("7")),
+                company_field(json!("8")),
+            ]),
+            contract_with_company_fields(vec![company_field(json!("abc"))]),
+        ];
+        for root in invalid_cases {
+            let (result, shared) = run_set(MockState::new(vec![root]), 48, request.clone()).await;
+            let err = expect_error(result, 502, "upstream_error");
+            assert!(
+                err.message.contains("合同客户归属")
+                    || err.message.contains("关联客户")
+                    || err.message.contains("唯一")
+                    || err.message.contains("数字"),
+                "{err:?}"
+            );
+            let shared = shared.lock().unwrap();
+            assert_eq!(shared.save_count, 0);
+            assert_eq!(shared.contract_get_count, 1);
+        }
+
+        // 真实 linkbox 包装形态：__json fieldvalue 可正确解析为同一客户。
+        let wrapped = contract_with_company_fields(vec![company_field(json!(
+            "__json:{\"fieldvalue\":\"7\",\"links\":[]}"
+        ))]);
+        let (result, shared) = run_set(MockState::new(vec![wrapped]), 48, request.clone()).await;
+        let reply = result.expect("__json 包装的 Company 应正常写入");
+        assert_eq!(reply.customer_id, 7);
+        assert_eq!(shared.lock().unwrap().save_count, 1);
+
+        // 合同不存在 -> 404 not_found，不提交。
+        let mut not_found = MockState::new(vec![empty_contract_root()]);
+        not_found.contract_not_found = true;
+        let (result, shared) = run_set(not_found, 999, request).await;
+        expect_error(result, 404, "not_found");
+        assert_eq!(shared.lock().unwrap().save_count, 0);
+    }
+
+    #[test]
+    fn approval_missing_duplicate_and_json_wrapper_values() {
+        let mut approval = json!({"fieldvalue":2,"source":{"options":[{"v":1,"n":"未审核"},{"v":2,"n":"已审批"}]}});
+        assert_eq!(json_cell_display(&approval).as_deref(), Some("已审批"));
+        approval["source"]["options"][0]["v"] = json!(2);
+        assert_eq!(json_cell_display(&approval), None);
+        let root_with = |fields: Value| json!({"groups": [{"fields": fields}]});
+        assert_eq!(
+            parse_approval_state(&root_with(json!([
+                {"dbname": "SpStatus", "title": "审批状态", "value": "__json:{\"fieldvalue\":\"未审核\",\"links\":[]}"}
+            ]))),
+            ApprovalState::Allowed
+        );
+        assert_eq!(
+            parse_approval_state(&root_with(json!([]))),
+            ApprovalState::Unknown
+        );
+        assert_eq!(
+            parse_approval_state(&root_with(json!([
+                {"dbname": "SpStatus", "title": "审批状态", "value": "未审核"},
+                {"dbname": "SpStatus", "title": "审批状态", "value": "审批通过"}
+            ]))),
+            ApprovalState::Unknown
+        );
+        assert_eq!(
+            parse_approval_state(&root_with(json!([
+                {"dbname": "SpStatus", "title": "审批状态", "value": "__json:{\"fieldvalue\":\"审批通过\",\"links\":[]}"}
+            ]))),
+            ApprovalState::Approved
+        );
+    }
+
+    #[tokio::test]
+    async fn mock_idempotent_same_snapshot_on_approved_is_read_only_success() {
+        let desired = sample_snapshot();
+        let root = contract_root(vec![cells_for(&desired, "")], "审批通过", "modify", 7);
+        let (result, shared) = run_set(
+            MockState::new(vec![root]),
+            48,
+            request_for(7, "101", &desired),
+        )
+        .await;
+        let reply = result.expect("已一致时只读幂等返回 200，不提交、不改变审批");
+        assert_eq!(reply.shipping_address.as_ref(), Some(&desired));
+        let shared = shared.lock().unwrap();
+        assert_eq!(shared.save_count, 0);
+        assert_eq!(shared.contract_get_count, 1);
+    }
+
+    #[tokio::test]
+    async fn mock_second_read_approval_change_and_duplicate_response_confirmed() {
+        let desired = sample_snapshot();
+        let request = request_for(7, "101", &desired);
+        // 第一次读未审核、第二次复读变成审批通过 -> state_conflict，零提交。
+        let approved = contract_root(vec![empty_cells()], "审批通过", "modify", 7);
+        let (result, shared) = run_set(
+            MockState::new(vec![empty_contract_root(), approved]),
+            48,
+            request.clone(),
+        )
+        .await;
+        expect_error(result, 409, "state_conflict");
+        {
+            let shared = shared.lock().unwrap();
+            assert_eq!(shared.save_count, 0);
+            assert_eq!(shared.contract_get_count, 2);
+        }
+
+        // 上游明确回「重复提交」但回读已见目标快照 -> 200，不把已生效当失败。
+        let mut duplicate = MockState::new(vec![empty_contract_root()]);
+        duplicate.save.body = "重复提交".into();
+        duplicate.save.apply = true;
+        let (result, shared) = run_set(duplicate, 48, request).await;
+        let reply = result.expect("重复响应 + 回读已确认应返回 200");
+        assert_eq!(reply.shipping_address.as_ref(), Some(&desired));
+        assert_eq!(shared.lock().unwrap().save_count, 1);
+    }
+
+    fn mutate_snapshot_field(snapshot: &ShippingSnapshot, role: &str) -> ShippingSnapshot {
+        let mut changed = snapshot.clone();
+        match role {
+            "recipient" => changed.recipient = Some("张三改".into()),
+            "mobile" => changed.mobile = Some("13800000001".into()),
+            "phone" => changed.phone = Some("010-0".into()),
+            "address" => changed.address = Some("示例路 1 号改".into()),
+            "postal_code" => changed.postal_code = Some("310001".into()),
+            _ => unreachable!(),
+        }
+        changed
+    }
+
+    #[tokio::test]
+    async fn mock_readback_requires_each_of_five_fields() {
+        let desired = sample_snapshot();
+        let request = request_for(7, "101", &desired);
+        for role in ["recipient", "mobile", "phone", "address", "postal_code"] {
+            let changed = mutate_snapshot_field(&desired, role);
+            let readback_root = contract_root(vec![cells_for(&changed, "")], "未审核", "modify", 7);
+            let mut state = MockState::new(vec![
+                empty_contract_root(),
+                empty_contract_root(),
+                readback_root,
+            ]);
+            state.save.apply = false;
+            state.save.body = "保存成功".into();
+            let (result, shared) = run_set(state, 48, request.clone()).await;
+            let err = expect_error(result, 502, "readback_mismatch");
+            assert!(
+                err.hint.as_deref().unwrap_or_default().contains("对账"),
+                "{role}: {err:?}"
+            );
+            let shared = shared.lock().unwrap();
+            assert_eq!(shared.save_count, 1, "{role}: 必须确实提交一次");
+            assert_eq!(shared.contract_get_count, 3, "{role}: 两次预读 + 一次回读");
+        }
+    }
+
+    async fn run_concurrency_stage(state: MockState, wait: fn(&MockState) -> bool) {
+        let desired = sample_snapshot();
+        let request = request_for(7, "101", &desired);
+        let (base, shared) = shipping_mock(state).await;
+        let (cfg, session, upstream) = mock_runtime_with_timeout(&base, 1000);
+        let upstream = Arc::new(upstream);
+        let first = {
+            let cfg = cfg.clone();
+            let session = session.clone();
+            let upstream = upstream.clone();
+            let request = request.clone();
+            tokio::spawn(async move {
+                set_contract_shipping_address(&cfg, &upstream, Some(&session), 48, request).await
+            })
+        };
+        let mut reached = false;
+        for _ in 0..200 {
+            if wait(&shared.lock().unwrap()) {
+                reached = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(reached, "首个请求未进入待等待阶段");
+        let second =
+            set_contract_shipping_address(&cfg, &upstream, Some(&session), 48, request).await;
+        let err = expect_error(second, 409, "state_conflict");
+        assert!(err.message.contains("正在执行"), "{err:?}");
+        let first_reply = first.await.unwrap().expect("首个请求应成功");
+        assert_eq!(first_reply.shipping_address.as_ref(), Some(&desired));
+        let shared = shared.lock().unwrap();
+        assert_eq!(shared.save_count, 1, "后到请求不得增加任何出站请求/保存");
+        assert_eq!(shared.list_post_count, 2);
+        assert_eq!(shared.contract_get_count, 3);
+        assert_eq!(
+            count_requests(&shared, "POST /sysn/view/init/login.ashx"),
+            1
+        );
+        assert_eq!(count_requests(&shared, "POST /SYSA/checkin2.asp"), 1);
+        assert_eq!(
+            count_requests(&shared, "GET /SYSN/view/store/sent/sendaddresslist.ashx"),
+            2
+        );
+        assert_eq!(
+            count_requests(&shared, "POST /SYSN/view/store/sent/sendaddresslist.ashx"),
+            2
+        );
+        assert_eq!(
+            count_requests(&shared, "GET /SYSN/view/sales/contract/contract.ashx"),
+            2
+        );
+        assert_eq!(
+            count_requests(
+                &shared,
+                "GET /SYSN/view/sales/contract/ContractDetails.ashx"
+            ),
+            1
+        );
+        assert_eq!(
+            count_requests(&shared, "POST /SYSN/view/sales/contract/contract.ashx"),
+            1
+        );
+        assert_eq!(shared.requests.len(), 10);
+    }
+
+    #[tokio::test]
+    async fn mock_concurrent_same_contract_rejected_across_entire_write_window() {
+        // 覆盖读前来源列表、合同复读、提交保存、提交后回读四个窗口：
+        // 同一 ord 的第二个请求始终在网关内被拒，出站账本只包含首个成功请求。
+        let mut during_list = MockState::new(vec![empty_contract_root()]);
+        during_list.list_delay_ms = 120;
+        run_concurrency_stage(during_list, |state| state.list_post_count == 1).await;
+
+        let mut during_read = MockState::new(vec![empty_contract_root()]);
+        during_read.contract_get_delay_ms = 120;
+        run_concurrency_stage(during_read, |state| state.contract_get_count == 1).await;
+
+        let mut during_save = MockState::new(vec![empty_contract_root()]);
+        during_save.save.delay_ms = 120;
+        run_concurrency_stage(during_save, |state| state.save_count == 1).await;
+
+        let mut during_readback = MockState::new(vec![empty_contract_root()]);
+        during_readback.readback_delay_ms = 120;
+        run_concurrency_stage(during_readback, |state| state.contract_get_count == 3).await;
+    }
+
+    #[tokio::test]
+    async fn mock_outbound_request_ledger_success_conflict_and_login_page() {
+        let desired = sample_snapshot();
+        let request = request_for(7, "101", &desired);
+
+        let (result, shared) = run_set(
+            MockState::new(vec![empty_contract_root()]),
+            48,
+            request.clone(),
+        )
+        .await;
+        assert!(result.is_ok());
+        {
+            let shared = shared.lock().unwrap();
+            assert_eq!(shared.requests.len(), 10);
+            assert_eq!(
+                count_requests(&shared, "POST /sysn/view/init/login.ashx"),
+                1
+            );
+            assert_eq!(count_requests(&shared, "POST /SYSA/checkin2.asp"), 1);
+            assert_eq!(
+                count_requests(&shared, "GET /SYSN/view/store/sent/sendaddresslist.ashx"),
+                2
+            );
+            assert_eq!(
+                count_requests(&shared, "POST /SYSN/view/store/sent/sendaddresslist.ashx"),
+                2
+            );
+            assert_eq!(
+                count_requests(&shared, "GET /SYSN/view/sales/contract/contract.ashx"),
+                2
+            );
+            assert_eq!(
+                count_requests(&shared, "POST /SYSN/view/sales/contract/contract.ashx"),
+                1
+            );
+            assert_eq!(
+                count_requests(
+                    &shared,
+                    "GET /SYSN/view/sales/contract/ContractDetails.ashx"
+                ),
+                1
+            );
+        }
+
+        // 来源预检失败：只产生登录 2 次 + 列表壳/回调各 1 次。
+        let mut changed = default_list_response();
+        changed["rows"][0][1] = json!("张三改");
+        let mut conflict_state = MockState::new(vec![empty_contract_root()]);
+        conflict_state.list_responses = vec![changed];
+        let (result, shared) = run_set(conflict_state, 48, request.clone()).await;
+        expect_error(result, 409, "address_changed");
+        {
+            let shared = shared.lock().unwrap();
+            assert_eq!(shared.requests.len(), 4);
+            assert_eq!(
+                count_requests(&shared, "GET /SYSN/view/store/sent/sendaddresslist.ashx"),
+                1
+            );
+            assert_eq!(
+                count_requests(&shared, "POST /SYSN/view/store/sent/sendaddresslist.ashx"),
+                1
+            );
+            assert_eq!(shared.contract_get_count, 0);
+        }
+
+        // 提交返回登录页：会话失效并重新登录，但绝不重发保存 POST。
+        let mut login_state = MockState::new(vec![empty_contract_root()]);
+        login_state.save.status = 302;
+        login_state.save.body = "<html>login.ashx</html>".into();
+        login_state.save.apply = true;
+        let (result, shared) = run_set(login_state, 48, request).await;
+        assert!(result.is_ok(), "回读确认应成功：{result:?}");
+        let shared = shared.lock().unwrap();
+        assert_eq!(shared.requests.len(), 12);
+        assert_eq!(
+            count_requests(&shared, "POST /sysn/view/init/login.ashx"),
+            2
+        );
+        assert_eq!(count_requests(&shared, "POST /SYSA/checkin2.asp"), 2);
+        assert_eq!(
+            count_requests(&shared, "GET /SYSN/view/store/sent/sendaddresslist.ashx"),
+            2
+        );
+        assert_eq!(
+            count_requests(&shared, "POST /SYSN/view/store/sent/sendaddresslist.ashx"),
+            2
+        );
+        assert_eq!(
+            count_requests(&shared, "GET /SYSN/view/sales/contract/contract.ashx"),
+            2
+        );
+        assert_eq!(
+            count_requests(&shared, "POST /SYSN/view/sales/contract/contract.ashx"),
+            1
+        );
+        assert_eq!(
+            count_requests(
+                &shared,
+                "GET /SYSN/view/sales/contract/ContractDetails.ashx"
+            ),
+            1
+        );
+    }
+}

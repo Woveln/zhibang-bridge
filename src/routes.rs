@@ -19,6 +19,7 @@ use crate::fields::FieldOptions;
 use crate::logistics::Logistics;
 use crate::schemes::{Lookup, Syncer};
 use crate::session::SessionManager;
+use crate::shipping::{self, SetShippingRequest};
 use crate::upstream::Upstream;
 use crate::Config;
 
@@ -38,6 +39,7 @@ pub struct AppState {
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/healthz", get(health))
+        .route("/v1/contracts/capabilities", get(contract_capabilities))
         .route("/v1/session", get(session_status))
         .route("/v1/session/login", post(session_login))
         .route("/v1/price-schemes", get(schemes))
@@ -48,6 +50,34 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route(
             "/v1/contracts/{ord}/detail-fields",
             post(contract_detail_fields),
+        )
+        .route(
+            "/v1/contracts/{ord}/completion-submissions",
+            post(contracts::submissions::submit),
+        )
+        .route(
+            "/v1/contracts/{ord}/completion-submissions/{request_id}",
+            get(contracts::submissions::lookup),
+        )
+        .route(
+            "/v1/contracts/{ord}/detail-submissions",
+            post(contracts::submissions::submit),
+        )
+        .route(
+            "/v1/contracts/{ord}/detail-submissions/{request_id}",
+            get(contracts::submissions::lookup),
+        )
+        .route(
+            "/v1/customers/{customer_id}/shipping-addresses",
+            get(customer_shipping_addresses),
+        )
+        .route(
+            "/v1/contracts/{ord}/shipping-address",
+            get(get_contract_shipping_address).put(set_contract_shipping_address),
+        )
+        .route(
+            "/v1/contracts/{ord}/shipping-observation",
+            post(shipping_observation),
         )
         // 自定义字段下拉选项：读只读的合同添加页，绝不用合同修改页。
         .route("/v1/fields/{dbname}/options", get(field_options))
@@ -60,7 +90,23 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/sysa/mobilephone/{*path}", any(forward_mobile_compat))
         .route("/v1/raw", get(raw_page))
         .layer(middleware::from_fn_with_state(state.clone(), guard))
+        .layer(middleware::from_fn(observation_cache_policy))
         .with_state(state)
+}
+
+async fn observation_cache_policy(request: axum::extract::Request, next: Next) -> Response {
+    let observation = request.uri().path().ends_with("/shipping-observation")
+        || request.uri().path().ends_with("/shipping-addresses")
+        || request.uri().path().contains("/detail-submissions")
+        || request.uri().path().contains("/completion-submissions");
+    let mut response = next.run(request).await;
+    if observation {
+        response.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        );
+    }
+    response
 }
 
 /// 免鉴权路径白名单：只有健康检查。使用精确匹配，避免 /healthzfoo 被误豁免。
@@ -80,6 +126,59 @@ async fn guard(
     if auth_exempt(request.uri().path()) {
         return next.run(request).await;
     }
+    let is_list = request
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .is_some_and(|path| path.as_str() == "/v1/customers/{customer_id}/shipping-addresses");
+    let bearer = |value: &HeaderValue, token: &str| {
+        value
+            .to_str()
+            .ok()
+            .and_then(|raw| raw.strip_prefix("Bearer "))
+            == Some(token)
+    };
+    if is_list {
+        if let Some(token) = state
+            .cfg
+            .access_token
+            .as_deref()
+            .or(state.cfg.shipping_list_token.as_deref())
+        {
+            if request.method() != Method::GET
+                || headers.get_all("authorization").iter().count() != 1
+                || !headers
+                    .get("authorization")
+                    .is_some_and(|value| bearer(value, token))
+            {
+                return ApiError::unauthorized("客户地址列表需要唯一 Bearer 鉴权").into_response();
+            }
+            return next.run(request).await;
+        }
+    } else if state.cfg.access_token.is_none()
+        && state
+            .cfg
+            .shipping_list_token
+            .as_deref()
+            .is_some_and(|token| {
+                headers
+                    .get_all("authorization")
+                    .iter()
+                    .any(|value| bearer(value, token))
+            })
+    {
+        return ApiError::unauthorized("列表令牌仅限客户地址 GET").into_response();
+    }
+    if (request.uri().path().contains("/detail-submissions")
+        || request.uri().path().contains("/completion-submissions"))
+        && (state
+            .cfg
+            .access_token
+            .as_deref()
+            .is_none_or(|token| token.trim().is_empty())
+            || headers.get_all("authorization").iter().count() != 1)
+    {
+        return ApiError::unauthorized("明细提交需要唯一 Bearer 鉴权").into_response();
+    }
     let Some(expected) = &state.cfg.access_token else {
         return next.run(request).await;
     };
@@ -93,6 +192,56 @@ async fn guard(
     } else {
         ApiError::unauthorized("缺少或错误的 Bearer Token").into_response()
     }
+}
+
+// 每次启动独立标识。只有单独构建并显式启动的回环实例可以声明合成回执。
+async fn contract_capabilities(State(state): State<Arc<AppState>>) -> ApiResult<Response> {
+    if state
+        .cfg
+        .access_token
+        .as_deref()
+        .is_none_or(|s| s.trim().is_empty())
+    {
+        return Err(ApiError::unauthorized("能力查询需要配置 Bearer 鉴权"));
+    }
+    static INSTANCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let instance = INSTANCE.get_or_init(|| {
+        let mut b = rand::random::<[u8; 16]>();
+        b[6] = (b[6] & 15) | 0x40;
+        b[8] = (b[8] & 63) | 0x80;
+        let s = format!("{:032x}", u128::from_be_bytes(b));
+        format!(
+            "{}-{}-{}-{}-{}",
+            &s[..8],
+            &s[8..12],
+            &s[12..16],
+            &s[16..20],
+            &s[20..]
+        )
+    });
+    let simulator = cfg!(feature = "shipping-simulator") && state.cfg.shipping_simulator();
+    let expires = (chrono::Utc::now() + chrono::Duration::seconds(300))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let data = json!({
+        "schema":"contract-capabilities/v1", "instance":instance,
+        "environment": if simulator {"simulator"} else {"production"},
+        "tenant": if simulator {"loopback"} else {""},
+        "issuer": if simulator {"shipping-loopback"} else {"zhibang-bridge"},
+        "revision":"1", "expires_at":expires,
+        "proof_ref":if simulator {"loopback/receipt/v1"} else {""},
+        "create":{"mode":if simulator {"receipt_ord"} else {"none"}},
+        "customer":if simulator {json!({"namespace":"mobile.customer.ord","selector":"CompanyId","receipt_id":"Data.CompanyId","detail_id":"Data.CompanyId"})} else {json!({"namespace":"","selector":"","receipt_id":"","detail_id":""})},
+        "approval":{"source":"Data.SpStatus","status_map_version":if simulator {"approval/v1"} else {""}},
+        "completion":{"submission_schema":if contracts::submissions::completion_enabled(&state) {contracts::submissions::COMPLETION} else {""},"write_guard":"none"},
+        "detail":{"read_schema":if simulator {"contract-detail/v1"} else {""},"write_guard":"none","proof_ref":"",
+            "submission_schema":if contracts::submissions::enabled(&state) {contracts::submissions::SCHEMA} else {""}},
+        "shipping":{"version":shipping::CONTRACT_VERSION,"list":state.cfg.shipping_customer_list_read_enabled(),"read":simulator && state.cfg.shipping_contract_read_enabled(),"write_guard":if simulator && state.cfg.shipping_write_available() {"atomic_version"} else {"none"},"proof_ref":if simulator && state.cfg.shipping_write_available() {"loopback/shipping/atomic/v1"} else {""}}
+    });
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(data),
+    )
+        .into_response())
 }
 
 async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
@@ -120,6 +269,17 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
         },
         "contract_save": {
             "configured": state.save_session.is_some(),
+        },
+        "features": {
+            "shipping_addresses": {
+                "contract_version": crate::shipping::CONTRACT_VERSION,
+                "simulator": state.cfg.shipping_simulator(),
+                "read_enabled": state.cfg.shipping_customer_list_read_enabled(),
+                "write_enabled": state.cfg.shipping_write_available(),
+                "observation_enabled": state.cfg.shipping_observation_enabled,
+                "trusted_creation_enabled": false,
+                "approval_submission_enabled": false,
+            }
         }
     }))
 }
@@ -436,14 +596,14 @@ struct DetailFieldsRequest {
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct DetailRowRequest {
+pub(crate) struct DetailRowRequest {
     /// 智邦合同明细行 Id（合同详情 contractlist[].Id）。
-    row_id: i64,
+    pub(crate) row_id: i64,
     #[serde(default)]
-    business_type: Option<String>,
+    pub(crate) business_type: Option<String>,
     /// 其它明细列：页面 dbname → 文本值；数值列也按字符串原样提交。
     #[serde(default)]
-    fields: std::collections::BTreeMap<String, String>,
+    pub(crate) fields: std::collections::BTreeMap<String, String>,
 }
 
 /// 合同明细自定义字段写入（业务类型 / 销售行为）。
@@ -472,6 +632,11 @@ async fn contract_detail_fields(
             fields: row.fields,
         })
         .collect();
+    let _slot = state
+        .cfg
+        .shipping_simulator()
+        .then(|| shipping::journal::Slot::begin(&state.cfg, ord))
+        .transpose()?;
     let report = contracts::save_business_types(&state.upstream, session, ord, &updates)
         .await
         .map_err(ApiError::from)?;
@@ -484,6 +649,138 @@ async fn contract_detail_fields(
         "合同明细字段写入完成"
     );
     Ok(Json(json!({ "ok": true, "report": report })))
+}
+
+/// 路径里的客户/合同 ID：只接受规范的十进制正整数（不含前导零）。
+pub(crate) fn path_positive_id(name: &str, raw: &str) -> ApiResult<u64> {
+    if raw.is_empty()
+        || (raw.len() > 1 && raw.starts_with('0'))
+        || !raw.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Err(ApiError::bad(format!(
+            "{name} 必须是规范的十进制正整数（不含前导零）：{raw}"
+        )));
+    }
+    let value = raw
+        .parse::<u64>()
+        .map_err(|_| ApiError::bad(format!("{name} 超出 u64 范围：{raw}")))?;
+    if value == 0 {
+        return Err(ApiError::unprocessable(format!("{name} 必须是正整数")));
+    }
+    Ok(value)
+}
+
+/// 客户收货地址列表：GET /v1/customers/{customer_id}/shipping-addresses
+async fn customer_shipping_addresses(
+    State(state): State<Arc<AppState>>,
+    Path(customer_id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let customer_id = path_positive_id("customer_id", &customer_id)?;
+    let reply = shipping::list_customer_addresses(&state.cfg, &state.upstream, customer_id).await?;
+    Ok(Json(json!({
+        "ok": true,
+        "customer_id": reply.customer_id,
+        "addresses": reply.addresses,
+    })))
+}
+
+/// 独立核对 OpenAPI 详情，无 Web 会话、修改锁或日志核销。
+async fn shipping_observation(
+    State(state): State<Arc<AppState>>,
+    Path(ord): Path<String>,
+    headers: HeaderMap,
+    payload: Result<Json<shipping::observation::Request>, JsonRejection>,
+) -> ApiResult<Json<Value>> {
+    if !state.cfg.shipping_observation_enabled {
+        return Err(ApiError::config("未启用 OpenAPI 收货地址只读核对"));
+    }
+    if state
+        .cfg
+        .access_token
+        .as_deref()
+        .is_none_or(|token| token.trim().is_empty())
+    {
+        return Err(ApiError::unauthorized("核对需要配置 Bearer 鉴权"));
+    }
+    let ord = path_positive_id("ord", &ord)?;
+    let Json(request) = payload.map_err(|_| ApiError::bad("核对请求格式无效"))?;
+    request.validate()?;
+    let token = headers
+        .get("zbapi-token")
+        .map(|v| {
+            v.to_str()
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| ApiError::bad("调用方身份无效"))
+        })
+        .transpose()?;
+    gateway_identity_precheck(&state.cfg, false, token.as_deref(), None)?;
+    let result = state
+        .upstream
+        .openapi(
+            Method::POST,
+            "/webapi/v3/sales/contract/detail",
+            Some(Bytes::from(json!({"ord":ord}).to_string())),
+            None,
+            token,
+        )
+        .await
+        .map_err(|_| ApiError::upstream("读取 OpenAPI 合同详情失败"))?;
+    if result.status != 200 {
+        return Err(ApiError::upstream("OpenAPI 详情 HTTP 状态异常"));
+    }
+    let observation =
+        shipping::observation::parse(&result.body, ord, &request, state.cfg.shipping_simulator())
+            .map_err(|_| ApiError::upstream("无法确认合同编号、地址或详情结构"))?;
+    Ok(Json(observation))
+}
+
+/// 合同当前收货地址：GET /v1/contracts/{ord}/shipping-address
+async fn get_contract_shipping_address(
+    State(state): State<Arc<AppState>>,
+    Path(ord): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let ord = path_positive_id("ord", &ord)?;
+    let reply = shipping::get_contract_shipping_address(
+        &state.cfg,
+        &state.upstream,
+        state.save_session.as_ref(),
+        ord,
+    )
+    .await?;
+    Ok(Json(json!({
+        "ok": true,
+        "ord": reply.ord,
+        "contract_version": reply.contract_version,
+        "customer_id": reply.customer_id,
+        "shipping_address": reply.shipping_address,
+    })))
+}
+
+/// 设置合同收货地址：PUT /v1/contracts/{ord}/shipping-address
+async fn set_contract_shipping_address(
+    State(state): State<Arc<AppState>>,
+    Path(ord): Path<String>,
+    payload: Result<Json<SetShippingRequest>, JsonRejection>,
+) -> ApiResult<Json<Value>> {
+    let Json(request) = payload.map_err(|rejection| ApiError::bad(rejection.body_text()))?;
+    let ord = path_positive_id("ord", &ord)?;
+    let reply = shipping::set_contract_shipping_address(
+        &state.cfg,
+        &state.upstream,
+        state.save_session.as_ref(),
+        ord,
+        request,
+    )
+    .await?;
+    Ok(Json(json!({
+        "ok": true,
+        "ord": reply.ord,
+        "contract_version": reply.contract_version,
+        "customer_id": reply.customer_id,
+        "shipping_address": reply.shipping_address,
+    })))
 }
 
 #[derive(serde::Deserialize)]
@@ -625,6 +922,16 @@ pub fn route_list() -> Vec<(&'static str, &'static str)> {
         ("GET", "/v1/price-schemes/{id}"),
         ("POST", "/v1/price-schemes/refresh"),
         ("POST", "/v1/contracts/{ord}/detail-fields"),
+        ("POST", "/v1/contracts/{ord}/detail-submissions"),
+        ("POST", "/v1/contracts/{ord}/completion-submissions"),
+        (
+            "GET",
+            "/v1/contracts/{ord}/completion-submissions/{request_id}",
+        ),
+        ("GET", "/v1/contracts/{ord}/detail-submissions/{request_id}"),
+        ("GET", "/v1/customers/{customer_id}/shipping-addresses"),
+        ("GET", "/v1/contracts/{ord}/shipping-address"),
+        ("PUT", "/v1/contracts/{ord}/shipping-address"),
         ("GET", "/v1/fields/{dbname}/options?refresh=1"),
         ("GET", "/v1/logistics-companies?refresh=1&enabled_only=1"),
         ("ANY", "/v1/openapi/{path}"),
@@ -766,7 +1073,11 @@ mod tests {
     }
 
     async fn gateway_url(base_url: &str) -> String {
-        let cfg = Arc::new(Config::for_test(base_url));
+        gateway_url_with_cfg(Config::for_test(base_url)).await
+    }
+
+    async fn gateway_url_with_cfg(cfg: Config) -> String {
+        let cfg = Arc::new(cfg);
         let http = reqwest::Client::new();
         let save_session = Arc::new(crate::session::SessionManager::with_credentials(
             cfg.clone(),
@@ -1334,6 +1645,607 @@ mod tests {
                 .unwrap()
                 .contains("recordcount"),
             "{body}"
+        );
+    }
+    // ---- 收货地址路由层测试：本地 HTTP + 假上游，验证 JSON 类型/001/healthz/脱敏样例 ----
+
+    async fn fake_shipping_upstream() -> (
+        String,
+        Arc<std::sync::Mutex<Option<Vec<String>>>>,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+
+        use axum::extract::State as AxumState;
+        use axum::http::header::SET_COOKIE;
+        use axum::response::IntoResponse;
+        use axum::routing::{get, post};
+
+        type Shared = (
+            Arc<Mutex<Option<Vec<String>>>>,
+            Arc<AtomicUsize>,
+            Arc<AtomicUsize>,
+        );
+
+        fn count_request(requests: &Arc<AtomicUsize>) {
+            requests.fetch_add(1, Ordering::SeqCst);
+        }
+        async fn login(AxumState((_, _, requests)): AxumState<Shared>) -> impl IntoResponse {
+            count_request(&requests);
+            r#"{"result":0,"message":"0123456789abcdef"}"#
+        }
+        async fn checkin(AxumState((_, _, requests)): AxumState<Shared>) -> impl IntoResponse {
+            count_request(&requests);
+            ([(SET_COOKIE, "ZBCCSN=test-cookie; Path=/")], "登录成功")
+        }
+        async fn address_page(AxumState((_, _, requests)): AxumState<Shared>) -> impl IntoResponse {
+            count_request(&requests);
+            let page = serde_json::json!({
+                "listview": {
+                    "id": "MainList",
+                    "keyfield": "id",
+                    "viewstate": "GZ$test-address-list",
+                    "headers": [],
+                    "rows": []
+                }
+            });
+            format!("<html><script>window.PageInitParams[0]={page};</script></html>")
+        }
+        async fn address_list(AxumState((_, _, requests)): AxumState<Shared>) -> impl IntoResponse {
+            count_request(&requests);
+            axum::Json(serde_json::json!({
+                "headers": [
+                    {"dbname": "id", "title": "id", "display": "hidden"},
+                    {"dbname": "receiver", "title": "收货人"},
+                    {"dbname": "mobile", "title": "手机"},
+                    {"dbname": "phone", "title": "固定电话"},
+                    {"dbname": "AllAddress", "title": "收货地址"},
+                    {"dbname": "zip", "title": "邮编"},
+                    {"dbname": "DeliveryRemark", "title": "备注"}
+                ],
+                "rows": [
+                    ["101", "张三", "13800000000", "", "示例路 1 号", "310000", "样例备注"]
+                ],
+                "page": {"recordcount": 1, "pagesize": 500, "pageindex": 1, "pagecount": 1}
+            }))
+        }
+        async fn contract_page(
+            AxumState((state, _, requests)): AxumState<Shared>,
+        ) -> impl IntoResponse {
+            count_request(&requests);
+            let mut cells = state
+                .lock()
+                .expect("测试锁未中毒")
+                .clone()
+                .unwrap_or_else(|| {
+                    ["0", "", "", "", "", "", "", "0"]
+                        .into_iter()
+                        .map(str::to_string)
+                        .collect()
+                });
+            let revision = if cells.len() == 9 {
+                cells.pop().unwrap()
+            } else {
+                "TS1".into()
+            };
+            let page = serde_json::json!({
+                "uistate": "modify",
+                "uistatetext": "修改",
+            "savetimestamp": revision,
+            "ord": 48,
+                "groups": [{"fields": [
+                    {"dbname": "Company", "title": "关联主客户", "value": "7"},
+                    {"dbname": "SpStatus", "title": "审批状态", "value": "未审核"},
+                    {"dbname": "remark", "title": "备注", "value": "保留的表头备注"},
+                    {"dbname": "addresslist", "uitype": "listview"},
+                    {"dbname": "contractlist", "uitype": "listview"}
+                ]}],
+                "layers": [{"children": [
+                    {
+                        "id": "addresslist",
+                        "headers": [
+                            {"dbname": "addressId", "title": "addressId", "display": "hidden", "cansave": true},
+                            {"dbname": "receiver", "title": "收件人姓名", "cansave": true},
+                            {"dbname": "mobile", "title": "收件人手机", "cansave": true},
+                            {"dbname": "phone", "title": "收件人电话", "cansave": true},
+                            {"dbname": "AllAddress", "title": "收件人地址", "cansave": true},
+                            {"dbname": "zip", "title": "邮编", "cansave": true},
+                            {"dbname": "DeliveryRemark", "title": "备注", "cansave": true},
+                            {"dbname": "Areaid", "title": "Areaid", "display": "hidden", "cansave": true}
+                        ],
+                        "rows": [cells]
+                    },
+                    {
+                        "id": "contractlist",
+                        "headers": [{"dbname": "id", "cansave": true}, {"dbname": "num1", "cansave": true}],
+                        "rows": [["64", "2"]]
+                    }
+                ]}]
+            });
+            format!("<html><script>window.PageInitParams[0]={page};</script></html>")
+        }
+        async fn save_contract(
+            AxumState((state, saves, requests)): AxumState<Shared>,
+            body: String,
+        ) -> impl IntoResponse {
+            count_request(&requests);
+            saves.fetch_add(1, Ordering::SeqCst);
+            let table = form_field(&body, "b_f_sv_addresslist").unwrap_or_default();
+            let (names, rows) = table
+                .split_once("\u{2}\u{4}")
+                .unwrap_or((table.as_str(), ""));
+            let names: Vec<&str> = names.split("\u{1}\u{3}").collect();
+            let values: Vec<&str> = rows.split("\u{1}\u{3}").collect();
+            let mut cells = vec![String::new(); names.len()];
+            for (index, _name) in names.iter().enumerate() {
+                if let Some(value) = values.get(index) {
+                    cells[index] = value.to_string();
+                }
+            }
+            let _ = name_index(&names, "receiver");
+            cells.push(form_field(&body, "__commit_version").unwrap());
+            *state.lock().expect("测试锁未中毒") = Some(cells);
+            "保存成功"
+        }
+        fn name_index(names: &[&str], needle: &str) -> Option<usize> {
+            names.iter().position(|name| *name == needle)
+        }
+
+        let address_state = Arc::new(Mutex::new(None));
+        let saves = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route("/sysn/view/init/login.ashx", post(login))
+            .route("/SYSA/checkin2.asp", post(checkin))
+            .route(
+                shipping::CUSTOMER_ADDRESSES_PATH,
+                get(address_page).post(address_list),
+            )
+            .route(
+                "/SYSN/view/sales/contract/contract.ashx",
+                get(contract_page).post(save_contract),
+            )
+            .route(shipping::CONTRACT_DETAILS_PATH, get(contract_page))
+            .with_state((address_state.clone(), saves.clone(), requests.clone()));
+        let base = serve(app).await;
+        (base, address_state, saves, requests)
+    }
+
+    async fn shipping_gateway(base_url: &str, simulator: bool, write: bool) -> String {
+        let mut cfg = Config::for_test(base_url);
+        if simulator {
+            cfg.enable_shipping_simulator();
+        } else {
+            cfg.shipping_addresses_enabled = true;
+        }
+        cfg.shipping_write_enabled = write;
+        gateway_url_with_cfg(cfg).await
+    }
+
+    #[tokio::test]
+    async fn route_shipping_healthz_and_json_types_and_001() {
+        let (upstream, _state, saves, _requests) = fake_shipping_upstream().await;
+        let gateway = shipping_gateway(&upstream, true, true).await;
+        let client = reqwest::Client::new();
+
+        // healthz 必须实际输出 features.shipping_addresses.read_enabled/write_enabled。
+        let health: Value = client
+            .get(format!("{gateway}/healthz"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            health["features"]["shipping_addresses"]["contract_version"],
+            crate::shipping::CONTRACT_VERSION
+        );
+        assert_eq!(health["features"]["shipping_addresses"]["simulator"], true);
+        assert_eq!(
+            health["features"]["shipping_addresses"]["read_enabled"],
+            true
+        );
+        assert_eq!(
+            health["features"]["shipping_addresses"]["write_enabled"],
+            true
+        );
+
+        // 默认关闭：healthz 两项均 false，新接口 fail-closed（不访问上游）。
+        let default_gateway = gateway_url(&upstream).await;
+        let health: Value = client
+            .get(format!("{default_gateway}/healthz"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            health["features"]["shipping_addresses"]["read_enabled"],
+            false
+        );
+        assert_eq!(
+            health["features"]["shipping_addresses"]["write_enabled"],
+            false
+        );
+        for path in [
+            "/v1/customers/7/shipping-addresses",
+            "/v1/contracts/48/shipping-address",
+        ] {
+            let response = client
+                .get(format!("{default_gateway}{path}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                reqwest::StatusCode::INTERNAL_SERVER_ERROR
+            );
+            let body: Value = response.json().await.unwrap();
+            assert_eq!(body["error"]["code"], "config_error", "{path}: {body}");
+        }
+
+        let real_like = shipping_gateway(&upstream, false, true).await;
+        let health: Value = client
+            .get(format!("{real_like}/healthz"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            health["features"]["shipping_addresses"]["read_enabled"],
+            false
+        );
+        assert_eq!(
+            health["features"]["shipping_addresses"]["write_enabled"],
+            false
+        );
+        for path in [
+            "/v1/customers/7/shipping-addresses",
+            "/v1/contracts/48/shipping-address",
+        ] {
+            let response = client
+                .get(format!("{real_like}{path}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+                "{path}"
+            );
+            let body: Value = response.json().await.unwrap();
+            assert_eq!(body["error"]["code"], "config_error", "{path}: {body}");
+            assert!(
+                body["error"]["hint"]
+                    .as_str()
+                    .is_some_and(
+                        |hint| hint.contains(if path.ends_with("shipping-addresses") {
+                            "ZB_SHIPPING_LIST_TOKEN_FILE"
+                        } else {
+                            "模拟"
+                        })
+                    ),
+                "{path}: {body}"
+            );
+        }
+
+        // 列表 GET：customer_id 是 JSON 数字；addresses 含脱敏样例字段；来源按 company 查询。
+        let (status, list) = {
+            let response = client
+                .get(format!("{gateway}/v1/customers/7/shipping-addresses"))
+                .send()
+                .await
+                .unwrap();
+            let status = response.status();
+            (status, response.json::<Value>().await.unwrap())
+        };
+        assert_eq!(status, reqwest::StatusCode::OK, "{list}");
+        assert!(list["ok"].as_bool().unwrap());
+        assert!(list["customer_id"].is_u64(), "{list}");
+        assert_eq!(list["customer_id"], 7);
+        assert_eq!(list["addresses"].as_array().unwrap().len(), 1);
+        let address = &list["addresses"][0];
+        assert!(address["address_id"].as_str().unwrap().starts_with("sa_"));
+        assert!(address["address_version"]
+            .as_str()
+            .unwrap()
+            .starts_with("v1_"));
+        assert!(address["is_default"].is_null());
+        assert_eq!(address["recipient"], "张三");
+        assert_eq!(address["mobile"], "13800000000");
+        assert_eq!(address["postal_code"], "310000");
+
+        // GET 合同地址：ord/customer_id 是 JSON 数字，空地址为 null。
+        let (status, contract) = {
+            let response = client
+                .get(format!("{gateway}/v1/contracts/48/shipping-address"))
+                .send()
+                .await
+                .unwrap();
+            let status = response.status();
+            (status, response.json::<Value>().await.unwrap())
+        };
+        assert_eq!(status, reqwest::StatusCode::OK, "{contract}");
+        assert!(contract["ord"].is_u64(), "{contract}");
+        assert!(contract["customer_id"].is_u64(), "{contract}");
+        assert_eq!(contract["ord"], 48);
+        assert!(contract["shipping_address"].is_null());
+
+        // 路径 001：拒绝（非规范数字），不当作 1。
+        for path in [
+            "/v1/customers/001/shipping-addresses",
+            "/v1/contracts/001/shipping-address",
+        ] {
+            let response = client.get(format!("{gateway}{path}")).send().await.unwrap();
+            assert_eq!(
+                response.status(),
+                reqwest::StatusCode::BAD_REQUEST,
+                "{path}"
+            );
+            let body: Value = response.json().await.unwrap();
+            assert_eq!(body["error"]["code"], "bad_request");
+        }
+        // 路径 0 -> 422 invalid。
+        let response = client
+            .get(format!("{gateway}/v1/customers/0/shipping-addresses"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "invalid");
+
+        // PUT body：customer_id 必须是 JSON 数字；字符串 "7"/"001" 被 serde 拒绝 400；
+        // 数字 0 是 422 invalid；未知字段 400。
+        let address_id = address["address_id"].as_str().unwrap().to_string();
+        let version = address["address_version"].as_str().unwrap().to_string();
+        for bad in [
+            serde_json::json!({"customer_id": "001", "address_id": address_id, "expected_address_version": version}),
+            serde_json::json!({"customer_id": "7", "address_id": address_id, "expected_address_version": version}),
+            serde_json::json!({"customer_id": 7, "address_id": address_id, "expected_address_version": version, "extra": 1}),
+        ] {
+            let response = client
+                .put(format!("{gateway}/v1/contracts/48/shipping-address"))
+                .json(&bad)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST, "{bad}");
+            let body: Value = response.json().await.unwrap();
+            assert_eq!(body["error"]["code"], "bad_request");
+        }
+        let response = client
+            .put(format!("{gateway}/v1/contracts/48/shipping-address"))
+            .json(&serde_json::json!({"customer_id": 0, "address_id": address_id, "expected_address_version": version}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "invalid");
+        // 以上非法请求都不得触发上游保存。
+        assert_eq!(saves.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 路径 001 的 PUT 同样 400。
+        let response = client
+            .put(format!("{gateway}/v1/contracts/001/shipping-address"))
+            .json(&serde_json::json!({"customer_id": 7, "address_id": address_id, "expected_address_version": version}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        // 成功 PUT：回读确认后返回数字 ord/customer_id 与非空快照。
+        let response = client
+            .put(format!("{gateway}/v1/contracts/48/shipping-address"))
+            .json(&serde_json::json!({"customer_id": 7, "address_id": address_id, "expected_address_version": version,"expected_contract_version":"TS1"}))
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+        assert!(body["ord"].is_u64(), "{body}");
+        assert!(body["customer_id"].is_u64(), "{body}");
+        assert_eq!(body["shipping_address"]["recipient"], "张三");
+        assert!(body["shipping_address"].get("address_id").is_none());
+        assert_eq!(saves.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn list_only_token_preserves_legacy_access() {
+        let (upstream, _, saves, requests) = fake_shipping_upstream().await;
+        let mut cfg = Config::for_test(&upstream);
+        cfg.shipping_addresses_enabled = true;
+        cfg.shipping_list_token = Some("list-only".into());
+        let gateway = gateway_url_with_cfg(cfg).await;
+        let client = reqwest::Client::new();
+        let url = format!("{gateway}/v1/customers/7/shipping-addresses");
+        for request in [
+            client.get(&url),
+            client.head(&url).bearer_auth("list-only"),
+            client.get(&url).bearer_auth("wrong"),
+            client
+                .get(&url)
+                .bearer_auth("list-only")
+                .header("authorization", "Bearer list-only"),
+            client
+                .get(format!("{gateway}/v1/price-schemes"))
+                .bearer_auth("list-only"),
+        ] {
+            assert_eq!(request.send().await.unwrap().status(), 401);
+        }
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(
+            client
+                .get(format!("{gateway}/v1/price-schemes"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        assert_eq!(
+            client
+                .get(&url)
+                .bearer_auth("list-only")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        assert_eq!(saves.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn production_list_requires_auth_and_keeps_contract_disabled() {
+        let (upstream, _, saves, requests) = fake_shipping_upstream().await;
+        let mut cfg = Config::for_test(&upstream);
+        cfg.shipping_addresses_enabled = true;
+        cfg.access_token = Some("test-token".into());
+        cfg.shipping_list_token = Some("list-only".into());
+        let gateway = gateway_url_with_cfg(cfg).await;
+        let client = reqwest::Client::new();
+        let url = format!("{gateway}/v1/customers/7/shipping-addresses");
+        for request in [
+            client.get(&url),
+            client.get(&url).bearer_auth("wrong"),
+            client.get(&url).bearer_auth("list-only"),
+            client
+                .get(&url)
+                .bearer_auth("test-token")
+                .header("authorization", "Bearer test-token"),
+        ] {
+            let response = request.send().await.unwrap();
+            assert_eq!(response.status(), 401);
+            assert_eq!(response.headers()["cache-control"], "no-store");
+        }
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let response = client
+            .get(&url)
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let data: Value = response.json().await.unwrap();
+        assert_eq!(data["customer_id"], 7, "{data}");
+        assert_eq!(data["addresses"].as_array().unwrap().len(), 1);
+        let caps: Value = client
+            .get(format!("{gateway}/v1/contracts/capabilities"))
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(caps["shipping"]["list"], true);
+        assert_eq!(caps["shipping"]["read"], false);
+        assert_eq!(caps["shipping"]["write_guard"], "none");
+        assert_eq!(saves.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn route_shipping_real_process_is_hard_refused_without_upstream_calls() {
+        let (upstream, _state, saves, requests) = fake_shipping_upstream().await;
+        let gateway = shipping_gateway(&upstream, false, true).await;
+        let client = reqwest::Client::new();
+        let health: Value = client
+            .get(format!("{gateway}/healthz"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            health["features"]["shipping_addresses"]["contract_version"],
+            crate::shipping::CONTRACT_VERSION
+        );
+        assert_eq!(health["features"]["shipping_addresses"]["simulator"], false);
+        assert_eq!(
+            health["features"]["shipping_addresses"]["read_enabled"],
+            false
+        );
+        assert_eq!(
+            health["features"]["shipping_addresses"]["write_enabled"],
+            false
+        );
+        for capability in [
+            "observation_enabled",
+            "trusted_creation_enabled",
+            "approval_submission_enabled",
+        ] {
+            assert_eq!(health["features"]["shipping_addresses"][capability], false);
+        }
+        let response = client
+            .post(format!("{gateway}/v1/contracts/48/shipping-observation"))
+            .json(&json!({"expected_number":"SAMPLE-A"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["error"]["code"],
+            "config_error"
+        );
+        for path in [
+            "/v1/customers/7/shipping-addresses",
+            "/v1/contracts/48/shipping-address",
+        ] {
+            let response = client.get(format!("{gateway}{path}")).send().await.unwrap();
+            let status = response.status();
+            let body: Value = response.json().await.unwrap();
+            assert_eq!(
+                status,
+                reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+                "{path}: {body}"
+            );
+            assert_eq!(body["error"]["code"], "config_error", "{path}: {body}");
+            assert!(
+                body["error"]["hint"]
+                    .as_str()
+                    .is_some_and(
+                        |hint| hint.contains(if path.ends_with("shipping-addresses") {
+                            "ZB_SHIPPING_LIST_TOKEN_FILE"
+                        } else {
+                            "模拟"
+                        })
+                    ),
+                "{path}: {body}"
+            );
+        }
+        // 写入同样在访问上游前硬拒绝，且没有触发任何保存。
+        let response = client
+            .put(format!("{gateway}/v1/contracts/48/shipping-address"))
+            .json(&serde_json::json!({
+                "customer_id": 7,
+                "address_id": format!("sa_{}", "A".repeat(43)),
+                "expected_address_version": format!("v1_{}", "B".repeat(43))
+            }))
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(status, reqwest::StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert_eq!(body["error"]["code"], "config_error");
+        assert_eq!(saves.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(
+            requests.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "真实模式硬禁用必须在任何上游 HTTP 请求（含认证）之前返回"
         );
     }
 }

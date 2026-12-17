@@ -38,10 +38,20 @@
 | --- | --- | --- | --- |
 | `bad_request` | 400 | 参数缺失或格式错误（含请求体不是合法 JSON、未知键、`Content-Type` 不支持等提取失败） | 修正参数，不要重试 |
 | `unauthorized` | 401 | 缺少/错误的 Bearer Token | 检查 `ZB_ACCESS_TOKEN` 配置 |
-| `not_found` | 404 | 镜像里没有该方案 | 换成"按客户+商品+单位取价"，不要按 Id 猜 |
+| `not_found` | 404 | 镜像里没有该方案，或客户收货地址/合同不存在 | 取价改用"按客户+商品+单位取价"；收货地址检查 `address_id`/`ord`，不要按 Id 猜 |
 | `field_not_found` | 404 | 字段在合同添加页不存在，或存在但没有 `source.options`（不是下拉） | 检查 `dbname`；不要按字段名猜下拉值 |
 | `upstream_error` | 502 | 智邦不可达、返回登录页、返回非 JSON | 可重试 1 次；持续失败查 [OPERATIONS.md](OPERATIONS.md#排障) |
-| `config_error` | 500 | 网关自身配置缺失：需要以网关身份访问智邦，但没配 `ZB_API_USER`/`ZB_API_PASSWORD`，调用方也没自带身份 | 按 `hint` 补齐网关 OpenAPI 账号后重启，或让调用方自带 `ZBAPI-Token`/`body.session` |
+| `config_error` | 500 | 网关配置缺失或功能关闭 | 按 `hint` 补齐配置。正式合同地址读写保持关闭 |
+| `invalid` | 422 | 格式合法但语义无效（如路径/请求里的 `ord`、`customer_id` 为 0，地址/版本格式非法，来源地址全空） | 修正参数后由用户重新选择，不要重试写入 |
+| `address_changed` | 409 | 写前重读来源地址发现版本变化（含同 ID 修改任一收件字段） | 重新拉取地址列表并让用户重新选择，禁止自动刷新覆盖 |
+| `address_conflict` | 409 | 目标合同已有不同/部分/仅备注人工收货信息，或读后出现人工修改 | 不覆盖；先 GET 核对，由人工决定 |
+| `customer_mismatch` | 409 | 合同归属客户（合同页关联客户/主客户）与请求 `customer_id` 不一致 | 核对合同与请求客户，禁止写入 |
+| `state_conflict` | 409 | 合同不可编辑、已审批/审批状态未知、多行空白行、列不可安全保存、同一合同已有写入执行中等写前状态冲突 | 未提交写入（并发冲突的等待方不得额外调用上游）；转人工处理，不自动反审/重审 |
+| `upstream_rejected` | 409 | 保存请求**已提交**后上游明确拒绝（`PopMessage` 文案脱敏） | 不能视为零提交；先 GET 对账，不要自动重发 |
+| `upstream_duplicate` | 409 | 保存请求**已提交**后上游提示重复提交，目标快照未确认 | 先 GET 对账，不要自动重发 |
+| `readback_mismatch` | 502 | 上游保存响应成功，但回读与目标快照不符 | 先 GET 对账，不要自动重发 |
+| `upstream_uncertain` | 502 | 保存请求**已提交**后连接异常/临时错误/无法识别响应且回读未确认 | 结果未知；先 GET 对账，禁止自动重发 |
+| `upstream_timeout` | 504 | 保存请求**已提交**超时且单次回读未确认目标快照 | 结果未知；先 GET 对账，禁止自动重发 |
 
 ### 1.3 鉴权
 
@@ -116,9 +126,35 @@ curl -s localhost:8099/healthz | jq
     "last_error": null
   },
   "contract_save": { "configured": true },
-  "forward_cache": { "enabled": false, "ttl_s": 0, "hits": 0, "misses": 0, "entries": 0 }
+  "forward_cache": { "enabled": false, "ttl_s": 0, "hits": 0, "misses": 0, "entries": 0 },
+  "features": {
+    "shipping_addresses": {
+      "contract_version": "shipping-addresses/v1",
+      "simulator": false,
+      "read_enabled": false,
+      "write_enabled": false
+    }
+  }
 }
 ```
+
+`features.shipping_addresses` 是纯新增能力探测字段：
+
+| 字段 | 语义 |
+| --- | --- |
+| `contract_version` | 收货地址能力契约版本，当前固定为 `shipping-addresses/v1`；后续只增字段不改语义 |
+| `simulator` | 仅在隔离回环联调二进制（`--features shipping-simulator` 构建 + `--shipping-simulator` 启动且 `ZB_BASE_URL` 为回环地址）中为 `true`；默认/生产构建与真实进程恒为 `false` |
+| `read_enabled` | 表示客户列表已配置。普通构建需启用读取开关并配置 Bearer。合同地址读取另看 `shipping.read` |
+| `write_enabled` | 仅测试专用离线模拟器同时打开读取与写入开关时为 `true`；真实进程恒为 `false`，即使设置 `ZB_SHIPPING_ADDRESS_WRITE_ENABLED=1` 也不会变成 `true` |
+
+能力探测以 `healthz.features.shipping_addresses` 为准，调用方需区分三种不可用形态：
+
+- **默认/生产进程或真实模式**：`features.shipping_addresses` 存在但 `read_enabled/write_enabled=false`；三条收货地址路由在访问上游前返回 `500 config_error`。
+- **隔离回环模拟器**：`contract_version="shipping-addresses/v1"`、`simulator=true`，且按环境开关得到 `read_enabled/write_enabled`；仅能连接本机回环 mock，不能指向真实智邦。
+- **旧版网关（未包含本能力）**：`/healthz` 没有 `features` 字段，三条收货地址路由返回 `404` 且响应体为空（不是 `500 config_error`）。调用方必须把缺 `features`、`404` 空体与 `500 config_error` 都视为能力不可用并降级，不要把能力不可用当作「没有地址」，也不要反复调用新接口。
+
+不要把 `simulator=true` 的联调结果当成真实智邦证据；真实进程的读取/写入边界见下文与
+[SHIPPING-ADDRESSES.md](SHIPPING-ADDRESSES.md)。
 
 `session.phase` 取值：
 
@@ -368,6 +404,50 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
 失败时 `parsed=0` 或 `failures>0` 都不会用残缺数据覆盖旧镜像；错误文案带计数与失败样例，
 排障见 [OPERATIONS.md](OPERATIONS.md#排障)。
 
+### POST /v1/contracts/{ord}/completion-submissions
+
+仅回环模拟支持 `completion-submission/v1`。除下方明细提交开关外，还要求合同读取、客户地址列表和模拟设址能力全部可用。先核对 `/v1/contracts/capabilities` 的 `completion.submission_schema`。`completion.write_guard` 和 `detail.write_guard` 保持 `none`。生产关闭。POST 和 GET 均需唯一 Bearer，响应 `Cache-Control: no-store`。
+
+```json
+{"request_id":"61b10ac5-0279-46ef-93f0-f48faf8d4494","customer_id":7,"expected_number":"DEMO","expected_contract_version":"r1","expected_non_address_digest":"bill1_示意","rows":[{"row_id":64,"business_type":"正常","fields":{"sysIcusIInheritIdIidI4023":"模拟物流"},"expected_fields":{"sysIcusIInheritIdIidI4102":"","sysIcusIInheritIdIidI4023":""}}],"shipping_selection":{"address_id":"sa_示意","expected_address_version":"v1_示意"}}
+```
+
+冻结同一份 `shipping-observation` 的 `contract_version`、`non_address_digest` 和经详情核实的行原值。`rows` 非空，`business_type` 对应 4102，`fields` 只接受完整字段名的 4023、4089、4090、4091。`expected_fields` 用完整字段名逐项给出字符串原值，键集合必须与更新目标相同。缺列与空字符串有别。仅支持空址、无需审批且无当前审批人的合同。省略 `shipping_selection` 时保留空址。提供时从同客列表冻结地址键及版本。按原值、行集合与版本校验，一张表单单发。请求摘要沿用下方算法，首行改为 `completion-submission/v1`。
+
+请求 `row_id` 始终为正整数。上游详情 `Id` 可为正整数或等值规范十进制字符串，拒绝前导零、符号、空白、浮点数、超出有符号 64 位范围及转换后重复。缺失原值不可用空串代替。仅对 Web 模型 4091 的整数零允许与详情字符串 `"0"` 对照。
+
+保存前逐字核对修改页与详情的审批状态、当前审批人、备注。按行键核对全部行及其列，包括未请求的行和非目标列。即使合同版本相同，任一不符也返回 `409 state_conflict`，不发送保存。
+
+### GET /v1/contracts/{ord}/completion-submissions/{request_id}
+
+仅查本地记录，404 不能证明未发。与明细提交共用合同锁、请求键及未决阻断。旧接口入参不变，禁止降级重发。响应沿用明细提交报告，并有 `contract_version`、`approval_status`、`approver_present`，未核实时为 null。只有 200 `confirmed` 可继续。首次保存后若整单与地址回读匹配且进入待审批，返回 202 `approval_pending`、`ok=false`、`upstream_report=saved`、`independently_verified=true`、`approval_status=待审批`、`approver_present=true`。仅证明当前审批人非空，不证明身份或审批通过。断开或回读异常返回 202 `pending`。所有 202 均停写，仅查证，不换键、不重发。
+
+### POST /v1/contracts/{ord}/detail-submissions
+
+隔离协议 `detail-submission/v1`。仅在 `shipping-simulator` 构建加 `--shipping-simulator`、本机回环、`ZB_DETAIL_SUBMISSIONS_ENABLED=1`、配置保存和 OpenAPI 身份时可用。正式环境关闭。POST 与下述 GET 都必须配置并提供唯一 Bearer，所有响应 `Cache-Control: no-store`。先核对 `/v1/contracts/capabilities` 中 `detail.submission_schema` 与此协议一致。`detail.write_guard` 仍为 `none`，没有原子版本保护。旧 `detail-fields` 不接受 `request_id`，不得用于降级重发。
+
+```json
+{"request_id":"61b10ac5-0279-46ef-93f0-f48faf8d4494","business_type":"正常","rows":[{"row_id":64,"fields":{"sysIcusIInheritIdIidI4023":"模拟物流"}}]}
+```
+
+`application/json`，请求键为小写 UUIDv4。`rows` 非空，正整数行号唯一，行级业务类型可覆盖可选默认值。仅允许自定义明细列 `sysIcusIInheritIdIidI` 加数字，4102 用 `business_type`。重复 JSON 键、跳过列、未校验下拉、空操作均拒绝。首次发送前冻结完整 UTF-8 请求字节。`request_digest` 是 `SHA256(b"detail-submission/v1\n" + ascii(ord) + b"\n" + 原始请求字节)` 的 64 位小写十六进制，ord 为规范十进制。含请求键，不重排或补换行。
+
+返回直接 JSON 对象，含 `schema`、`tenant`（`loopback`）、`ord`、`request_id`、`request_digest`、`ok`、`state` 和下列证据。HTTP 200 `confirmed` 要求 `upstream_report="saved"` 且独立详情核对成功。HTTP 202 `pending` 返回 `ok=false`，禁止接续写入。
+
+- `attempted` 为 `true` 表示调用过单发保存，发送阶段中断且无法确定时为 `null`。`upstream_report` 为 `saved` 或 `unknown`。
+- `readback_matches` 为 `true`、`false` 或 `null`（无可靠回读）。`independently_verified` 仅表示独立详情的合同、客户、请求行和指定字段匹配。即使匹配，也不能单凭回读认领超时提交。
+- `actual_save_count` 恒为 `null`，`retry_allowed` 恒为 `false`。调用方关闭 POST 重试及跳转，超时、断开或异常只查证。
+
+### GET /v1/contracts/{ord}/detail-submissions/{request_id}
+
+请求键和合同锁统一使用上游 origin，等价 URL 写法不能重新占键。修改页行键必须为唯一规范正整数，重复或歧义时不提交。独立详情要求 `Id` 为唯一正整数且无大小写或空白别名，全部行键集合与修改页相同才可确认。
+
+占键文件现为 `claim-v2`，内容带版本、规范来源、账套、请求键及摘要。升级前必须停止旧版本写进程；不支持新旧写进程混跑。首次新占键在目录级互斥锁内只做一次旧格式兼容检测，结果持久化到 `claim-compat-v2`。旧 `.claim` 的 URL 摘要不可逆，不枚举 URL 变体：仅其内容摘要能对应完整、校验通过的旧历史时接受兼容，并保留旧请求键的拒用记录；孤立占键、旧历史损坏或兼容记录损坏时拒绝所有新提交，返回 409，仅允许查询已有可信历史。404 仍不证明未提交。不得删除兼容记录或换目录绕过。
+
+新格式占键后即使页面校验失败也只占用该来源和请求键，其他合同的新键仍可提交，不会因新版本正常失败触发旧格式全目录拦截。兼容检查不能识别旧文件属于哪个来源，因此旧孤立占键会保守影响该共享状态目录全部新明细提交；需人工核实，不能自动核销。
+
+只读本地已持久化证据，200/202 与 POST 同结构。404 `not_found` 不证明未发送。409 `state_conflict` 包括并发占用、同键异体、跨合同复用、未决换键、记录损坏。同键同体已有记录只读返回。抢占成功后即使修改页校验失败，键也不可复用。相同来源、账套与 `ZB_STATE_DIR` 下跨重启不自动过期。不得删除、回滚或切换目录解除未决。
+
 ### POST /v1/contracts/{ord}/detail-fields
 
 经老版 WebForms「合同修改」页补写合同**明细自定义字段**。常用值是业务类型
@@ -449,6 +529,237 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
 
 注意：写入者审计是 `ZB_SAVE_USER` 这个 UI 账号，不是调用方的 OpenAPI 身份；主系统应在
 合同新增并回查成功后再调用本接口，失败时保留告警、提示人工在智邦合同详情补填。
+
+### GET /v1/contracts/capabilities
+
+要求配置并提交 Bearer，未授权 401。返回 `Cache-Control: no-store` 的直接 JSON 对象，`schema=contract-capabilities/v1`，进程启动实例 UUID、字符串 revision `1`、动态有效期 300 秒。仅显式隔离构建的模拟器声明 `environment=simulator`、`issuer=shipping-loopback`、`tenant=loopback`、`proof_ref=loopback/receipt/v1`、`create.mode=receipt_ord`。受控启动器首行提供 bridge、token、instance，须核实同源、实例及上述各项。正式 `create.mode=none`。`detail.write_guard=none`。仅隔离模拟器启用写入时声明 `shipping.write_guard=atomic_version` 和 `shipping.proof_ref=loopback/shipping/atomic/v1`，其他情况为 `none` 和空串。建单前重验，失效、漂移、缺证即停止。只认本次同步原生回执，不重发、不按号补认。`approval/v1` 只允许无需审批且 CurSp 为空串的普通单继续。
+
+### POST /v1/contracts/{ord}/shipping-observation
+
+首次读取与带基线核对均先校验原生详情信封。仅接受 `Code` 为整数 200、`Data` 为对象、可选 `Msg` 为明确允许的成功文本或空字符串。重复键、额外状态或别名、异常消息均拒绝，不生成摘要或匹配结论。
+
+独立 OpenAPI 只读核对。`ZB_SHIPPING_OBSERVATION_ENABLED=1` 单独启用，默认关闭时返回 `500 config_error`。必须配置 `ZB_ACCESS_TOKEN` 并提供匹配的 Bearer，否则返回 401。所有响应带 `Cache-Control: no-store`。使用调用方 `ZBAPI-Token` 或配置的网关 OpenAPI 身份。仅请求 `POST /webapi/v3/sales/contract/detail`，请求体只含整数 `ord`，不使用 Web 修改会话或缓存，不创建、审批、补写或核销待对账记录。详情任意层重复键返回 502，摘要保留高精度小数差异。
+
+```json
+{"expected_number":"SAMPLE-A"}
+```
+
+必须提供精确合同编号。复查可附带首次响应的 `expected_non_address_digest`（值取 `non_address_digest`）。不接受审批人、地址或其他未声明参数。HTTP 200 的 `ok` 只表示读取及解析完成。调用方按以下字段判断结果。
+
+| 字段 | 含义 |
+| --- | --- |
+| `requested_ord`、`number` | 请求主键及与详情 `Htid` 完全匹配的编号 |
+| `reported_ord`、`reported_customer_id` | 仅取详情显式整数 `ord`、`CompanyId`，缺失为 `null`。不以请求值、客户名或移动列表显示值回填 |
+| `ownership_verified`、`write_allowed` | 恒为 `false`，此接口不能证明本次创建归属，不能授权写入 |
+| `shipping_address` | `[]` 返回 `null`。唯一非空对象行返回字符串 `source_key/area_key/recipient/mobile/phone/address/postal_code/delivery_remark`，保留原值及前导零。来源行键不是 PUT 的 `sa_` 标识 |
+| `approval_status`、`current_approver` | `SpStatus` 和 `CurSp`。待审批必须有审批人，客户端停止后续写入，不自动审批 |
+| `non_address_digest`、`non_address_matches` | `bill1_` 加 SHA-256 的无填充 URL 安全 Base64。比较请求 `ord` 和 `Data` JSON，正式仅排除 `addresslist`。仅模拟器额外排除逐项匹配的五项派生镜像 `address` 和单独返回的 `contract_version`。镜像不符返回 502。覆盖审批、表头、全部明细、类型、缺键及行顺序。无基线返回 `null`，差异返回 `false` 并要求停止 |
+
+隔离写后核对须附 `expected_contract_version`，取 PUT 提交版本，缺少对应详情版本或不相等返回 502。旧版模拟器摘要格式不变，但包含镜像及版本的旧基线不兼容，升级后须在设址前重新采集。不可用写后新基线覆盖写前记录。
+| `field_types` | `FkDays` 与 `day_aliases`，`lines` 按原行序返回 `logistics_company` 和 `fields`。每行检查 `sysIcusIInheritIdIidI` 加 `4023/4091/4093/4103/4955/4962`。`exact` 区分 `missing/null/empty_string/blank_string/string_zero/integer_zero/string/number/boolean/object/array`。`other_suffix_keys` 仅列同后缀候选及类型，不等同原字段。物流仅从原键字符串取值 |
+
+编号不符、缺失地址数组、多行、主键异常、地址字段缺少或类型异常、上游拒绝均返回 `502 upstream_error`。调用方必须核对每行物流、地址主键、五项和备注。必核字段缺失或存在歧义时应停止并取得可信等效来源。五项匹配不能覆盖其他差异。
+
+### 客户收货地址与合同收货地址（Web 路径仅离线验证）
+
+这组接口把客户多收货地址列表与合同收货地址设置收敛为显式契约。**当前已完成离线模拟器与本地假上游
+验证，以及对真实页面的只读抽查**；列表回调与真实合同读取/写入仍有明确未验边界，详见
+[SHIPPING-ADDRESSES.md](SHIPPING-ADDRESSES.md)（含管理员最小脱敏结构采集清单）。
+不猜造字段、不用档案地址兜底、不整单覆盖无关字段、不自动反审/重审、不自动重发写请求。
+
+**契约版本**：`shipping-addresses/v1`（`GET /healthz` 的
+`features.shipping_addresses.contract_version`）；后续版本只做只增字段，不改变既有字段含义。
+
+配置与能力：
+
+| 环境变量 | 默认 | 作用 |
+| --- | --- | --- |
+| `ZB_SHIPPING_ADDRESSES_ENABLED` | 关 | 普通构建可启用客户列表，需配置 Web 读取身份及 `ZB_ACCESS_TOKEN` 或 `ZB_SHIPPING_LIST_TOKEN_FILE` |
+| `ZB_SHIPPING_LIST_TOKEN_FILE` | — | 受限普通文件（Unix 权限 0400/0600），读入单行非空 Bearer；仅授权客户地址 GET，不启用其他接口鉴权。设置 `ZB_ACCESS_TOKEN` 时列表采用全局令牌 |
+| `ZB_SHIPPING_ADDRESS_WRITE_ENABLED` | 关 | 仅测试专用离线模拟器有效；真实进程因未验证可靠锁/条件更新、且真实页快照列 `cansave` 不足而硬拒绝 |
+
+- `features.shipping_addresses.observation_enabled` 表示独立核对开关。`trusted_creation_enabled` 和 `approval_submission_enabled` 目前均为 `false`。下游在建单前核对能力，缺失或为假时不得自动新增并接续设址。原始转发接口不会代调用方执行该预检。
+- `GET /healthz` 的 `features.shipping_addresses.{contract_version,simulator,read_enabled,write_enabled}`
+  表示配置状态。普通构建 `write_enabled=false`，合同地址 GET 和 PUT 均关闭。
+- **隔离可执行回环入口**（仅离线联调，不连真实智邦）：默认构建不含模拟器入口；隔离二进制需显式
+  开启 Cargo 特性，且启动时 `--shipping-simulator` 会硬校验 `ZB_BASE_URL` 必须为
+  `127.0.0.1` 或 `[::1]`，监听也必须为回环 IP。模拟客户端禁用代理、自动跳转与传输重试。正式发布二进制不带该特性，仍恒硬禁用。
+  ```bash
+  cargo build --features shipping-simulator --locked
+  # 自测：启动本机假智邦 + 隔离 bridge，覆盖正常/冲突/错误/创建回执/并发/出站账本
+  python3 tools/shipping-loopback/loopback.py --bridge target/debug/zhibang-bridge
+  # 常驻：打印一行 JSON manifest（bridge/mock/token/features）供本机联调，SIGINT/SIGTERM 退出
+  python3 tools/shipping-loopback/loopback.py --bridge target/debug/zhibang-bridge --serve
+  ```
+  该假上游使用**合成页面夹具**与全列 `cansave=true`，仅用于验证契约、错误语义与回环流程，
+  不证明真实页面结构、可保存列或真实写入安全。
+- 所有路径的 `{customer_id}` / `{ord}` 必须是规范十进制正整数路径段：`0` 返回 `422 invalid`，
+  非数字或带前导零（如 `001`）返回 `400 bad_request`，不会被解释成 `1`。
+- 请求/响应 JSON 中 `ord`、`customer_id` 都是 `u64` **数字**（不是字符串）；`PUT` 请求体
+  `customer_id` 也必须是 JSON 数字，传 `"7"`/`"001"` 等字符串返回 `400 bad_request`，传 `0`
+  返回 `422 invalid`。
+
+#### 本机合成档案与开单客户端
+
+用上面的 `--serve` 命令启动。仅向临时开单进程传入 manifest 的 `bridge` 作为 `ZHIBANG_URL`、`token` 作为 `ZHIBANG_BRIDGE_TOKEN`，使用开单 `mock/e2e-stack.mjs` 的 `CATALOG_FIELDS`、`CONTRACT_LIST_FIELDS`、`CONTRACT_WRITE`、`CONTRACT_POLICY_FIELDS`。`catalog` 为合成档案声明，`simulator=true` 不能用作真实创建授权。
+
+- `POST /sysa/mobilephone/salesmanage/custom/list.asp` 最小示例 `{"cmdkey":"refresh","datas":[{"id":"telord","val":"7"}]}`，商品 `POST /sysa/mobilephone/salesmanage/product/billlist.asp` 将 `telord` 改为 `company`，可加 `ords=1`。两者返回 `body.source.table`。合成客户 7、8 的商品 1 分别为每箱 90、100 元，件价分别 9、10 元，档案单位键 107、106。数量组详情由 `/v1/raw` 读取回环商品页。
+- 开单 `/api/quote` 请求可用 `{"customer_id":7,"items":[{"product_id":1,"quantity":3}],"delivery_method":"delivery","logistics_company":"模拟物流","header":{"date":"2026-12-17","invoice_type":"模拟票据","invoice_tax_rate":13}}`，另带唯一 `request_id`。需要选址时加同客 `shipping_selection` 的 `address_id/address_version`，提交 `/api/orders` 时加 `expected` 为本次试算响应。送货需选模拟物流。开单侧还需具备合同写入权限的模拟员工身份、可信归属能力、整数 `CompanyId` 及回执校验。下方创建协议为独立客户端合成证据。
+
+#### GET /v1/customers/{customer_id}/shipping-addresses
+
+普通构建设置 `ZB_SHIPPING_ADDRESSES_ENABLED=1` 后使用既有 Web 读取身份。可在 `ZB_SHIPPING_LIST_TOKEN_FILE` 指向的 0400/0600 普通文件预置专用 Bearer，文件只读取一次，不提供环境变量明文入口。专用令牌只允许该 GET 路径，其他路径不因持有此令牌解锁；若同时设置 `ZB_ACCESS_TOKEN`，列表只接受全局令牌。已有全局鉴权配置可继续使用。唯一 Bearer 缺失或错误返回 401，读取未启用返回 500，回调错误、归属列冲突或分页不完整返回 502。响应 `Cache-Control: no-store`。
+
+成功响应（字段键恒存在；空串/空白单元格归一为 `null`）：
+
+```json
+{
+  "ok": true,
+  "customer_id": 7,
+  "addresses": [
+    {
+      "address_id": "sa_...",
+      "address_version": "v1_...",
+      "is_default": null,
+      "recipient": "张三",
+      "mobile": "13800000000",
+      "phone": null,
+      "address": "示例路 1 号",
+      "postal_code": "310000"
+    }
+  ]
+}
+```
+
+- 来源：合同添加页 `receiver` linkbox autocomplete 指向 `sendaddresslist.ashx?company={customer_id}`
+  （**不是**「收货信息管理」页）；代码先 GET 列表壳，再 POST 同路径
+  `?company={customer_id}&jax=zb` 读取列表 JSON。要求壳 `MainList/keyfield=id`。限定候选已验证单客户单页回调，按 `dbname` 读取 7 个必需列，保留完整 `AllAddress`，不使用隐藏的局部 `address`。多页、默认标记与 `company` 服务端隔离仍未验证；
+  响应结构不符会显式报错。
+- `address_id` 是稳定不透明字符串（`sa_` + 43 位 base64url 哈希），绑定客户与上游行主键；客户端
+  只保存/回传，不解析。测试样本里的行主键是合成值，**不是**已实证的真实客户地址主键。
+- `address_version` 是 `v1_` + 43 位哈希，绑定客户、`address_id`、全部收件字段与 `is_default`；
+  同一地址 ID 任一收件字段变化都会换版本；不包含可逆 PII。
+- `is_default` 当前恒为 `null`。单客户列表已见 `IsTelDefault`，网页中两条未勾默认的行均为空串，尚无已知默认项作对照。
+- 列表请求按 `company={customer_id}` 查询，页面/表头没有关联客户或供应商列；不在本地按客户名
+  或哈希推断归属。客户隔离依赖上游过滤，已有双客样本交叉验证，无法独立证明每行归属。
+- 客户不存在与客户没有地址当前不可区分；只有回调结构完整且 `recordcount=0` 时才返回 200 空数组
+  （调用方不要把空数组当客户存在证明）。
+- 缺表头/必需列（`id/receiver/mobile/phone/AllAddress/zip/DeliveryRemark`）/重复列/缺行主键/
+  行主键为 `"0"`/重复行主键/行单元格数与表头数不符/跨页表头变化/分页不全/`__json` 单元格损坏/
+  页面结构变化均返回 `502 upstream_error`，绝不返回空数组或残缺列表。
+
+#### GET /v1/contracts/{ord}/shipping-address
+
+```json
+{ "ok": true, "ord": 48, "customer_id": 7, "contract_version":"r1", "shipping_address": null }
+```
+
+或：
+
+```json
+{
+  "ok": true,
+  "ord": 48,
+  "customer_id": 7,
+  "shipping_address": {
+    "recipient": "张三",
+    "mobile": "13800000000",
+    "phone": null,
+    "address": "示例路 1 号",
+    "postal_code": "310000"
+  }
+}
+```
+
+- 数据来源是合同页 `addresslist` 网格（真实列为 `addressId/receiver/mobile/phone/AllAddress/
+  zip/DeliveryRemark/Areaid`；空白行哨兵 `addressId=0`/`Areaid="0"`/空 linkbox `__json` 视作空）；
+  没有收货信息时 `shipping_address` 为 `null`；存在无法识别/多行内容时返回 `502 upstream_error`，
+  不把未知结构当 `null` 或空值。
+- 快照不含 `address_id`/`address_version`；不猜未持久化的 ID。
+- 合同不存在返回 `404 not_found`；真实进程因合同页读取门槛（代码使用 `ContractDetails.ashx`，
+  但仍返回 `uistate=modify/lockwatch=true`，锁语义未证实）返回 `500 config_error`。
+
+#### PUT /v1/contracts/{ord}/shipping-address
+
+隔离版请求体必须且只能包含以下四字段。先从核验通过的详情 `Data.contract_version` 冻结整单版本，确认地址 GET 的客户、主键和版本均相同。不得以较新的 GET 版本替代已核版本。整单改回原值也要换版。
+
+```json
+{
+  "customer_id": 7,
+  "address_id": "sa_...",
+  "expected_address_version": "v1_...",
+  "expected_contract_version": "r1"
+}
+```
+
+成功响应形状同 GET。须独立重读详情和地址，确认与提交后版本相同并复核整单、审批及五项。条件冲突 409，未决仅对账，不重发。
+
+```json
+{
+  "ok": true,
+  "ord": 48,
+  "customer_id": 7,
+  "contract_version": "r2",
+  "shipping_address": {
+    "recipient": "张三",
+    "mobile": "13800000000",
+    "phone": null,
+    "address": "示例路 1 号",
+    "postal_code": "310000"
+  }
+}
+```
+
+语义与顺序：
+
+回环客户端示例（仅合成协议）向 `POST /v1/openapi/sale/contract/add` 提交
+`{"HTId":"DEMO-001","CompanyName":"样例客户","CompanyId":7,"contractList":[{"ProductName":"模拟商品1","ProductCode":"P001","Num":3,"productUnitName":"箱","Price":90,"Discount":1,"Concessions":0,"InvoiceTypeName":"模拟票据","sysIcusIInheritIdIidI4023":"模拟物流"}]}`。`CompanyId` 必须显式传入整数 7 或 8，`CompanyName` 分别为 `样例客户` 或 `样例客户B`，缺失或无效返回 HTTP 200、`Code=300`，不创建、不设址。预置合同 48 保留，新合同从 49 开始。仅当 `Code=200`、创建响应 `Data.Ord`、完整列表唯一行 `Id`、详情 `Data.ord` 一致，编号、客户名称与客户 ID 均通过校验，才允许继续。创建 `Data` 含 `Ord/HTID/HTId/CompanyId/CompanyName`，列表兼容 `Id/ord` 与 `company/CompanyName`，详情 `Data` 含 `ord/Htid/HTId/CompanyId/CompanyName`。列表 `pagecount` 可省略，存在时必须为整数 1，否则停止设址。模拟详情中的 `CompanyId` 尚无真实证据。
+
+0. **创建回执依赖（调用方必须保证）**：`ord` 必须来自可信创建回执，唯一回查与详情用于交叉核对。
+   开单侧应先通过 OpenAPI 创建合同，再用唯一外部编号回查合同列表并确认**恰好一条**、客户与详情
+   校验一致，才把该 `ord` 用于本接口；创建响应丢失或编号多条/客户不符/结果不完整时只能只读回查，
+   不得重发创建、不得拿其它编号/本地自增数字猜 `ord`。客户 `customer_id` 必须取开单时冻结的
+   订单客户；OpenAPI 合同详情没有客户 ID，不能当归属证明。本接口在写前核对合同页
+   `Company`（关联主客户）与请求 `customer_id`，不符返回 `409 customer_mismatch`。
+   用户未选地址时**完全跳过** `PUT`（不填默认、不清空、不回退档案地址）；合同保持空白，GET 返回
+   `shipping_address: null`。
+1. 写前重新读取来源客户地址列表：`address_id` 不在当前客户列表（含不存在的行主键；标识绑定
+   客户与行主键，其他客户的 ID 也匹配不到）返回 `404 not_found`；`expected_address_version` 与
+   当前不一致（包括同 ID 改任一字段）返回 `409 address_changed`；来源地址全空返回
+   `422 invalid`。此阶段不打开合同修改页。提交前还会做一次最终来源版本复查，防止合同读取期间
+   来源被改后写入旧快照（仍是 `409 address_changed`，零提交）。
+2. 地址路径要求整页唯一 `addresslist`。嵌套、残缺、大小写或首尾空白变体的重复节点也视为歧义。GET 和写前检查返回 `502 upstream_error`，保存后遇歧义按未确认处理。旧明细补写接口行为不变。目标仅一行、已有**完全相同**快照且无备注、非零引用或未知非空列时，零提交幂等返回
+   `200`（只读确认，即使合同已审批也不会提交保存，不改变审批）；不同/部分人工收货信息或仅备注 ->
+   `409 address_conflict`；合同页唯一 `Company` 与请求 `customer_id` 不符 -> `409 customer_mismatch`；
+   归属字段缺失/多值/非数字/无法唯一解析 -> `502 upstream_error`（显式解析失败，不猜客户）；
+   不可编辑、多行空白行、收货快照列
+   `cansave=false`、已审批（`通过`/`审批通过`/`已审核`/`已审批`）或审批状态无法唯一解析为
+   `未审核`/`无需审批` -> `409 state_conflict`；未知/多行内容/合同不存在分别显式报错
+   （`502 upstream_error` / `404 not_found`）。这些均发生在提交前，不写任何数据；不调用反审/重审。
+   真实页目前只有 `addressId/receiver/Areaid` 可保存，因此快照列写前检查会在真实结构上返回
+   `state_conflict`；只有测试离线模拟器可继续写入。
+3. 同一上游及 `ord` 在「来源预检 → 合同读/复读 → 提交 → 回读」期间持有独占文件锁。同机共享状态目录的第二个并发 `PUT` 直接返回 `409 state_conflict`，零出站。锁或状态目录不可用、记录损坏、保存前落盘失败同样拒绝提交。真实上游因缺少可靠锁/条件更新证据仍硬禁用，真实进程不会打开
+   `view=Modify` 或提交保存。
+4. 隔离模拟器重建整单表单，仅更新地址网格的五个收件字段。两次预读分别校验表头和全部网格，缺值、歧义包装、缺格、重复或不可保存列、表格声明与数据不一致等无法无损保留的情况返回 `502 upstream_error`。两次生成的表单不同则返回 `409 state_conflict`。两种情况均不提交。
+   写请求只发送**一次**；即使响应是登录页/会话失效也只会标记会话失效并回读对账，绝不自动重发
+   保存 POST。
+5. 提交后：回读确认目标快照（客户归属一致且五个字段 `recipient/mobile/phone/address/postal_code`
+   全等，且仅一行、无备注、非零地址或地区引用、未知非空列）。回读还须与提交前第二次读取的页面 JSON 一致，仅忽略根 `savetimestamp` 和唯一 `addresslist` 的行内容。账期、审批、备注格式、明细、缺键和类型变化都不能通过。全部确认才返回 `200`（包含提交超时但上游实际已生效、或上游提示重复但回读已
+   生效的情形）；保存成功但回读不符 -> `502 readback_mismatch`；上游明确拒绝 ->
+   `409 upstream_rejected`；重复提交提示且回读未确认 -> `409 upstream_duplicate`；临时错误/
+   无法识别响应/非超时连接异常 -> `502 upstream_uncertain`；超时且回读未确认 ->
+   `504 upstream_timeout`。提交后的异常/否定不代表零提交，`error.hint` 提示先 GET 对账、
+   禁止自动重发；网关自身也不会盲重发写请求，不会在错误里泄漏上游原始响应或 PII。
+   地址 GET 仍只提供五项快照及归属，不能替代整单对账。模拟器可读取待审批的已填地址，`receiver` 可取唯一无冲突的 `links[0].title`，冲突或多链接显式报错。PUT 无审批人参数，不提交审批。真实 Web 设址后出现待审批及额外字段差异，详情见 [脱敏记录](SHIPPING-ADDRESSES.md)。
+6. 操作时序：销售端先按第 0 步拿到可信 `ord` 并冻结 `customer_id`；未选地址时完全跳过本接口；
+   用户选了地址才对新建合同调用 PUT，响应成功时核对返回的五个字段；超时/提交后错误只调用
+   `GET /v1/contracts/{ord}/shipping-address` 对账，禁止自动重试 PUT。
+
+#### 未确认提交与只读对账（仅离线模拟器）
+
+- POST 前在 `ZB_STATE_DIR/shipping-writes-v1` 以独占创建方式写入 `.pending`，文件和目录均同步后才发送。每条 81 字节，含 16 字节随机代号、客户与目标五项及整单基线和本次提交版本的 SHA-256 摘要、格式字节及绑定文件键的校验摘要。异版、版本未知、旧 80 字节格式、残缺或校验失败均不核销。未确认时后续合法 PUT 一律 `409 state_conflict`，零上游请求。两次写前复读均先检查版本，再判断同址幂等。
+- 仅在写请求结束后发起的独立 GET 可核销同一次待对账记录。它只读取上游详情，要求目标五项、客户、单行无额外内容及整单基线同时匹配。GET 返回 `200` 仅表示当前地址可读，空地址、只匹配五项或其他字段变化均不能解除阻止。核销不会补写或触发重试。无法确认时保持阻止并交人工核对整单与提交记录。
+- 待对账记录无自动过期。同机重启须复用原持久目录与上游 origin。模拟器以规范化协议、主机和端口代表单账套，连同合同号散列成文件键，不按登录账号分锁。相同 origin 下不同路径保守共用锁。不同目录、别名、端口、跨机或不支持可靠文件锁的共享存储不提供协调保证。真实账套标识、其他写入方及上游条件更新仍未验证，生产门禁保持关闭。
 
 ### GET /v1/fields/{dbname}/options
 
@@ -606,7 +917,7 @@ curl -s -X POST localhost:8099/v1/openapi/sales/contract/detail \
 - 请求头里已带 `ZBAPI-Token` 时按调用方身份转发（见 1.5），不会覆盖；
 - 调用方没带 token 时用网关账号；若网关也没配 `ZB_API_USER`/`ZB_API_PASSWORD`，直接返回
   `500 config_error`（带可操作 `hint`），不会拿空账号去请求智邦；
-- 未带 token 且智邦返回「token无效 / token expired / token失效 / 会话凭证版本过低」时自动重新登录并重试一次；
+- 网关身份 GET/HEAD 和已知只读 `POST /webapi/v3/sales/contract/detail` 收到明确失效信封（Code 400/401 和匹配的 Msg）时重新登录并重试一次。写入只清理对应失效缓存，合同新增单次发送，不跟随跳转。业务文本不触发重登。
 - GET 且路径命中 `ZB_FORWARD_CACHE_PATHS` 时走 TTL 缓存，带 `x-bridge-cache`。
 
 **兼容别名**：`ANY /webapi/v3/{path}` 与上面完全等价。把主系统的 `ZHIBANG_URL` 指向网关后，

@@ -107,6 +107,7 @@ curl -s localhost:8099/healthz | jq
 | `ZB_FIELD_OPTIONS_TTL_SECONDS` | 否 | `300` | 字段下拉选项（合同添加页整页）缓存 TTL；`0` = 每次重新抓 |
 | `ZB_LOGISTICS_TTL_SECONDS` | 否 | `300` | 物流公司列表（设置物流公司页 + `?jax=zb` 回调）缓存 TTL；`0` = 每次重新抓 |
 | `ZB_ACCESS_TOKEN` | 否 | — | 设置后除 `GET /healthz` 外所有接口要求 `Authorization: Bearer` |
+| `ZB_SHIPPING_LIST_TOKEN_FILE` | 否 | — | 受限 0400/0600 普通文件，单行非空令牌。仅给客户收货地址列表 GET 使用，不启用其他接口鉴权；设置 `ZB_ACCESS_TOKEN` 时列表采用全局令牌 |
 | `ZB_API_TOKEN_SECONDS` | 否 | `1800` | OpenAPI token 复用时长（到期主动续） |
 | `ZB_LOG_FORMAT` | 否 | `text` | `json` 输出结构化日志 |
 | `RUST_LOG` | 否 | `info,zhibang_bridge=debug` | 日志级别 |
@@ -271,8 +272,26 @@ INFO http:    转发完成 method=POST path=/sysa/mobilephone/... status=200 ups
 
 串行刷新是刻意的：并发抓 5 个页面并不会快多少，但会给生产 ERP 增加瞬时压力。
 
+### 隔离模拟器的收货地址状态
+
+`ZB_STATE_DIR` 默认 `./var`。Compose 使用 `zhibang-state` 持久卷挂载 `/var/lib/zhibang-bridge`。仅隔离模拟器在其下创建 `shipping-writes-v1`，正式进程的设址仍硬禁用。每个上游 origin 和合同共享一个稳定的 `.lock` 文件，待核对提交另有 `.pending`。锁文件长期存在，文件存在不表示仍被锁定。保护目录仅允许受信进程访问，禁止运行中清理、替换目录或锁文件。
+
+只支持同机、同一实际目录、支持独占文件锁与目录同步的本地存储。不要依赖 NFS、跨机卷或不同目录协调。模拟器启动脚本每次新建临时目录和假上游，复验重启须保留二者，仅重启 Bridge。目录不可写、锁失败或记录异常时检查挂载、权限、空间及日志，保留原始状态，仅通过 GET 核对。不能确认时停止写入并人工核查，不得删除标记或改用新目录重发。摘要校验用于发现意外损坏，不能防范有目录写权限者篡改。
+
 ### 多实例
 
-当前版本每个实例独立刷新、独立缓存，不共享镜像。两个实例同时跑不会有正确性问题
+价格方案方面，当前版本每个实例独立刷新、独立缓存，不共享镜像。两个实例同时跑不会有正确性问题
 （智邦侧只是多几次只读 GET），但会出现"两个实例价格快照时间不同"。
 需要严格一致时，只跑一个实例，或把 `/v1/price-schemes/lookup` 收敛到同一个实例。
+
+## 受限只读候选
+
+`cargo build --offline --locked --features shipping-readonly` 构建一次性工具。`--shipping-readonly` 默认只查列表，使用 `ZB_BASE_URL`、保存身份 `ZB_SAVE_USER` 和 `ZB_SAVE_PASSWORD`，`ZB_SAMPLE_CUSTOMERS` 为两个不同正整数，按首客、空客顺序逗号分隔。通过标准输入管道提供独立核准的 JSON 样本，禁止从本次响应生成期望值。`customers` 为同序两个数字，`rows` 为两个对象，每项包含字符串 `key` 和 `snapshot`，后者的 `recipient/mobile/phone/address/postal_code` 均为非空字符串。首客逐键比对五项，次客必须为空。详情阶段另需样本数字 `contract` 和字符串 `selected`，分别等于 `ZB_SAMPLE_CONTRACT` 指定的合同及选中行键。
+
+仅加 `--contract-loopback` 且上游为回环地址时，列表通过后才读取合同详情，核实返回主键、首客和选中行。锁与释放未证，禁止用于现场。无副作用验证使用 `python3 -B tools/shipping-loopback/readonly.py target/debug/zhibang-bridge`，只访问合成回环。
+
+如次客有独立样本，提供与 `rows` 元素同形的 `second_rows` 数组，省略时仍要求次客为空。两客行键不得重复。该候选只读取选择页，管理页另用离线核验工具，详见 [双客复核](SHIPPING-ADDRESSES.md)。
+
+冷启动单页正常共 6 次请求（登录两步、两客各 GET 壳和 POST 列表回调），含回环详情共 7 次。每个只读请求遇登录失效最多重登并重试一次。首客回调一次 401 后恢复，增加两步重登和一次回调，共 9 次。该回调连续两次 401 则第 7 次后失败，次客及详情均不访问。以上场景保存均为零。分页、其他请求失效或登录失败会改变总数，不能把 6 当作硬上限。
+
+不监听、不启动同步。新建内存会话，不读写既有会话、镜像或状态目录，不落盘样本。仅输出行数、布尔值或固定错误。配置的凭据文件只读，勿将样本放进命令行或日志。

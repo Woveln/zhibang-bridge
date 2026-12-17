@@ -38,10 +38,21 @@ pub struct Config {
     pub field_options_ttl: Duration,
     /// 物流公司列表（设置物流公司页 + ?jax=zb 回调）缓存 TTL，0 表示每次重新抓取
     pub logistics_ttl: Duration,
+    /// 客户收货地址列表读取开关，默认关闭。
+    pub shipping_addresses_enabled: bool,
+    /// 只读 OpenAPI 对账，与 Web 列表和写入能力独立。
+    pub shipping_observation_enabled: bool,
+    pub detail_submissions_enabled: bool,
+    /// 收货地址写入开关：默认关闭；仅在离线模拟器（测试）中生效，
+    /// 真实上游整单写入因未验证锁/条件更新而被代码硬拒绝。
+    pub shipping_write_enabled: bool,
+    /// 离线模拟模式：生产入口永远为 false（不读环境变量），仅测试构造可打开。
+    shipping_simulator: bool,
     /// 参与缓存的路径前缀（逗号分隔）
     pub forward_cache_paths: Vec<String>,
     /// 调用方鉴权令牌；为空表示不校验（仅建议在回环监听时使用）
     pub access_token: Option<String>,
+    pub shipping_list_token: Option<String>,
     /// OpenAPI token 复用的最长时长
     pub api_token_ttl: Duration,
     /// 是否输出 JSON 日志
@@ -76,12 +87,61 @@ fn secret_optional(name: &str) -> Result<Option<String>> {
     Ok(var(name))
 }
 
+fn list_token_file(path: &std::path::Path) -> Result<String> {
+    use std::io::Read;
+    let invalid = "ZB_SHIPPING_LIST_TOKEN_FILE 需要受限普通文件及单行非空令牌";
+    anyhow::ensure!(
+        std::fs::symlink_metadata(path).context(invalid)?.is_file(),
+        "{invalid}"
+    );
+    let file = std::fs::File::open(path).context(invalid)?;
+    let meta = file.metadata().context(invalid)?;
+    anyhow::ensure!(meta.is_file(), "{invalid}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        anyhow::ensure!(
+            matches!(meta.permissions().mode() & 0o7777, 0o400 | 0o600),
+            "{invalid}"
+        );
+    }
+    let mut raw = String::new();
+    file.take(4097).read_to_string(&mut raw).context(invalid)?;
+    let token = raw
+        .strip_suffix("\r\n")
+        .or_else(|| raw.strip_suffix('\n'))
+        .unwrap_or(&raw);
+    anyhow::ensure!(
+        raw.len() <= 4096
+            && !token.is_empty()
+            && token
+                .bytes()
+                .all(|byte| byte.is_ascii_graphic() && byte != b','),
+        "{invalid}"
+    );
+    Ok(token.to_owned())
+}
+
 fn seconds(name: &str, default: u64) -> Duration {
     Duration::from_secs(var(name).and_then(|v| v.parse().ok()).unwrap_or(default))
 }
 
+fn flag(name: &str) -> bool {
+    var(name).is_some_and(|v| {
+        let value = v.trim();
+        value == "1" || value.eq_ignore_ascii_case("true")
+    })
+}
+
 impl Config {
     pub fn from_env() -> Result<Self> {
+        anyhow::ensure!(
+            std::env::var_os("ZB_SHIPPING_LIST_TOKEN").is_none(),
+            "列表专用令牌仅支持 ZB_SHIPPING_LIST_TOKEN_FILE"
+        );
+        let shipping_list_token = std::env::var_os("ZB_SHIPPING_LIST_TOKEN_FILE")
+            .map(|path| list_token_file(std::path::Path::new(&path)))
+            .transpose()?;
         let base_url = required("ZB_BASE_URL")?.trim_end_matches('/').to_string();
         anyhow::ensure!(
             base_url.starts_with("http://") || base_url.starts_with("https://"),
@@ -104,8 +164,16 @@ impl Config {
         Ok(Self {
             base_url,
             bind: var("ZB_BIND").unwrap_or_else(|| "127.0.0.1:8099".into()),
-            web_user: required("ZB_WEB_USER")?,
-            web_password: secret("ZB_WEB_PASSWORD")?,
+            web_user: if cfg!(feature = "shipping-readonly") {
+                save_user.clone().context("缺少 ZB_SAVE_USER")?
+            } else {
+                required("ZB_WEB_USER")?
+            },
+            web_password: if cfg!(feature = "shipping-readonly") {
+                save_password.clone().context("缺少 ZB_SAVE_PASSWORD")?
+            } else {
+                secret("ZB_WEB_PASSWORD")?
+            },
             api_user: secret_optional("ZB_API_USER")?,
             api_password: secret_optional("ZB_API_PASSWORD")?,
             save_user,
@@ -120,6 +188,11 @@ impl Config {
             forward_cache_ttl: seconds("ZB_FORWARD_CACHE_SECONDS", 0),
             field_options_ttl: seconds("ZB_FIELD_OPTIONS_TTL_SECONDS", 300),
             logistics_ttl: seconds("ZB_LOGISTICS_TTL_SECONDS", 300),
+            shipping_addresses_enabled: flag("ZB_SHIPPING_ADDRESSES_ENABLED"),
+            shipping_observation_enabled: flag("ZB_SHIPPING_OBSERVATION_ENABLED"),
+            detail_submissions_enabled: flag("ZB_DETAIL_SUBMISSIONS_ENABLED"),
+            shipping_write_enabled: flag("ZB_SHIPPING_ADDRESS_WRITE_ENABLED"),
+            shipping_simulator: false,
             forward_cache_paths: var("ZB_FORWARD_CACHE_PATHS")
                 .unwrap_or_else(|| "/webapi/v3/".into())
                 .split(',')
@@ -127,6 +200,7 @@ impl Config {
                 .filter(|s| !s.is_empty())
                 .collect(),
             access_token: var("ZB_ACCESS_TOKEN"),
+            shipping_list_token,
             api_token_ttl: seconds("ZB_API_TOKEN_SECONDS", 1800),
             log_json: var("ZB_LOG_FORMAT").is_some_and(|v| v == "json"),
         })
@@ -168,6 +242,40 @@ impl Config {
         self.api_credentials().is_ok()
     }
 
+    pub fn shipping_customer_list_read_enabled(&self) -> bool {
+        self.shipping_addresses_enabled
+            && (self.shipping_simulator
+                || self
+                    .access_token
+                    .as_deref()
+                    .or(self.shipping_list_token.as_deref())
+                    .is_some_and(|token| !token.trim().is_empty()))
+    }
+
+    /// 合同收货地址 GET：ContractDetails.ashx 只读详情页的真实结构已抽样核对，但页面仍返回
+    /// uistate=modify/lockwatch=true，加锁语义与已填地址快照结构未证实，因此真实进程仍禁用；
+    /// 只有测试专用离线模拟器开放。
+    pub fn shipping_contract_read_enabled(&self) -> bool {
+        self.shipping_simulator && self.shipping_addresses_enabled
+    }
+
+    /// 合同收货地址 PUT：真实上游缺少可靠锁/条件更新依据，即使打开环境开关也硬拒绝；
+    /// 只有离线模拟器才可能为 true。
+    pub fn shipping_write_available(&self) -> bool {
+        self.shipping_simulator && self.shipping_addresses_enabled && self.shipping_write_enabled
+    }
+
+    pub fn shipping_simulator(&self) -> bool {
+        self.shipping_simulator
+    }
+
+    /// 打开离线模拟器：仅测试或显式启用 `shipping-simulator` 特性构建的回环联调入口可调用。
+    #[cfg(any(test, feature = "shipping-simulator"))]
+    pub(crate) fn enable_shipping_simulator(&mut self) {
+        self.shipping_simulator = true;
+        self.shipping_addresses_enabled = true;
+    }
+
     /// 合同明细写入账号；未配置时为 None（写入路由返回配置错误）。
     pub fn save_credentials(&self) -> Option<(&str, &str)> {
         match (&self.save_user, &self.save_password) {
@@ -189,15 +297,22 @@ impl Config {
             save_user: None,
             save_password: None,
             http_timeout: Duration::from_secs(5),
-            state_dir: PathBuf::from("./var"),
+            state_dir: std::env::temp_dir()
+                .join(format!("zb-test-{:032x}", rand::random::<u128>())),
             scheme_sync_interval: Duration::from_secs(1800),
             scheme_scan_max_id: 50,
             scheme_ids: None,
             forward_cache_ttl: Duration::from_secs(0),
             field_options_ttl: Duration::from_secs(300),
             logistics_ttl: Duration::from_secs(300),
+            shipping_addresses_enabled: false,
+            shipping_observation_enabled: false,
+            detail_submissions_enabled: false,
+            shipping_write_enabled: false,
+            shipping_simulator: false,
             forward_cache_paths: vec!["/webapi/v3/".into()],
             access_token: None,
+            shipping_list_token: None,
             api_token_ttl: Duration::from_secs(1800),
             log_json: false,
         }
@@ -279,6 +394,33 @@ mod tests {
     }
 
     #[test]
+    fn restricted_shipping_token_file() {
+        let path = std::env::temp_dir().join(unique_env_name("zb-list"));
+        assert!(list_token_file(&path).is_err());
+        let mut options = std::fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options.open(&path).unwrap();
+        for bad in ["", " \n", "one\ntwo", "one,two", " abc", "abc\n\n"] {
+            std::fs::write(&path, bad).unwrap();
+            assert!(list_token_file(&path).is_err());
+        }
+        std::fs::write(&path, "fixture\r\n").unwrap();
+        assert_eq!(list_token_file(&path).unwrap(), "fixture");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(list_token_file(&path).is_err());
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn secret_optional_reads_file_variant() {
         let name = unique_env_name("ZB_TEST_API_USER");
         let path = std::env::temp_dir().join(format!("{name}.txt"));
@@ -300,6 +442,23 @@ mod tests {
         std::env::remove_var(format!("{name}_FILE"));
         std::fs::remove_file(&path).ok();
         assert_eq!(value, None);
+    }
+
+    #[test]
+    fn shipping_real_process_only_allows_authenticated_list() {
+        let mut cfg = Config::for_test("http://example.test");
+        cfg.shipping_addresses_enabled = true;
+        cfg.shipping_write_enabled = true;
+        assert!(!cfg.shipping_customer_list_read_enabled());
+        cfg.access_token = Some("test-token".into());
+        assert!(cfg.shipping_customer_list_read_enabled());
+        assert!(!cfg.shipping_contract_read_enabled());
+        assert!(!cfg.shipping_write_available());
+
+        cfg.enable_shipping_simulator();
+        assert!(cfg.shipping_customer_list_read_enabled());
+        assert!(cfg.shipping_contract_read_enabled());
+        assert!(cfg.shipping_write_available());
     }
 
     #[test]

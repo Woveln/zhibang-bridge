@@ -72,6 +72,9 @@ docker compose -f deploy/docker-compose.yml up -d
 | GET | `/v1/price-schemes/lookup` | 按 `customer_id`+`product_id`+`unit_id` 取价 |
 | POST | `/v1/price-schemes/refresh` | 立即刷新镜像 |
 | POST | `/v1/contracts/{ord}/detail-fields` | 经老版「合同修改」页补写合同明细业务类型（4102） |
+| GET | `/v1/customers/{customer_id}/shipping-addresses` | 客户收货地址列表，需 `ZB_SHIPPING_ADDRESSES_ENABLED=1` 和 Bearer 鉴权，见 [只读验收](docs/SHIPPING-ADDRESSES.md) |
+| GET | `/v1/contracts/{ord}/shipping-address` | 合同收货地址快照（仅离线模拟器验证，真实进程禁用） |
+| PUT | `/v1/contracts/{ord}/shipping-address` | 设置合同收货地址（仅离线模拟器验证，真实进程强制拒写） |
 | GET | `/v1/fields/{dbname}/options` | 读合同添加页，返回自定义字段下拉选项（TTL + `refresh=1`） |
 | GET | `/v1/logistics-companies` | 实时物流公司列表（TTL + `refresh=1`、`enabled_only=1`） |
 | ANY | `/v1/openapi/{path}` | 原样转发到智邦 `/webapi/v3/{path}`（注入 `ZBAPI-Token`） |
@@ -102,10 +105,29 @@ docker compose -f deploy/docker-compose.yml up -d
 | `ZB_FORWARD_CACHE_PATHS` | 否 | `/webapi/v3/` | 参与缓存的路径前缀（逗号分隔） |
 | `ZB_FIELD_OPTIONS_TTL_SECONDS` | 否 | `300` | 字段下拉选项缓存 TTL；`0` = 每次重新抓 |
 | `ZB_LOGISTICS_TTL_SECONDS` | 否 | `300` | 物流公司列表缓存 TTL；`0` = 每次重新抓 |
+| `ZB_SHIPPING_ADDRESSES_ENABLED` | 否 | 关 | 收货地址开关；仅隔离回环模拟器有效，真实进程所有收货地址读取/写入均硬禁用（详见 [docs/SHIPPING-ADDRESSES.md](docs/SHIPPING-ADDRESSES.md)） |
+| `ZB_SHIPPING_ADDRESS_WRITE_ENABLED` | 否 | 关 | 收货地址写入开关；真实上游硬禁用，仅隔离回环模拟器有效 |
 | `ZB_ACCESS_TOKEN` | 否 | — | 设置后除 `GET /healthz` 外的接口要求 `Authorization: Bearer <token>` |
 | `ZB_API_TOKEN_SECONDS` | 否 | `1800` | OpenAPI token 复用时长 |
 | `ZB_HTTP_TIMEOUT_SECONDS` | 否 | `30` | 上游请求超时 |
 | `ZB_LOG_FORMAT` | 否 | `text` | `json` 输出结构化日志 |
+
+## 收货地址离线回环联调（不连真实智邦）
+
+真实进程的收货地址读取/写入默认硬禁用；隔离联调必须显式构建带 `shipping-simulator` 特性的
+二进制，并由启动参数硬校验 `ZB_BASE_URL` 指向本机回环地址：
+
+```bash
+cargo build --features shipping-simulator --locked
+python3 tools/shipping-loopback/loopback.py --bridge target/debug/zhibang-bridge
+# 需要常驻供本机调用方联调时：
+python3 tools/shipping-loopback/loopback.py --bridge target/debug/zhibang-bridge --serve
+```
+
+自测脚本启动本机假智邦 + 隔离 bridge，验证 `healthz.features.shipping_addresses.contract_version`
+（`shipping-addresses/v1`）、多客户列表、OpenAPI 创建后唯一回查得到可信 `ord`、留空跳过、
+设址/幂等/冲突/提交后错误语义、五项回读、同 `ord` 并发拒绝与出站账本。合成页面夹具不代表真实
+页面结构或真实写入安全；正式发布二进制不带该特性，仍恒硬禁用。
 
 ## 与主系统集成
 
@@ -131,9 +153,13 @@ src/
 AGENTS.md     本仓库的开发约定
 docs/
 ├── API.md                 接口契约与示例
+├── SHIPPING-ADDRESSES.md  收货地址证据边界与隔离验收清单
 ├── ARCHITECTURE.md        模块与数据流
 ├── REVERSE-ENGINEERING.md 逆向记录（登录协议、方案页、经验教训）
 └── OPERATIONS.md          部署、日志、排障
+tools/
+├── sendaddresslist-probe/ 单客户只读列表回调探测工具（独立 Cargo 工程）
+└── shipping-loopback/     收货地址契约隔离回环自测/常驻入口
 ```
 
 ## 测试
@@ -148,7 +174,14 @@ cargo clippy --all-targets -- -D warnings
 价格精度换算、有效期时区（含 `EffectTime` 严格解析）、移动端 session 注入、登录页识别、TTL 缓存、
 refresh 原子性（collect/commit、失败保留旧镜像）、鉴权路径白名单（`/healthz` 豁免）、`config_error` 转发预检、
 取价匹配（客户表包含、维度不参与）、字段选项递归解析（明细/表头/内置）、TTL 命中与 `refresh=1`、
-刷新失败 `stale` 回退与无旧值 502、并发抓取单飞。
+刷新失败 `stale` 回退与无旧值 502、并发抓取单飞、收货地址多客户分页/五项回读/并发窗口与出站账本。
+
+隔离回环自测（需先构建隔离二进制）：
+
+```bash
+cargo build --features shipping-simulator --locked
+python3 tools/shipping-loopback/loopback.py --bridge target/debug/zhibang-bridge
+```
 
 ## 已知限制
 

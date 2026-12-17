@@ -12,6 +12,7 @@ mod logistics;
 mod routes;
 mod schemes;
 mod session;
+mod shipping;
 mod singleflight;
 mod upstream;
 
@@ -31,15 +32,64 @@ use crate::upstream::Upstream;
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    if cfg!(feature = "shipping-readonly") {
+        let contract = std::env::args()
+            .skip(1)
+            .eq(["--shipping-readonly", "--contract-loopback"]);
+        anyhow::ensure!(
+            contract || std::env::args().skip(1).eq(["--shipping-readonly"]),
+            "只读构建参数无效"
+        );
+        return shipping::readonly::run(contract).await;
+    }
+    anyhow::ensure!(
+        !std::env::args().any(|arg| arg == "--shipping-readonly"),
+        "需要 shipping-readonly 构建"
+    );
     // 容器是 scratch，没有 shell 也没有 curl，HEALTHCHECK 直接调这个子命令。
     if std::env::args().skip(1).any(|arg| arg == "--healthcheck") {
         std::process::exit(run_healthcheck());
     }
 
-    let cfg = Arc::new(Config::from_env()?);
+    let shipping_simulator_requested = std::env::args()
+        .skip(1)
+        .any(|arg| arg == "--shipping-simulator");
+    #[cfg(not(feature = "shipping-simulator"))]
+    if shipping_simulator_requested {
+        anyhow::bail!(
+            "当前二进制未启用 shipping-simulator 特性，不能启动离线收货地址模拟器；请用 `cargo build --features shipping-simulator` 构建隔离回环二进制"
+        );
+    }
+    #[allow(unused_mut)]
+    let mut cfg = Config::from_env()?;
+    #[cfg(feature = "shipping-simulator")]
+    if shipping_simulator_requested {
+        anyhow::ensure!(
+            is_loopback_base_url(&cfg.base_url) && cfg.bind.parse::<std::net::SocketAddr>().is_ok_and(|a| a.ip().is_loopback()),
+            "--shipping-simulator 仅允许 ZB_BASE_URL 指向本机回环 mock（127.0.0.1/::1，ZB_BIND 也须为回环地址），禁止连接真实智邦实例"
+        );
+        cfg.enable_shipping_simulator();
+    }
+    let cfg = Arc::new(cfg);
     init_logging(&cfg);
+    #[cfg(feature = "shipping-simulator")]
+    if shipping_simulator_requested {
+        tracing::warn!(
+            target: "bridge",
+            "离线收货地址模拟器已启用（--shipping-simulator，仅限隔离回环联调；禁止连接真实上游）"
+        );
+    }
 
-    let http = reqwest::Client::builder()
+    let builder = reqwest::Client::builder();
+    let builder = if cfg.shipping_simulator() {
+        builder
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+    } else {
+        builder
+    };
+    let http = builder
         .timeout(cfg.http_timeout)
         .pool_idle_timeout(Duration::from_secs(90))
         .user_agent("zhibang-bridge/0.1")
@@ -106,6 +156,17 @@ async fn main() -> Result<()> {
         .await
         .context("HTTP 服务异常退出")?;
     Ok(())
+}
+
+fn is_loopback_base_url(base_url: &str) -> bool {
+    reqwest::Url::parse(base_url).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && matches!(url.host_str(), Some("127.0.0.1" | "[::1]"))
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+    })
 }
 
 fn session_account(cfg: &Config) -> String {
@@ -229,13 +290,25 @@ fn healthcheck_addr(bind: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::healthcheck_addr;
+    use super::{healthcheck_addr, is_loopback_base_url};
 
     #[test]
     fn healthcheck_addr_always_targets_loopback() {
         assert_eq!(healthcheck_addr("0.0.0.0:8099"), "127.0.0.1:8099");
         assert_eq!(healthcheck_addr("127.0.0.1:9000"), "127.0.0.1:9000");
         assert_eq!(healthcheck_addr("[::]:8099"), "127.0.0.1:8099");
+    }
+
+    #[test]
+    fn shipping_simulator_flag_only_accepts_loopback_base_url() {
+        assert!(is_loopback_base_url("http://127.0.0.1:9"));
+        assert!(is_loopback_base_url("http://127.0.0.1:9/"));
+        assert!(!is_loopback_base_url("http://localhost:8080"));
+        assert!(!is_loopback_base_url("http://127.0.0.1:9@example.test"));
+        assert!(is_loopback_base_url("https://[::1]:8443/base"));
+        assert!(!is_loopback_base_url("http://192.168.2.49:2022"));
+        assert!(!is_loopback_base_url("https://erp.example.com"));
+        assert!(!is_loopback_base_url("http://localhost.evil.test"));
     }
 
     #[test]
