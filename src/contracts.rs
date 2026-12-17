@@ -94,79 +94,48 @@ pub async fn save_business_types(
 ) -> Result<SaveReport, SaveError> {
     validate_updates(updates)?;
     let path = format!("/SYSN/view/sales/contract/contract.ashx?view=Modify&ord={ord}");
-    let mut duplicate_retries = 0;
-    let mut last_error: Option<String> = None;
-    for attempt in 1..=SAVE_ATTEMPTS {
-        let page = match upstream.web_get_with(session, &path).await {
-            Ok(page) => page,
-            Err(err) => {
-                let message = format!("{err:#}");
-                if attempt == SAVE_ATTEMPTS {
-                    return Err(SaveError::Upstream(format!(
-                        "读取合同修改页失败：{message}"
-                    )));
-                }
-                tracing::warn!(ord, attempt, error = %message, "读取合同修改页失败，重试");
-                last_error = Some(format!("读取合同修改页失败：{message}"));
+    let mut attempt = 1;
+    let page = loop {
+        match upstream.web_get_with(session, &path).await {
+            Ok(page) => break page,
+            Err(err) if attempt < SAVE_ATTEMPTS => {
+                tracing::warn!(ord, attempt, error = %err, "读取合同修改页失败，重试");
                 sleep_before_retry().await;
-                continue;
+                attempt += 1;
             }
-        };
-        let parsed = parse_contract_page(&page.body).map_err(as_upstream)?;
-        check_modify(&parsed)?;
-        let prepared = build_save_form(&parsed, updates)?;
-        let response = match upstream
-            .web_post_form_with(session, &path, &prepared.form)
-            .await
-        {
-            Ok(response) => response,
-            Err(err) => {
-                let message = format!("{err:#}");
-                if attempt == SAVE_ATTEMPTS {
-                    return Err(SaveError::Upstream(format!("提交合同保存失败：{message}")));
-                }
-                tracing::warn!(ord, attempt, error = %message, "提交合同保存失败，重试");
-                last_error = Some(format!("提交合同保存失败：{message}"));
-                sleep_before_retry().await;
-                continue;
-            }
-        };
-        match classify_save(&response.body) {
-            SaveOutcome::Saved => {
-                // 只记录最终成功尝试的跳过原因；失败尝试和重试中间态不输出。
-                if let Some(reason) = prepared.logistics_skip_reason {
-                    tracing::warn!(target: logistics_skip::LOG_TARGET, parent: None, ?reason);
-                }
-                return Ok(SaveReport {
-                    ord,
-                    saved: true,
-                    attempts: attempt,
-                    rows: prepared.rows,
-                    notes: prepared.notes,
-                });
-            }
-            SaveOutcome::Duplicate => {
-                duplicate_retries += 1;
-                last_error = Some("智邦判定重复提交".into());
-                tracing::info!(ord, attempt, "智邦判定重复提交，重新取页面时间戳后重试");
-            }
-            SaveOutcome::Transient(message) => {
-                tracing::warn!(ord, attempt, error = %message, "智邦保存合同明细返回临时错误，重试");
-                last_error = Some(message);
-                if attempt < SAVE_ATTEMPTS {
-                    sleep_before_retry().await;
-                }
-            }
-            SaveOutcome::Rejected(message) => return Err(SaveError::Upstream(message)),
+            Err(err) => return Err(SaveError::Upstream(format!("读取合同修改页失败：{err:#}"))),
         }
+    };
+    let parsed = parse_contract_page(&page.body).map_err(as_upstream)?;
+    check_modify(&parsed)?;
+    let prepared = build_save_form(&parsed, updates)?;
+    let uncertain = || SaveError::Upstream("合同保存结果未确认，请先核对详情，勿重复提交".into());
+    let response = upstream
+        .web_post_form_once_with(session, &path, &prepared.form)
+        .await
+        .map_err(|_| uncertain())?;
+    if response.status != 200 {
+        return Err(uncertain());
     }
-    Err(SaveError::Upstream(if duplicate_retries > 0 {
-        "智邦连续检测到重复提交，未能保存；请稍后重试".into()
-    } else if let Some(message) = last_error {
-        message
-    } else {
-        "智邦未返回明确的保存结果".into()
-    }))
+    match classify_save(&response.body) {
+        SaveOutcome::Saved => {
+            if let Some(reason) = prepared.logistics_skip_reason {
+                tracing::warn!(target: logistics_skip::LOG_TARGET, parent: None, ?reason);
+            }
+            Ok(SaveReport {
+                ord,
+                saved: true,
+                attempts: attempt,
+                rows: prepared.rows,
+                notes: prepared.notes,
+            })
+        }
+        SaveOutcome::Duplicate => Err(uncertain()),
+        SaveOutcome::Transient(message) => Err(SaveError::Upstream(format!(
+            "智邦保存返回异常：{message}，请先核对详情，勿重复提交"
+        ))),
+        SaveOutcome::Rejected(message) => Err(SaveError::Upstream(message)),
+    }
 }
 
 async fn sleep_before_retry() {
@@ -755,8 +724,11 @@ pub(crate) enum SaveOutcome {
 }
 
 pub(crate) fn classify_save(body: &str) -> SaveOutcome {
-    if body.contains("保存成功") || body.contains("ContractSimpleList.ashx") {
-        return SaveOutcome::Saved;
+    if ["newApprovers_", "选择审批人", "待审批", "保存失败"]
+        .iter()
+        .any(|marker| body.contains(marker))
+    {
+        return SaveOutcome::Rejected("智邦未完成直接保存，请核对合同详情".into());
     }
     if body.contains("重复提交") {
         return SaveOutcome::Duplicate;
@@ -765,6 +737,12 @@ pub(crate) fn classify_save(body: &str) -> SaveOutcome {
         if let Some(message) = extract_json_message(body) {
             return SaveOutcome::Transient(message);
         }
+    }
+    if !body.contains("SystemErrorSign")
+        && (body.contains("保存成功")
+            || (body.contains("ContractSimpleList.ashx") && !body.contains("PopMessage(")))
+    {
+        return SaveOutcome::Saved;
     }
     if let Some(message) = extract_pop_message(body) {
         return SaveOutcome::Rejected(format!("智邦拒绝保存：{message}"));
@@ -1366,6 +1344,13 @@ mod tests {
 
     #[test]
     fn classify_save_recognizes_success_duplicate_and_rejection() {
+        for body in [
+            "选择审批人 ContractSimpleList.ashx",
+            "保存成功 newApprovers_0",
+            "保存失败 ContractSimpleList.ashx",
+        ] {
+            assert!(matches!(classify_save(body), SaveOutcome::Rejected(_)));
+        }
         assert!(matches!(
             classify_save("<ajaxscript>保存成功</ajaxscript>"),
             SaveOutcome::Saved

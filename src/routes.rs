@@ -231,7 +231,7 @@ async fn contract_capabilities(State(state): State<Arc<AppState>>) -> ApiResult<
         "proof_ref":if simulator {"loopback/receipt/v1"} else {""},
         "create":{"mode":if simulator {"receipt_ord"} else {"none"}},
         "customer":if simulator {json!({"namespace":"mobile.customer.ord","selector":"CompanyId","receipt_id":"Data.CompanyId","detail_id":"Data.CompanyId"})} else {json!({"namespace":"","selector":"","receipt_id":"","detail_id":""})},
-        "approval":{"source":"Data.SpStatus","status_map_version":if simulator {"approval/v1"} else {""}},
+        "approval":{"required":false,"source":"Data.SpStatus","status_map_version":if simulator {"approval/v1"} else {""}},
         "completion":{"submission_schema":if contracts::submissions::completion_enabled(&state) {contracts::submissions::COMPLETION} else {""},"write_guard":"none"},
         "detail":{"read_schema":if simulator {"contract-detail/v1"} else {""},"write_guard":"none","proof_ref":"",
             "submission_schema":if contracts::submissions::enabled(&state) {contracts::submissions::SCHEMA} else {""}},

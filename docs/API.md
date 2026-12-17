@@ -46,7 +46,7 @@
 | `address_changed` | 409 | 写前重读来源地址发现版本变化（含同 ID 修改任一收件字段） | 重新拉取地址列表并让用户重新选择，禁止自动刷新覆盖 |
 | `address_conflict` | 409 | 目标合同已有不同/部分/仅备注人工收货信息，或读后出现人工修改 | 不覆盖；先 GET 核对，由人工决定 |
 | `customer_mismatch` | 409 | 合同归属客户（合同页关联客户/主客户）与请求 `customer_id` 不一致 | 核对合同与请求客户，禁止写入 |
-| `state_conflict` | 409 | 合同不可编辑、已审批/审批状态未知、多行空白行、列不可安全保存、同一合同已有写入执行中等写前状态冲突 | 未提交写入（并发冲突的等待方不得额外调用上游）；转人工处理，不自动反审/重审 |
+| `state_conflict` | 409 | 合同不可编辑、多行空白行、列不可安全保存、同一合同已有写入执行中等写前状态冲突 | 未提交写入（并发冲突的等待方不得额外调用上游）；转人工处理，不自动反审/重审 |
 | `upstream_rejected` | 409 | 保存请求**已提交**后上游明确拒绝（`PopMessage` 文案脱敏） | 不能视为零提交；先 GET 对账，不要自动重发 |
 | `upstream_duplicate` | 409 | 保存请求**已提交**后上游提示重复提交，目标快照未确认 | 先 GET 对账，不要自动重发 |
 | `readback_mismatch` | 502 | 上游保存响应成功，但回读与目标快照不符 | 先 GET 对账，不要自动重发 |
@@ -412,15 +412,15 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
 {"request_id":"61b10ac5-0279-46ef-93f0-f48faf8d4494","customer_id":7,"expected_number":"DEMO","expected_contract_version":"r1","expected_non_address_digest":"bill1_示意","rows":[{"row_id":64,"business_type":"正常","fields":{"sysIcusIInheritIdIidI4023":"模拟物流"},"expected_fields":{"sysIcusIInheritIdIidI4102":"","sysIcusIInheritIdIidI4023":""}}],"shipping_selection":{"address_id":"sa_示意","expected_address_version":"v1_示意"}}
 ```
 
-冻结同一份 `shipping-observation` 的 `contract_version`、`non_address_digest` 和经详情核实的行原值。`rows` 非空，`business_type` 对应 4102，`fields` 只接受完整字段名的 4023、4089、4090、4091。`expected_fields` 用完整字段名逐项给出字符串原值，键集合必须与更新目标相同。缺列与空字符串有别。仅支持空址、无需审批且无当前审批人的合同。省略 `shipping_selection` 时保留空址。提供时从同客列表冻结地址键及版本。按原值、行集合与版本校验，一张表单单发。请求摘要沿用下方算法，首行改为 `completion-submission/v1`。
+冻结同一份 `shipping-observation` 的 `contract_version`、`non_address_digest` 和经详情核实的行原值。`rows` 非空，`business_type` 对应 4102，`fields` 只接受完整字段名的 4023、4089、4090、4091。`expected_fields` 用完整字段名逐项给出字符串原值，键集合必须与更新目标相同。缺列与空字符串有别。仅支持空址且修改页可编辑的合同。省略 `shipping_selection` 时保留空址。提供时从同客列表冻结地址键及版本。按原值、行集合与版本校验，一张表单单发。请求摘要沿用下方算法，首行改为 `completion-submission/v1`。
 
 请求 `row_id` 始终为正整数。上游详情 `Id` 可为正整数或等值规范十进制字符串，拒绝前导零、符号、空白、浮点数、超出有符号 64 位范围及转换后重复。缺失原值不可用空串代替。仅对 Web 模型 4091 的整数零允许与详情字符串 `"0"` 对照。
 
-保存前逐字核对修改页与详情的审批状态、当前审批人、备注。按行键核对全部行及其列，包括未请求的行和非目标列。即使合同版本相同，任一不符也返回 `409 state_conflict`，不发送保存。
+保存前逐字核对备注，以及两侧都返回的审批状态、当前审批人。按行键核对全部行及其列，包括未请求的行和非目标列。即使合同版本相同，任一不符也返回 `409 state_conflict`，不发送保存。
 
 ### GET /v1/contracts/{ord}/completion-submissions/{request_id}
 
-仅查本地记录，404 不能证明未发。与明细提交共用合同锁、请求键及未决阻断。旧接口入参不变，禁止降级重发。响应沿用明细提交报告，并有 `contract_version`、`approval_status`、`approver_present`，未核实时为 null。只有 200 `confirmed` 可继续。首次保存后若整单与地址回读匹配且进入待审批，返回 202 `approval_pending`、`ok=false`、`upstream_report=saved`、`independently_verified=true`、`approval_status=待审批`、`approver_present=true`。仅证明当前审批人非空，不证明身份或审批通过。断开或回读异常返回 202 `pending`。所有 202 均停写，仅查证，不换键、不重发。
+仅查本地记录，404 不能证明未发。与明细提交共用合同锁、请求键及未决阻断。旧接口入参不变，禁止降级重发。响应沿用明细提交报告，并有 `contract_version`、`approval_status`、`approver_present`，未核实时为 null。只有 200 `confirmed` 可继续。免审流程返回 `approval_required=false`，审批字段由独立详情读取。旧账本仍可返回 `approval_pending`。意外转待审批、断开或回读异常返回 202 `pending`。所有 202 均停写，仅查证，不换键、不重发。
 
 ### POST /v1/contracts/{ord}/detail-submissions
 
@@ -458,7 +458,7 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
 （返回 200 但详情不回写，UI 元数据里这些字段 `canimport=false`）；唯一可行通道是模拟浏览器保存
 `/SYSN/view/sales/contract/contract.ashx?view=Modify`。网关会：GET 修改页取最新
 `__billsavetimestamp` 与页面模型 → 重建全部表头与明细表单参数（含 `b_f_sv_contractlist`
-控制字符表格）→ POST 保存 → 校验响应。重复提交会换时间戳重试，上游瞬时错误最多尝试 2 次。
+控制字符表格）→ POST 保存 → 校验响应。读取修改页最多两次，保存只提交一次。若智邦要求选择审批人、返回重复提交或保存结果未知，先查详情，禁止自动重发。
 
 请求：
 
@@ -521,7 +521,7 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
 | --- | --- |
 | `config_error` | 未配置 `ZB_SAVE_USER` / `ZB_SAVE_PASSWORD`，或该账号没有合同修改权限（页面 `uistate` 不是 `modify`） |
 | `bad_request` | `ord`/行 Id 非法、行 Id 在合同里不存在、未知请求键、`fields` 里出现 4102、`business_type` 或带 options 的 `fields` 列不在页面下拉选项里 |
-| `upstream_error` | 修改页打不开、保存被智邦拒绝、重复尝试后仍失败 |
+| `upstream_error` | 修改页打不开、保存被智邦拒绝、保存结果待核实 |
 
 `report.rows[].previous` 是**保存前**页面上的值，`business_type` 是本次实际写入后的值。行级与
 顶层都省略（或显式空串）时是「保留原值」，此时 `business_type` 与 `previous` 相同，不能用
@@ -532,7 +532,7 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
 
 ### GET /v1/contracts/capabilities
 
-要求配置并提交 Bearer，未授权 401。返回 `Cache-Control: no-store` 的直接 JSON 对象，`schema=contract-capabilities/v1`，进程启动实例 UUID、字符串 revision `1`、动态有效期 300 秒。仅显式隔离构建的模拟器声明 `environment=simulator`、`issuer=shipping-loopback`、`tenant=loopback`、`proof_ref=loopback/receipt/v1`、`create.mode=receipt_ord`。受控启动器首行提供 bridge、token、instance，须核实同源、实例及上述各项。正式 `create.mode=none`。`detail.write_guard=none`。仅隔离模拟器启用写入时声明 `shipping.write_guard=atomic_version` 和 `shipping.proof_ref=loopback/shipping/atomic/v1`，其他情况为 `none` 和空串。建单前重验，失效、漂移、缺证即停止。只认本次同步原生回执，不重发、不按号补认。`approval/v1` 只允许无需审批且 CurSp 为空串的普通单继续。
+要求配置并提交 Bearer，未授权 401。返回 `Cache-Control: no-store` 的直接 JSON 对象，`schema=contract-capabilities/v1`，进程启动实例 UUID、字符串 revision `1`、动态有效期 300 秒。仅显式隔离构建的模拟器声明 `environment=simulator`、`issuer=shipping-loopback`、`tenant=loopback`、`proof_ref=loopback/receipt/v1`、`create.mode=receipt_ord`。受控启动器首行提供 bridge、token、instance，须核实同源、实例及上述各项。正式 `create.mode=none`。`detail.write_guard=none`。仅隔离模拟器启用写入时声明 `shipping.write_guard=atomic_version` 和 `shipping.proof_ref=loopback/shipping/atomic/v1`，其他情况为 `none` 和空串。建单前重验，失效、漂移、缺证即停止。只认本次同步原生回执，不重发、不按号补认。`approval.required=false` 表示免审流程，历史状态仅供核对。
 
 ### POST /v1/contracts/{ord}/shipping-observation
 
@@ -552,7 +552,7 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
 | `reported_ord`、`reported_customer_id` | 仅取详情显式整数 `ord`、`CompanyId`，缺失为 `null`。不以请求值、客户名或移动列表显示值回填 |
 | `ownership_verified`、`write_allowed` | 恒为 `false`，此接口不能证明本次创建归属，不能授权写入 |
 | `shipping_address` | `[]` 返回 `null`。唯一非空对象行返回字符串 `source_key/area_key/recipient/mobile/phone/address/postal_code/delivery_remark`，保留原值及前导零。来源行键不是 PUT 的 `sa_` 标识 |
-| `approval_status`、`current_approver` | `SpStatus` 和 `CurSp`。待审批必须有审批人，客户端停止后续写入，不自动审批 |
+| `approval_status`、`current_approver` | `SpStatus` 和 `CurSp`。字段省略或 null 时返回 null。若意外进入待审批，停止写入并核对 |
 | `non_address_digest`、`non_address_matches` | `bill1_` 加 SHA-256 的无填充 URL 安全 Base64。比较请求 `ord` 和 `Data` JSON，正式仅排除 `addresslist`。仅模拟器额外排除逐项匹配的五项派生镜像 `address` 和单独返回的 `contract_version`。镜像不符返回 502。覆盖审批、表头、全部明细、类型、缺键及行顺序。无基线返回 `null`，差异返回 `false` 并要求停止 |
 
 隔离写后核对须附 `expected_contract_version`，取 PUT 提交版本，缺少对应详情版本或不相等返回 502。旧版模拟器摘要格式不变，但包含镜像及版本的旧基线不兼容，升级后须在设址前重新采集。不可用写后新基线覆盖写前记录。
@@ -733,8 +733,7 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
    `409 address_conflict`；合同页唯一 `Company` 与请求 `customer_id` 不符 -> `409 customer_mismatch`；
    归属字段缺失/多值/非数字/无法唯一解析 -> `502 upstream_error`（显式解析失败，不猜客户）；
    不可编辑、多行空白行、收货快照列
-   `cansave=false`、已审批（`通过`/`审批通过`/`已审核`/`已审批`）或审批状态无法唯一解析为
-   `未审核`/`无需审批` -> `409 state_conflict`；未知/多行内容/合同不存在分别显式报错
+   `cansave=false` -> `409 state_conflict`；未知/多行内容/合同不存在分别显式报错
    （`502 upstream_error` / `404 not_found`）。这些均发生在提交前，不写任何数据；不调用反审/重审。
    真实页目前只有 `addressId/receiver/Areaid` 可保存，因此快照列写前检查会在真实结构上返回
    `state_conflict`；只有测试离线模拟器可继续写入。
