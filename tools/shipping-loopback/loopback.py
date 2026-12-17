@@ -20,6 +20,8 @@
 """
 
 import argparse
+import base64
+import hashlib
 import datetime
 import uuid
 from decimal import Decimal, ROUND_HALF_UP, InvalidOperation
@@ -136,10 +138,41 @@ def capabilities(base):
         assert response.headers['Cache-Control'] == 'no-store'
         doc = json.load(response)
     assert uuid.UUID(doc['instance']).version == 4 and doc['create']['mode'] == 'receipt_ord'
-    assert doc['detail']['write_guard'] == doc['shipping']['write_guard'] == 'none'
+    assert doc['detail']['write_guard'] == 'none'
+    assert doc['shipping']['write_guard'] == 'atomic_version'
+    assert doc['shipping']['proof_ref'] == 'loopback/shipping/atomic/v1'
     expiry = datetime.datetime.fromisoformat(doc['expires_at'].replace('Z', '+00:00'))
     assert 285 < expiry.timestamp() - time.time() <= 301
     return doc
+
+
+def opaque(text):
+    return base64.urlsafe_b64encode(hashlib.sha256(text.encode()).digest()).decode().rstrip('=')
+
+
+def save_conflict(contract, addresses, field):
+    customer = contract['customer_id']
+    if field('__customer') != str(customer):
+        return 'customer_mismatch'
+    if (contract['approval'] != '无需审批' or field('__billsavetimestamp') != contract['savetimestamp']
+            or not field('__commit_version') or field('__commit_version') == contract['savetimestamp']):
+        return 'state_conflict'
+    if contract['address_rows'] != [blank_contract_address()]:
+        return 'address_conflict'
+    rows = [row for row in addresses.get(customer, []) if 'sa_' + opaque(
+        f'shipping-address-id-v1|{customer}|{row[0]}') == field('__address')]
+    if len(rows) != 1:
+        return 'address_changed'
+    values = [value.strip() for value in rows[0][1:6]]
+    canonical = dict(v=1, customer_id=customer, address_id=field('__address'), is_default=None,
+                     recipient=values[0] or None, mobile=values[1] or None, phone=values[2] or None,
+                     address=values[3] or None, postal_code=values[4] or None)
+    version = 'v1_' + opaque(json.dumps(canonical, sort_keys=True, ensure_ascii=False, separators=(',', ':')))
+    if version != field('__address_version'):
+        return 'address_changed'
+    if parse_form_table(field('b_f_sv_addresslist')) != (CONTRACT_ADDRESS_COLUMNS, [['0', *values, '', '0']]):
+        return 'address_conflict'
+    return None
 
 
 def contract_items(raw):
@@ -573,12 +606,13 @@ class LoopbackHandler(BaseHTTPRequestHandler):
                     "text/html; charset=utf-8",
                 )
                 return
-            if field("__billsavetimestamp") != contract["savetimestamp"]:
-                self._send(
-                    200,
-                    '<ajaxscript>PopMessage("无法保存，系统检测到重复提交。")</ajaxscript>',
-                    "text/html; charset=utf-8",
-                )
+            if mode == 'race_revision':
+                self.state.next_timestamp(contract)
+            if mode == 'race_source':
+                self.state.addresses[7][1][1] = '变化'
+            conflict = save_conflict(contract, self.state.addresses, field)
+            if conflict:
+                self._send(409, conflict, 'text/plain')
                 return
 
             if apply_mode:
@@ -601,7 +635,9 @@ class LoopbackHandler(BaseHTTPRequestHandler):
                         contract["address_rows"] = [cells[: len(CONTRACT_ADDRESS_COLUMNS)]]
                         contract['address_row_id'] = str(self.state.next_line_id)
                         self.state.next_line_id += 1
-                self.state.next_timestamp(contract)
+                contract['savetimestamp'] = field('__commit_version')
+                if mode == 'race_after':
+                    self.state.next_timestamp(contract)
 
         if mode == 'slow_apply':
             self.state.release_slow_save.wait(timeout=4)
@@ -768,7 +804,7 @@ class LoopbackHandler(BaseHTTPRequestHandler):
             detail = contract.get('observation_fixture', {**contract.get('details', {}), 'ord': ord_value, **data, 'address': snapshot,
                 'addresslist': [] if address == blank_contract_address() else [dict(
                     zip(CONTRACT_ADDRESS_COLUMNS, address), addressId=contract.get('address_row_id', address[0]))],
-                'SpStatus': contract['approval'], 'CurSp': '',
+                'SpStatus': contract['approval'], 'CurSp': '', 'contract_version': contract['savetimestamp'],
                 'contractlist': contract.get('details', {}).get('contractlist', [])})
         self._send_json(200, {'Code': 200, 'Msg': 'OK', 'Data': detail})
 
@@ -902,6 +938,7 @@ class LoopbackRuntime:
 class Client:
     def __init__(self, base_url):
         self.base_url = base_url
+        self.versions = {}
 
     def request(self, method, path, payload=None, auth=True, timeout=10.0):
         data = None
@@ -933,7 +970,13 @@ class Client:
         return self.request("POST", path, payload=payload, auth=auth)
 
     def put(self, path, payload, auth=True):
-        return self.request("PUT", path, payload=payload, auth=auth)
+        contract_id = int(path.split('/')[3])
+        if 'expected_contract_version' not in payload:
+            payload = dict(payload, expected_contract_version=self.versions.get(contract_id, 'unknown'))
+        status, result = self.request('PUT', path, payload=payload, auth=auth)
+        if status == 200:
+            self.versions[contract_id] = result['contract_version']
+        return status, result
 
 
 def parse_response(raw):
@@ -1034,7 +1077,8 @@ def create_and_receipt(client, state, number, customer_name="样例客户", cust
             "DeliveryAddress": "原有送货地址",
             "DeliveryWay": "送货",
             "Remark": "保留的表头备注",
-            "contractList": [{'ProductName': '模拟商品1', 'ProductCode': 'P001', 'Num': 2,
+            "contractList": [{'ProductName': '模拟商品1', 'ProductCode': 'P001', 'Num': 3,
+                              'sysIcusIInheritIdIidI4023': '模拟物流',
                               'productUnitName': '箱', 'Price': 90, 'Discount': 1,
                               'Concessions': 0, 'InvoiceTypeName': '模拟票据'}],
         },
@@ -1050,6 +1094,8 @@ def create_and_receipt(client, state, number, customer_name="样例客户", cust
     assert_true(status == 200, "读取合同详情失败", detail)
     assert_true(detail.get("Code") == 200, "详情未成功", detail)
     validate_binding(detail['Data'], 'ord', 'Htid', receipt_ord, number, customer_id, customer_name)
+    client.versions[receipt_ord] = detail['Data']['contract_version']
+    assert all(row['Id'] and row['sysIcusIInheritIdIidI4023'] == '模拟物流' for row in detail['Data']['contractlist'])
     return receipt_ord
 
 
@@ -1497,6 +1543,46 @@ def run_self_test(bridge_bin):
                 "并发请求只能有一次提交",
                 state.save_counts,
             )
+
+            step('整单改回后旧详情版本不可用于设址')
+            target = create_and_receipt(client, state, 'LOOP-ABA')
+            path = f'/v1/contracts/{target}/shipping-address'
+            frozen = client.versions[target]
+            with state.lock:
+                contract = state.contracts[target]
+                for approval in ['待审批', '无需审批']:
+                    contract['approval'] = approval
+                    state.next_timestamp(contract)
+            assert client.get(path)[1]['contract_version'] != frozen
+            expect_error(*client.put(path, set_payload(7, addr2)), 409, 'state_conflict')
+            assert state.save_count_for(target) == 0
+
+            step('最终保存锁内校验，提交后发生其他变更也不得认领')
+            for mode, status, code in [('race_revision', 409, 'state_conflict'),
+                                       ('race_source', 409, 'address_changed'),
+                                       ('race_after', 502, 'readback_mismatch')]:
+                target = create_and_receipt(client, state, mode)
+                path = f'/v1/contracts/{target}/shipping-address'
+                with state.lock:
+                    state.save_mode = mode
+                expect_error(*client.put(path, set_payload(7, addr2)), status, code)
+                with state.lock:
+                    state.addresses[7][1][1] = '李四'
+                    assert state.save_count_for(target) == 1
+                    assert ('address_row_id' in state.contracts[target]) == (mode == 'race_after')
+
+            step('同版详情、空址、提交及双读回')
+            target = create_and_receipt(client, state, 'LOOP-SAME')
+            path = f'/v1/contracts/{target}/shipping-address'
+            frozen = client.versions[target]
+            initial = client.get(path)[1]
+            assert initial['contract_version'] == frozen and initial['shipping_address'] is None
+            saved = assert_ok_status(*client.put(path, set_payload(7, addr2)), 200, '条件保存')
+            detail = client.post('/v1/openapi/sales/contract/detail', {'ord': target})[1]['Data']
+            assert frozen != saved['contract_version'] == detail['contract_version'] == client.get(path)[1]['contract_version']
+            assert detail['SpStatus'] == '无需审批' and detail['CurSp'] == ''
+            assert five_fields(saved['shipping_address']) == five_fields(addr2)
+            assert state.save_count_for(target) == 1
 
             step("兼容校验：未知字段/前导零/非法地址标识")
             status, body = client.post(

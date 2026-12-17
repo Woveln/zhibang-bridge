@@ -488,7 +488,7 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
 
 ### GET /v1/contracts/capabilities
 
-要求配置并提交 Bearer，未授权 401。返回 `Cache-Control: no-store` 的直接 JSON 对象，`schema=contract-capabilities/v1`，进程启动实例 UUID、字符串 revision `1`、动态有效期 300 秒。仅显式隔离构建的模拟器声明 `environment=simulator`、`issuer=shipping-loopback`、`tenant=loopback`、`proof_ref=loopback/receipt/v1`、`create.mode=receipt_ord`。受控启动器首行提供 bridge、token、instance，须核实同源、实例及上述各项。正式 `create.mode=none`。两种环境的 detail、shipping 的 `write_guard` 均为 `none`。建单前重验，失效、漂移、缺证即停止。只认本次同步原生回执，不重发、不按号补认。`approval/v1` 只允许无需审批且 CurSp 为空串的普通单继续。
+要求配置并提交 Bearer，未授权 401。返回 `Cache-Control: no-store` 的直接 JSON 对象，`schema=contract-capabilities/v1`，进程启动实例 UUID、字符串 revision `1`、动态有效期 300 秒。仅显式隔离构建的模拟器声明 `environment=simulator`、`issuer=shipping-loopback`、`tenant=loopback`、`proof_ref=loopback/receipt/v1`、`create.mode=receipt_ord`。受控启动器首行提供 bridge、token、instance，须核实同源、实例及上述各项。正式 `create.mode=none`。`detail.write_guard=none`。仅隔离模拟器启用写入时声明 `shipping.write_guard=atomic_version` 和 `shipping.proof_ref=loopback/shipping/atomic/v1`，其他情况为 `none` 和空串。建单前重验，失效、漂移、缺证即停止。只认本次同步原生回执，不重发、不按号补认。`approval/v1` 只允许无需审批且 CurSp 为空串的普通单继续。
 
 ### POST /v1/contracts/{ord}/shipping-observation
 
@@ -607,7 +607,7 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
 #### GET /v1/contracts/{ord}/shipping-address
 
 ```json
-{ "ok": true, "ord": 48, "customer_id": 7, "shipping_address": null }
+{ "ok": true, "ord": 48, "customer_id": 7, "contract_version":"r1", "shipping_address": null }
 ```
 
 或：
@@ -637,23 +637,25 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
 
 #### PUT /v1/contracts/{ord}/shipping-address
 
-请求体必须且只能包含以下三字段：
+隔离版请求体必须且只能包含以下四字段。先从核验通过的详情 `Data.contract_version` 冻结整单版本，确认地址 GET 的客户、主键和版本均相同。不得以较新的 GET 版本替代已核版本。整单改回原值也要换版。
 
 ```json
 {
   "customer_id": 7,
   "address_id": "sa_...",
-  "expected_address_version": "v1_..."
+  "expected_address_version": "v1_...",
+  "expected_contract_version": "r1"
 }
 ```
 
-成功响应形状同 GET（返回回读确认的非空快照，调用方不必再 GET）：
+成功响应形状同 GET。须独立重读详情和地址，确认与提交后版本相同并复核整单、审批及五项。条件冲突 409，未决仅对账，不重发。
 
 ```json
 {
   "ok": true,
   "ord": 48,
   "customer_id": 7,
+  "contract_version": "r2",
   "shipping_address": {
     "recipient": "张三",
     "mobile": "13800000000",

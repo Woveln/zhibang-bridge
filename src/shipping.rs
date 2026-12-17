@@ -85,6 +85,7 @@ pub struct CustomerAddressesReply {
 
 #[derive(Debug, Serialize)]
 pub struct ContractShippingReply {
+    pub contract_version: String,
     pub ord: u64,
     pub customer_id: u64,
     pub shipping_address: Option<ShippingSnapshot>,
@@ -93,6 +94,8 @@ pub struct ContractShippingReply {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SetShippingRequest {
+    #[serde(default)]
+    pub expected_contract_version: String,
     pub customer_id: u64,
     pub address_id: String,
     pub expected_address_version: String,
@@ -1383,6 +1386,7 @@ pub async fn get_contract_shipping_address(
         "读取合同收货地址"
     );
     Ok(ContractShippingReply {
+        contract_version: context.page.savetimestamp.clone(),
         ord,
         customer_id: context.customer_id,
         shipping_address,
@@ -1528,6 +1532,7 @@ fn target_matches_desired(info: &ContractAddressInfo, desired: &ShippingSnapshot
 
 fn reply_from_context(ord: u64, context: &ContractContext) -> ApiResult<ContractShippingReply> {
     Ok(ContractShippingReply {
+        contract_version: context.page.savetimestamp.clone(),
         ord,
         customer_id: context.customer_id,
         shipping_address: Some(match &context.address.state {
@@ -1543,10 +1548,12 @@ async fn readback_after_submit(
     ord: u64,
     before: &ContractContext,
     desired: &ShippingSnapshot,
+    committed_version: &str,
 ) -> Option<ContractContext> {
     match fetch_contract_context(upstream, session, ord).await {
         Ok(context)
             if context.customer_id == before.customer_id
+                && context.page.savetimestamp == committed_version
                 && target_matches_desired(&context.address, desired)
                 && preserve::unchanged(&before.page.root, &context.page.root) =>
         {
@@ -1584,6 +1591,9 @@ pub async fn set_contract_shipping_address(
         ));
     };
     let slot = journal::Slot::begin(cfg, ord)?;
+    if request.expected_contract_version.trim().is_empty() {
+        return Err(ApiError::bad("缺少 expected_contract_version"));
+    }
     let customer_id = request.customer_id;
     let address_id = request.address_id.trim();
     let expected_version = request.expected_address_version.trim();
@@ -1598,6 +1608,9 @@ pub async fn set_contract_shipping_address(
     // 2. 读取目标合同（模拟器内允许；真实路径在上方已硬拒绝）。
     let path = contract_modify_path(ord);
     let first_page = fetch_contract_modify_context(upstream, session, ord).await?;
+    if first_page.page.savetimestamp != request.expected_contract_version {
+        return Err(conflict("state_conflict", "合同版本已变化"));
+    }
     if first_page.page.uistate != "modify" {
         return Err(conflict(
             "state_conflict",
@@ -1703,7 +1716,7 @@ pub async fn set_contract_shipping_address(
             "提交前复查发现来源收货地址已变化，拒绝写入旧快照；未提交",
         ));
     }
-    let form = build_shipping_form(&second_page.page, &second_page.address, &desired)?;
+    let mut form = build_shipping_form(&second_page.page, &second_page.address, &desired)?;
     if form != initial_form || !preserve::unchanged(&first_page.page.root, &second_page.page.root) {
         return Err(conflict("state_conflict", "合同表单在复读期间变化，未提交"));
     }
@@ -1714,6 +1727,13 @@ pub async fn set_contract_shipping_address(
         .await
         .map_err(|err| ApiError::upstream(format!("获取合同写入会话失败，未提交：{err:#}")))?;
 
+    let committed_version = format!("r{:032x}", rand::random::<u128>());
+    form.extend([
+        ("__customer".into(), customer_id.to_string()),
+        ("__address".into(), address_id.to_owned()),
+        ("__address_version".into(), expected_version.to_owned()),
+        ("__commit_version".into(), committed_version.clone()),
+    ]);
     let record = slot.prepare(
         preserve::digest(&second_page, &desired)
             .map_err(|_| upstream_err("无法记录整单核对依据，未提交"))?,
@@ -1730,9 +1750,27 @@ pub async fn set_contract_shipping_address(
         .await;
     let submit_result = match response {
         Ok(response) => {
+            if response.status == 409 {
+                let code = match response.body.as_str() {
+                    "customer_mismatch" => "customer_mismatch",
+                    "address_changed" => "address_changed",
+                    "address_conflict" => "address_conflict",
+                    "state_conflict" => "state_conflict",
+                    _ => return Err(ApiError::upstream_uncertain("未识别的保存响应")),
+                };
+                confirm()?;
+                return Err(conflict(code, "保存条件已变化，未写入"));
+            }
             let outcome = classify_shipping_save(&response.body);
-            if let Some(context) =
-                readback_after_submit(upstream, session, ord, &second_page, &desired).await
+            if let Some(context) = readback_after_submit(
+                upstream,
+                session,
+                ord,
+                &second_page,
+                &desired,
+                &committed_version,
+            )
+            .await
             {
                 tracing::info!(
                     target: "shipping",
@@ -1772,8 +1810,15 @@ pub async fn set_contract_shipping_address(
         }
         Err(err) => {
             let timeout = error_is_timeout(&err);
-            if let Some(context) =
-                readback_after_submit(upstream, session, ord, &second_page, &desired).await
+            if let Some(context) = readback_after_submit(
+                upstream,
+                session,
+                ord,
+                &second_page,
+                &desired,
+                &committed_version,
+            )
+            .await
             {
                 tracing::info!(
                     target: "shipping",
@@ -2751,11 +2796,18 @@ mod tests {
         };
         expect_error(put().await, 502, "readback_mismatch");
         expect_error(put().await, 409, "state_conflict");
-        get_contract_shipping_address(&cfg, &upstream, Some(&session), 48)
+        let current = get_contract_shipping_address(&cfg, &upstream, Some(&session), 48)
             .await
             .unwrap();
-        put().await.unwrap();
-        put().await.unwrap();
+        for _ in 0..2 {
+            let mut request = request_for(7, "row-2", &sample_snapshot_other());
+            request
+                .expected_contract_version
+                .clone_from(&current.contract_version);
+            set_contract_shipping_address(&cfg, &upstream, Some(&session), 48, request)
+                .await
+                .unwrap();
+        }
         let state = shared.lock().unwrap();
         assert_eq!((state.requests.len(), state.save_count), (17, 1));
     }
@@ -2868,7 +2920,15 @@ mod tests {
             ("b_f_sv_addresslist","addressId|receiver|mobile|phone|AllAddress|zip|DeliveryRemark|Areaid;0|李四|13900000000|010-0|示例路 2 号|100000||0"),
             ("__cmdtag","__cmd_change"),("__tempbillord","0"),("__billsavetimestamp","TS1"),("__msgid","SysBillSave"),("__ajaxsign","1")
         ];
-        assert_eq!(body.split('&').count(), expected.len());
+        assert_eq!(body.split('&').count(), expected.len() + 4);
+        for key in [
+            "__customer",
+            "__address",
+            "__address_version",
+            "__commit_version",
+        ] {
+            assert!(!mock_form_field(body, key).unwrap().is_empty());
+        }
         for (key, value) in expected {
             assert_eq!(
                 mock_form_field(body, key).unwrap(),
@@ -3117,6 +3177,13 @@ mod tests {
                 if state.save.apply {
                     if let Some(cells) = state.saved_snapshot.clone() {
                         replace_address_rows(&mut root, &cells);
+                        root["savetimestamp"] = json!(state
+                            .last_save_form
+                            .as_deref()
+                            .unwrap()
+                            .split('&')
+                            .find_map(|pair| pair.strip_prefix("__commit_version="))
+                            .unwrap());
                     }
                 }
                 state.contract_get_count += 1;
@@ -3233,6 +3300,7 @@ mod tests {
         let expected_address_version =
             make_address_version(customer_id, &address_id, snapshot, None);
         SetShippingRequest {
+            expected_contract_version: "TS1".into(),
             customer_id,
             address_id,
             expected_address_version,

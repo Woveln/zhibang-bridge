@@ -161,7 +161,7 @@ async fn contract_capabilities(State(state): State<Arc<AppState>>) -> ApiResult<
         "customer":if simulator {json!({"namespace":"mobile.customer.ord","selector":"CompanyId","receipt_id":"Data.CompanyId","detail_id":"Data.CompanyId"})} else {json!({"namespace":"","selector":"","receipt_id":"","detail_id":""})},
         "approval":{"source":"Data.SpStatus","status_map_version":if simulator {"approval/v1"} else {""}},
         "detail":{"read_schema":if simulator {"contract-detail/v1"} else {""},"write_guard":"none","proof_ref":""},
-        "shipping":{"version":shipping::CONTRACT_VERSION,"list":simulator && state.cfg.shipping_customer_list_read_enabled(),"read":simulator && state.cfg.shipping_contract_read_enabled(),"write_guard":"none","proof_ref":""}
+        "shipping":{"version":shipping::CONTRACT_VERSION,"list":simulator && state.cfg.shipping_customer_list_read_enabled(),"read":simulator && state.cfg.shipping_contract_read_enabled(),"write_guard":if simulator && state.cfg.shipping_write_available() {"atomic_version"} else {"none"},"proof_ref":if simulator && state.cfg.shipping_write_available() {"loopback/shipping/atomic/v1"} else {""}}
     });
     Ok((
         [(axum::http::header::CACHE_CONTROL, "no-store")],
@@ -672,6 +672,7 @@ async fn get_contract_shipping_address(
     Ok(Json(json!({
         "ok": true,
         "ord": reply.ord,
+        "contract_version": reply.contract_version,
         "customer_id": reply.customer_id,
         "shipping_address": reply.shipping_address,
     })))
@@ -696,6 +697,7 @@ async fn set_contract_shipping_address(
     Ok(Json(json!({
         "ok": true,
         "ord": reply.ord,
+        "contract_version": reply.contract_version,
         "customer_id": reply.customer_id,
         "shipping_address": reply.shipping_address,
     })))
@@ -1626,7 +1628,7 @@ mod tests {
             AxumState((state, _, requests)): AxumState<Shared>,
         ) -> impl IntoResponse {
             count_request(&requests);
-            let cells = state
+            let mut cells = state
                 .lock()
                 .expect("测试锁未中毒")
                 .clone()
@@ -1636,10 +1638,15 @@ mod tests {
                         .map(str::to_string)
                         .collect()
                 });
+            let revision = if cells.len() == 9 {
+                cells.pop().unwrap()
+            } else {
+                "TS1".into()
+            };
             let page = serde_json::json!({
                 "uistate": "modify",
                 "uistatetext": "修改",
-                "savetimestamp": "TS1",
+                "savetimestamp": revision,
                 "groups": [{"fields": [
                     {"dbname": "Company", "title": "关联主客户", "value": "7"},
                     {"dbname": "SpStatus", "title": "审批状态", "value": "未审核"},
@@ -1690,6 +1697,7 @@ mod tests {
                 }
             }
             let _ = name_index(&names, "receiver");
+            cells.push(form_field(&body, "__commit_version").unwrap());
             *state.lock().expect("测试锁未中毒") = Some(cells);
             "保存成功"
         }
@@ -1944,7 +1952,7 @@ mod tests {
         // 成功 PUT：回读确认后返回数字 ord/customer_id 与非空快照。
         let response = client
             .put(format!("{gateway}/v1/contracts/48/shipping-address"))
-            .json(&serde_json::json!({"customer_id": 7, "address_id": address_id, "expected_address_version": version}))
+            .json(&serde_json::json!({"customer_id": 7, "address_id": address_id, "expected_address_version": version,"expected_contract_version":"TS1"}))
             .send()
             .await
             .unwrap();
