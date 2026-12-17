@@ -136,8 +136,18 @@ pub(super) fn unchanged(before: &Value, after: &Value) -> bool {
     matches!((baseline(before), baseline(after)), (Ok(a), Ok(b)) if a == b)
 }
 
-pub(super) fn digest(context: &ContractContext, target: &ShippingSnapshot) -> Result<[u8; 32]> {
-    let bytes = serde_json::to_vec(&(context.customer_id, baseline(&context.page.root)?, target))?;
+pub(super) fn digest(
+    context: &ContractContext,
+    target: &ShippingSnapshot,
+    version: &str,
+) -> Result<[u8; 32]> {
+    ensure!(!version.trim().is_empty(), "缺少提交版本");
+    let bytes = serde_json::to_vec(&(
+        context.customer_id,
+        baseline(&context.page.root)?,
+        target,
+        version,
+    ))?;
     Ok(Sha256::digest(bytes).into())
 }
 

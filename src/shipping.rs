@@ -1378,7 +1378,8 @@ pub async fn get_contract_shipping_address(
     let shipping_address = snapshot_from_state(&context.address.state)?;
     if let (Some(expected), Some(actual)) = (pending, &shipping_address) {
         if target_matches_desired(&context.address, actual)
-            && preserve::digest(&context, actual).ok() == Some(expected.digest)
+            && preserve::digest(&context, actual, &context.page.savetimestamp).ok()
+                == Some(expected.digest)
         {
             journal::Slot::reconcile(cfg, ord, &expected);
         }
@@ -1683,6 +1684,9 @@ pub async fn set_contract_shipping_address(
             "提交前复读发现合同客户归属变化，拒绝写入；未提交",
         ));
     }
+    if second_page.page.savetimestamp != request.expected_contract_version {
+        return Err(conflict("state_conflict", "合同版本已变化"));
+    }
     if target_matches_desired(&second_page.address, &desired) {
         if !preserve::unchanged(&first_page.page.root, &second_page.page.root) {
             return Err(conflict("state_conflict", "复读发现非地址内容变化，未提交"));
@@ -1704,9 +1708,7 @@ pub async fn set_contract_shipping_address(
         TargetAddressState::Empty => {}
     }
     approval_allows_write(second_page.approval)?;
-    if second_page.page.savetimestamp != first_page.page.savetimestamp
-        || second_page.address.rows.len() != first_page.address.rows.len()
-    {
+    if second_page.address.rows.len() != first_page.address.rows.len() {
         return Err(conflict(
             "state_conflict",
             "读后合同发生其他变更（时间戳或表格行数变化），拒绝整单覆盖；未提交",
@@ -1741,7 +1743,7 @@ pub async fn set_contract_shipping_address(
         ("__commit_version".into(), committed_version.clone()),
     ]);
     let record = slot.prepare(
-        preserve::digest(&second_page, &desired)
+        preserve::digest(&second_page, &desired, &committed_version)
             .map_err(|_| upstream_err("无法记录整单核对依据，未提交"))?,
     )?;
     let confirm = || {

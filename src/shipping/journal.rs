@@ -116,16 +116,16 @@ impl Slot {
 
     fn read(&self) -> ApiResult<Option<Record>> {
         match fs::symlink_metadata(&self.path) {
-            Ok(m) if m.is_file() && m.len() == 80 => (),
+            Ok(m) if m.is_file() && m.len() == 81 => (),
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             _ => return Err(unavailable()),
         }
         let file = File::open(&self.path).map_err(|_| unavailable())?;
         let mut bytes = Vec::new();
-        file.take(81)
+        file.take(82)
             .read_to_end(&mut bytes)
             .map_err(|_| unavailable())?;
-        if bytes.len() != 80 || self.checksum(&bytes[..48]) != bytes[48..] {
+        if bytes.len() != 81 || bytes[48] != 2 || self.checksum(&bytes[..49]) != bytes[49..] {
             return Err(unavailable());
         }
         Ok(Some(Record {
@@ -151,6 +151,7 @@ impl Slot {
         let mut file = File::create_new(&self.path).map_err(|_| unavailable())?;
         let mut bytes = generation.to_vec();
         bytes.extend_from_slice(&digest);
+        bytes.push(2);
         bytes.extend_from_slice(&self.checksum(&bytes));
         file.write_all(&bytes)
             .and_then(|_| file.sync_all())
