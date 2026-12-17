@@ -74,7 +74,20 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/sysa/mobilephone/{*path}", any(forward_mobile_compat))
         .route("/v1/raw", get(raw_page))
         .layer(middleware::from_fn_with_state(state.clone(), guard))
+        .layer(middleware::from_fn(observation_cache_policy))
         .with_state(state)
+}
+
+async fn observation_cache_policy(request: axum::extract::Request, next: Next) -> Response {
+    let observation = request.uri().path().ends_with("/shipping-observation");
+    let mut response = next.run(request).await;
+    if observation {
+        response.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        );
+    }
+    response
 }
 
 /// 免鉴权路径白名单：只有健康检查。使用精确匹配，避免 /healthzfoo 被误豁免。
@@ -601,6 +614,14 @@ async fn shipping_observation(
 ) -> ApiResult<Json<Value>> {
     if !state.cfg.shipping_observation_enabled {
         return Err(ApiError::config("未启用 OpenAPI 收货地址只读核对"));
+    }
+    if state
+        .cfg
+        .access_token
+        .as_deref()
+        .is_none_or(|token| token.trim().is_empty())
+    {
+        return Err(ApiError::unauthorized("核对需要配置 Bearer 鉴权"));
     }
     let ord = path_positive_id("ord", &ord)?;
     let Json(request) = payload.map_err(|_| ApiError::bad("核对请求格式无效"))?;

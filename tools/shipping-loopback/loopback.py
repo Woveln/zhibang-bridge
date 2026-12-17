@@ -599,6 +599,8 @@ class LoopbackHandler(BaseHTTPRequestHandler):
                         while len(cells) < len(CONTRACT_ADDRESS_COLUMNS):
                             cells.append("")
                         contract["address_rows"] = [cells[: len(CONTRACT_ADDRESS_COLUMNS)]]
+                        contract['address_row_id'] = str(self.state.next_line_id)
+                        self.state.next_line_id += 1
                 self.state.next_timestamp(contract)
 
         if mode == 'slow_apply':
@@ -764,7 +766,8 @@ class LoopbackHandler(BaseHTTPRequestHandler):
                 "zip": address[5],
             }
             detail = contract.get('observation_fixture', {**contract.get('details', {}), 'ord': ord_value, **data, 'address': snapshot,
-                'addresslist': [] if address == blank_contract_address() else [dict(zip(CONTRACT_ADDRESS_COLUMNS, address))],
+                'addresslist': [] if address == blank_contract_address() else [dict(
+                    zip(CONTRACT_ADDRESS_COLUMNS, address), addressId=contract.get('address_row_id', address[0]))],
                 'SpStatus': contract['approval'], 'CurSp': '',
                 'contractlist': contract.get('details', {}).get('contractlist', [])})
         self._send_json(200, {'Code': 200, 'Msg': 'OK', 'Data': detail})
@@ -913,9 +916,13 @@ class Client:
         )
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
+                if path.endswith('/shipping-observation'):
+                    assert resp.headers['Cache-Control'] == 'no-store'
                 raw = resp.read()
                 return resp.status, parse_response(raw)
         except urllib.error.HTTPError as exc:
+            if path.endswith('/shipping-observation'):
+                assert exc.headers['Cache-Control'] == 'no-store'
             raw = exc.read()
             return exc.code, parse_response(raw)
 
@@ -1111,6 +1118,7 @@ def run_self_test(bridge_bin):
                         and not features['approval_submission_enabled'], '不得宣称正式审批或创建绑定能力')
             obs_path = '/v1/contracts/48/shipping-observation'
             observe = {'expected_number': 'LOOPBACK-48'}
+            assert client.request('POST', obs_path, observe, auth=False)[0] == 401
             before = dict(state.counters)
             expect_error(*client.post(obs_path, dict(observe, approver_id=7)), 400, 'bad_request')
             with state.lock:
@@ -1204,6 +1212,11 @@ def run_self_test(bridge_bin):
                         and five_fields(result['shipping_address']) == five_fields(addr8)
                         and state.save_count_for(ord8) == 1 and state.save_count_for(ord1) == 0,
                         '客户8合同归属或五字段异常')
+            status, report = client.post('/v1/contracts/%s/shipping-observation' % ord8,
+                                         {'expected_number': 'LOOP-SECOND'})
+            assert_ok_status(status, report, 200, '设址后原生详情核对')
+            assert int(report['shipping_address']['source_key']) > 0
+            assert five_fields(report['shipping_address']) == dict(five_fields(addr8), phone='')
 
             step('合成回执 Data=null 不得查号补造绑定或重建')
             class MissingReceipt:

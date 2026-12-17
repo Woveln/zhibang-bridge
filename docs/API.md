@@ -492,7 +492,7 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
 
 ### POST /v1/contracts/{ord}/shipping-observation
 
-独立 OpenAPI 只读核对。`ZB_SHIPPING_OBSERVATION_ENABLED=1` 单独启用，默认关闭时返回 `500 config_error`。继承网关 Bearer 鉴权，使用调用方 `ZBAPI-Token` 或配置的网关 OpenAPI 身份。仅请求 `POST /webapi/v3/sales/contract/detail`，请求体只含整数 `ord`，不使用 Web 修改会话或缓存，不创建、审批、补写或核销待对账记录。
+独立 OpenAPI 只读核对。`ZB_SHIPPING_OBSERVATION_ENABLED=1` 单独启用，默认关闭时返回 `500 config_error`。必须配置 `ZB_ACCESS_TOKEN` 并提供匹配的 Bearer，否则返回 401。所有响应带 `Cache-Control: no-store`。使用调用方 `ZBAPI-Token` 或配置的网关 OpenAPI 身份。仅请求 `POST /webapi/v3/sales/contract/detail`，请求体只含整数 `ord`，不使用 Web 修改会话或缓存，不创建、审批、补写或核销待对账记录。详情任意层重复键返回 502，摘要保留高精度小数差异。
 
 ```json
 {"expected_number":"SAMPLE-A"}
@@ -667,7 +667,7 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
 语义与顺序：
 
 回环客户端示例（仅合成协议）向 `POST /v1/openapi/sale/contract/add` 提交
-`{"HTId":"DEMO-001","CompanyName":"样例客户","CompanyId":7}`。`CompanyId` 必须显式传入整数 7 或 8，`CompanyName` 分别为 `样例客户` 或 `样例客户B`，缺失或无效返回 HTTP 200、`Code=300`，不创建、不设址。预置合同 48 保留，新合同从 49 开始。仅当 `Code=200`、创建响应 `Data.Ord`、完整列表唯一行 `Id`、详情 `Data.ord` 一致，编号、客户名称与客户 ID 均通过校验，才允许继续。创建 `Data` 含 `Ord/HTID/HTId/CompanyId/CompanyName`，列表兼容 `Id/ord` 与 `company/CompanyName`，详情 `Data` 含 `ord/Htid/HTId/CompanyId/CompanyName`。列表 `pagecount` 可省略，存在时必须为整数 1，否则停止设址。模拟详情中的 `CompanyId` 尚无真实证据。
+`{"HTId":"DEMO-001","CompanyName":"样例客户","CompanyId":7,"contractList":[{"ProductName":"模拟商品1","ProductCode":"P001","Num":3,"productUnitName":"箱","Price":90,"Discount":1,"Concessions":0,"InvoiceTypeName":"模拟票据","sysIcusIInheritIdIidI4023":"模拟物流"}]}`。`CompanyId` 必须显式传入整数 7 或 8，`CompanyName` 分别为 `样例客户` 或 `样例客户B`，缺失或无效返回 HTTP 200、`Code=300`，不创建、不设址。预置合同 48 保留，新合同从 49 开始。仅当 `Code=200`、创建响应 `Data.Ord`、完整列表唯一行 `Id`、详情 `Data.ord` 一致，编号、客户名称与客户 ID 均通过校验，才允许继续。创建 `Data` 含 `Ord/HTID/HTId/CompanyId/CompanyName`，列表兼容 `Id/ord` 与 `company/CompanyName`，详情 `Data` 含 `ord/Htid/HTId/CompanyId/CompanyName`。列表 `pagecount` 可省略，存在时必须为整数 1，否则停止设址。模拟详情中的 `CompanyId` 尚无真实证据。
 
 0. **创建回执依赖（调用方必须保证）**：`ord` 必须来自可信创建回执，唯一回查与详情用于交叉核对。
    开单侧应先通过 OpenAPI 创建合同，再用唯一外部编号回查合同列表并确认**恰好一条**、客户与详情
@@ -871,7 +871,7 @@ curl -s -X POST localhost:8099/v1/openapi/sales/contract/detail \
 - 请求头里已带 `ZBAPI-Token` 时按调用方身份转发（见 1.5），不会覆盖；
 - 调用方没带 token 时用网关账号；若网关也没配 `ZB_API_USER`/`ZB_API_PASSWORD`，直接返回
   `500 config_error`（带可操作 `hint`），不会拿空账号去请求智邦；
-- 未带 token 且智邦返回「token无效 / token expired / token失效 / 会话凭证版本过低」时自动重新登录并重试一次；
+- 仅未带 token 的 GET/HEAD 在 token 失效时自动重新登录并重试一次。其他方法（包括合同新增 POST）单次发送，不跟随跳转，不因响应正文包含过期提示而重发。
 - GET 且路径命中 `ZB_FORWARD_CACHE_PATHS` 时走 TTL 缓存，带 `x-bridge-cache`。
 
 **兼容别名**：`ANY /webapi/v3/{path}` 与上面完全等价。把主系统的 `ZHIBANG_URL` 指向网关后，

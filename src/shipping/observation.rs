@@ -89,12 +89,7 @@ fn field_types(line: &Value) -> Result<Value> {
         let exact = format!("sysIcusIInheritIdIidI{suffix}");
         let alternatives: BTreeMap<_, _> = line
             .iter()
-            .filter(|(k, _)| {
-                *k != &exact
-                    && k.ends_with(suffix)
-                    && k.len() <= 96
-                    && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            })
+            .filter(|(k, _)| *k != &exact && k.ends_with(suffix))
             .map(|(k, v)| (k, kind(Some(v))))
             .collect();
         report.insert(
@@ -107,7 +102,59 @@ fn field_types(line: &Value) -> Result<Value> {
     )
 }
 
+struct UniqueKeys;
+
+impl<'de> serde::de::Visitor<'de> for UniqueKeys {
+    type Value = ();
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("无重复键的 JSON")
+    }
+    fn visit_map<M: serde::de::MapAccess<'de>>(
+        self,
+        mut map: M,
+    ) -> std::result::Result<(), M::Error> {
+        let mut keys = std::collections::HashSet::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if !keys.insert(key) {
+                return Err(serde::de::Error::custom("重复键"));
+            }
+            map.next_value::<UniqueKeys>()?;
+        }
+        Ok(())
+    }
+    fn visit_seq<S: serde::de::SeqAccess<'de>>(
+        self,
+        mut seq: S,
+    ) -> std::result::Result<(), S::Error> {
+        while seq.next_element::<UniqueKeys>()?.is_some() {}
+        Ok(())
+    }
+    fn visit_bool<E>(self, _: bool) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_str<E>(self, _: &str) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_unit<E>(self) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E>(self, _: u64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E>(self, _: i64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+}
+
+impl<'de> Deserialize<'de> for UniqueKeys {
+    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> std::result::Result<Self, D::Error> {
+        input.deserialize_any(Self)?;
+        Ok(Self)
+    }
+}
+
 pub(crate) fn parse(bytes: &[u8], ord: u64, request: &Request) -> Result<Value> {
+    serde_json::from_slice::<UniqueKeys>(bytes)?;
     let mut envelope: Value = serde_json::from_slice(bytes).context("详情非 JSON")?;
     ensure!(envelope["Code"].as_u64() == Some(200), "详情未成功");
     let data = envelope["Data"].as_object_mut().context("缺少 Data")?;
@@ -158,7 +205,7 @@ pub(crate) fn parse(bytes: &[u8], ord: u64, request: &Request) -> Result<Value> 
             .is_none_or(|v| v.is_null() || v.is_string()),
         "审批人类型异常"
     );
-    if data["SpStatus"] == "待审批" {
+    if data["SpStatus"].as_str().map(str::trim) == Some("待审批") {
         ensure!(
             data.get("CurSp")
                 .and_then(Value::as_str)

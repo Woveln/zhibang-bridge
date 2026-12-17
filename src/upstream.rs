@@ -249,7 +249,24 @@ impl Upstream {
         }
 
         let mut last_error = None;
-        let attempts = if caller_token.is_some() { 1 } else { 2 };
+        let read = method == Method::GET || method == Method::HEAD;
+        let attempts = if read && caller_token.is_none() { 2 } else { 1 };
+        let single_send;
+        let client = if read {
+            &self.http
+        } else {
+            let builder = reqwest::Client::builder()
+                .timeout(self.cfg.http_timeout)
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never());
+            single_send = if self.cfg.shipping_simulator() {
+                builder.no_proxy()
+            } else {
+                builder
+            }
+            .build()?;
+            &single_send
+        };
         for _ in 0..attempts {
             let token = match &caller_token {
                 Some(token) => token.clone(),
@@ -257,8 +274,7 @@ impl Upstream {
             };
             let url = format!("{}{}", self.cfg.base_url, path_and_query);
             let started = Instant::now();
-            let mut request = self
-                .http
+            let mut request = client
                 .request(method.clone(), &url)
                 .header("ZBAPI-Token", &token)
                 .header(reqwest::header::USER_AGENT, "zhibang-bridge/0.1");
@@ -283,7 +299,7 @@ impl Upstream {
             let bytes = response.bytes().await.context("读取智邦响应失败")?;
             let upstream_ms = started.elapsed().as_millis() as u64;
 
-            if token_rejected(&bytes) && caller_token.is_none() {
+            if read && token_rejected(&bytes) && caller_token.is_none() {
                 self.invalidate_token(&token).await;
                 last_error = Some(anyhow!("智邦拒绝 OpenAPI token，已尝试重新登录"));
                 continue;
@@ -633,6 +649,55 @@ mod tests {
             text.contains("ZB_API_USER"),
             "错误文案应提示缺失变量：{text}"
         );
+    }
+
+    #[tokio::test]
+    async fn contract_add_never_replays_or_relogs() {
+        use axum::{http::StatusCode, routing::post, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let path = "/webapi/v3/sale/contract/add";
+        let sends = Arc::new(AtomicUsize::new(0));
+        let logins = Arc::new(AtomicUsize::new(0));
+        let count = sends.clone();
+        let auth = logins.clone();
+        let app = Router::new()
+            .route(
+                "/webapi/v3/ov1/login",
+                post(move || async move {
+                    auth.fetch_add(1, Ordering::SeqCst);
+                    r#"{"header":{"session":"test"}}"#
+                }),
+            )
+            .route(
+                path,
+                post(move || async move {
+                    let (status, body) = match count.fetch_add(1, Ordering::SeqCst) {
+                        0 => (StatusCode::OK, r#"{"Code":200,"Remark":"token expired"}"#),
+                        1 => (StatusCode::UNAUTHORIZED, "token expired"),
+                        _ => (StatusCode::TEMPORARY_REDIRECT, ""),
+                    };
+                    (status, [("location", path)], body)
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = Config::for_test(&format!("http://{}", listener.local_addr().unwrap()));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        config.api_user = Some("fixture".into());
+        config.api_password = Some("fixture".into());
+        let cfg = Arc::new(config);
+        let http = reqwest::Client::new();
+        let session = Arc::new(SessionManager::new(cfg.clone(), http.clone()));
+        let upstream = Upstream::new(cfg, http, session);
+        for (index, status) in [200, 401, 307, 307].into_iter().enumerate() {
+            let caller = (index == 3).then(|| "caller".to_owned());
+            let reply = upstream
+                .openapi(Method::POST, path, None, None, caller)
+                .await
+                .unwrap();
+            assert_eq!(reply.status, status);
+            assert_eq!(sends.load(Ordering::SeqCst), index + 1);
+            assert_eq!(logins.load(Ordering::SeqCst), 1);
+        }
     }
 
     #[tokio::test]

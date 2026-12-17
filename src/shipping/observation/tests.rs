@@ -21,6 +21,43 @@ fn observe(doc: &Value, baseline: Option<&str>) -> Result<Value> {
 }
 
 #[test]
+fn raw_detail_rejects_duplicate_keys_and_retains_decimal_precision() {
+    let request = Request {
+        expected_number: "SAMPLE-A".into(),
+        expected_non_address_digest: None,
+    };
+    let raw = native().to_string();
+    for (key, duplicate) in [
+        (r#""SpStatus":"#, r#""Sp\u0053tatus":"已审批","SpStatus":"#),
+        (
+            r#""sysIcusIInheritIdIidI4091":"#,
+            r#""sysIcusIInheritIdIidI4091":1,"sysIcusIInheritIdIidI4091":"#,
+        ),
+    ] {
+        assert!(parse(raw.replace(key, duplicate).as_bytes(), 48, &request).is_err());
+    }
+    let digest = |amount: &str| {
+        let body = raw.replace(r#""Id":11"#, &format!(r#""Id":11,"amount":{amount}"#));
+        parse(body.as_bytes(), 48, &request).unwrap()["non_address_digest"].clone()
+    };
+    assert_ne!(digest("1.00000000000000001"), digest("1.00000000000000002"));
+}
+
+#[test]
+fn unicode_aliases_and_padded_pending_status() {
+    let mut doc = native();
+    doc["Data"]["contractlist"][0]["别名-4091"] = json!("0");
+    let report = observe(&doc, None).unwrap();
+    assert_eq!(
+        report["field_types"]["lines"][0]["fields"]["4091"]["other_suffix_keys"]["别名-4091"],
+        "string_zero"
+    );
+    doc["Data"]["SpStatus"] = json!("待审批 ");
+    doc["Data"]["CurSp"] = Value::Null;
+    assert!(observe(&doc, None).is_err());
+}
+
+#[test]
 fn raw_object_row_and_diagnostics_preserve_absence_and_types() {
     let report = observe(&native(), None).unwrap();
     assert_eq!(
