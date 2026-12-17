@@ -1,9 +1,50 @@
 import hashlib
 import json
+import base64
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+
+def upgrade(runtime, client_class, free_port, encode, new_binary, old_binary=None):
+    directory = Path(runtime.env['ZB_STATE_DIR']) / 'shipping-writes-v1'
+    body = dict(request_id=str(uuid.uuid4()), rows=[dict(row_id=64, fields={'sysIcusIInheritIdIidI4023': '模拟物流'})])
+    path = '/v1/contracts/712/detail-submissions'
+    runtime.state.contracts[712] = runtime.state._new_contract(712, 'DEMO', 7, '样例', '')
+    runtime.state.contracts[712]['contract_rows'] = [['65', '2']]
+    if old_binary:
+        runtime.proc.terminate()
+        runtime.proc.wait(timeout=4)
+        runtime.bridge_bin = old_binary
+        runtime.env['ZB_BASE_URL'] = runtime.mock_url + '/.'
+        port = free_port()
+        process, _ = runtime.start_bridge(port)
+        assert client_class(f'http://127.0.0.1:{port}').post(path, body)[0] == 400
+        process.terminate()
+        process.wait(timeout=4)
+    else:
+        directory.mkdir(parents=True, exist_ok=True)
+        raw = json.dumps(['detail-submission/v1', runtime.mock_url + '/.', 'loopback', body['request_id']], separators=(',', ':'))
+        claim = hashlib.sha256(raw.encode()).hexdigest()
+        value = hashlib.sha256(b'detail-submission/v1\n712\n' + encode(body)).hexdigest()
+        (directory / (claim + '.claim')).write_text(value)
+        stem = base64.urlsafe_b64encode(hashlib.sha256((runtime.mock_url + '\n712').encode()).digest()).decode().rstrip('=')
+        (directory / (stem + '.lock')).touch()
+    assert len(list(directory.glob('*.claim'))) == 1
+    assert not list(directory.glob('*.detail-v1'))
+    runtime.bridge_bin = new_binary
+    for suffix in ['', '/./.']:
+        runtime.env['ZB_BASE_URL'] = runtime.mock_url + suffix
+        port = free_port()
+        runtime.start_bridge(port)
+        client = client_class(f'http://127.0.0.1:{port}')
+        before = dict(runtime.state.counters)
+        assert client.post('/v1/contracts/713/detail-submissions', body)[0] == 409
+        assert client.post('/v1/contracts/714/detail-submissions', dict(body, request_id=str(uuid.uuid4())))[0] == 409
+        assert client.get(path + '/' + body['request_id'])[0] == 404
+        assert before == runtime.state.counters
+        assert not runtime.state.detail_applied
 
 
 def exercise(runtime, client_class, capabilities, free_port, encode):
@@ -47,11 +88,6 @@ def exercise(runtime, client_class, capabilities, free_port, encode):
     assert alias.post(path, body) == (status, result)
     assert alias.post(prepare(592)[0], body)[0] == 409
     assert state.counters == before and state.detail_applied.get(592, 0) == 0
-    def claim(source):
-        raw = json.dumps(['detail-submission/v1', source, 'loopback', body['request_id']], separators=(',', ':'))
-        return directory / (hashlib.sha256(raw.encode()).hexdigest() + '.claim')
-
-    claim(runtime.mock_url).rename(claim(runtime.mock_url + '/.'))
     assert client.post(prepare(593)[0], body)[0] == 409
     assert state.counters == before and state.detail_applied.get(593, 0) == 0
     runtime.env['ZB_BASE_URL'] = runtime.mock_url
@@ -59,6 +95,13 @@ def exercise(runtime, client_class, capabilities, free_port, encode):
     assert client.post(legacy, body)[0] == 400
     assert client.post(legacy, dict(rows=body['rows']))[1]['report']['saved']
     assert state.detail_applied[501] == 2
+    path_failed, failed = prepare(594)
+    failed['rows'][0]['row_id'] = 999
+    assert client.post(path_failed, failed)[0] == 400
+    path_other, other = prepare(595)
+    assert client.post(path_other, other)[0] == 200
+    assert client.post(path_other, failed)[0] == 409
+    assert state.save_count_for(594) == 0 and state.detail_applied[595] == 1
 
     for number, key in enumerate(['64', '064', '+65', '65 '], 600):
         path, body = prepare(number)

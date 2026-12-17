@@ -12,7 +12,7 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::sync::Arc;
@@ -77,6 +77,13 @@ fn digest(value: impl Serialize) -> ApiResult<String> {
     Ok(format!("{:x}", Sha256::digest(bytes)))
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Compatibility {
+    blocked: bool,
+    keys: BTreeSet<String>,
+}
+
 impl Slot {
     fn history(&self) -> ApiResult<History> {
         let path = self.detail_path();
@@ -133,29 +140,101 @@ impl Slot {
 
     fn bind(&self, request_id: &str, hash: &str) -> ApiResult<()> {
         let scope = digest((SCHEMA, &self.origin, "loopback", request_id))?;
-        let path = self.detail_path().with_file_name(format!("{scope}.claim"));
-        if path.try_exists().map_err(|_| unavailable())? {
-            return Err(unavailable());
-        }
-        for entry in
-            fs::read_dir(path.parent().ok_or_else(unavailable)?).map_err(|_| unavailable())?
-        {
-            let prior = entry.map_err(|_| unavailable())?.path();
-            if prior.extension().is_some_and(|ext| ext == "detail-v1") {
-                let bytes = fs::read(&prior).map_err(|_| unavailable())?;
-                let (checksum, history): (String, History) =
+        let path = self
+            .detail_path()
+            .with_file_name(format!("{scope}.claim-v2"));
+        let directory = path.parent().ok_or_else(unavailable)?;
+        let migration = directory.join("claim-compat-v2");
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(directory.join("claim-compat-v2.lock"))
+            .map_err(|_| unavailable())?;
+        lock.try_lock().map_err(|_| unavailable())?;
+        let compatibility = match fs::symlink_metadata(&migration) {
+            Ok(meta) if meta.is_file() => {
+                let bytes = fs::read(&migration).map_err(|_| unavailable())?;
+                serde_json::from_slice::<observation::UniqueKeys>(&bytes)
+                    .map_err(|_| unavailable())?;
+                let (checksum, value): (String, Compatibility) =
                     serde_json::from_slice(&bytes).map_err(|_| unavailable())?;
-                if checksum != digest((SCHEMA, prior.file_name(), &history))?
-                    || history.contains_key(request_id)
-                {
+                if checksum != digest(("claim-compat/v2", &value))? {
                     return Err(unavailable());
                 }
+                value
             }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let mut value = Compatibility {
+                    blocked: false,
+                    keys: BTreeSet::new(),
+                };
+                let mut known = BTreeSet::new();
+                let mut claims = Vec::new();
+                for entry in fs::read_dir(directory).map_err(|_| unavailable())? {
+                    let prior = entry.map_err(|_| unavailable())?.path();
+                    if !prior
+                        .extension()
+                        .is_some_and(|ext| ext == "claim" || ext == "detail-v1")
+                    {
+                        continue;
+                    }
+                    if !fs::symlink_metadata(&prior)
+                        .map_err(|_| unavailable())?
+                        .is_file()
+                    {
+                        value.blocked = true;
+                        continue;
+                    }
+                    let bytes = fs::read(&prior).map_err(|_| unavailable())?;
+                    if prior.extension().is_some_and(|ext| ext == "claim") {
+                        claims.push(bytes);
+                    } else {
+                        let parsed = serde_json::from_slice::<observation::UniqueKeys>(&bytes)
+                            .and_then(|_| serde_json::from_slice::<(String, History)>(&bytes));
+                        match parsed {
+                            Ok((checksum, history))
+                                if !history.is_empty()
+                                    && checksum
+                                        == digest((SCHEMA, prior.file_name(), &history))?
+                                    && fs::read(prior.with_extension("detail-bound"))
+                                        .ok()
+                                        .as_deref()
+                                        == Some(SCHEMA.as_bytes()) =>
+                            {
+                                for (key, record) in history {
+                                    value.keys.insert(key);
+                                    known.insert(record.digest.into_bytes());
+                                }
+                            }
+                            _ => value.blocked = true,
+                        }
+                    }
+                }
+                value.blocked |= claims.iter().any(|claim| !known.contains(claim));
+                let checksum = digest(("claim-compat/v2", &value))?;
+                let mut file = File::create_new(&migration).map_err(|_| unavailable())?;
+                serde_json::to_writer(&mut file, &(checksum, &value)).map_err(|_| unavailable())?;
+                file.sync_all().map_err(|_| unavailable())?;
+                self.sync_directory()?;
+                value
+            }
+            _ => return Err(unavailable()),
+        };
+        if compatibility.blocked || compatibility.keys.contains(request_id) {
+            return Err(ApiError::conflict(
+                "state_conflict",
+                "旧占键无法归属或请求键已绑定，仅允许查证历史",
+            ));
         }
         let mut file = File::create_new(path).map_err(|_| unavailable())?;
-        file.write_all(hash.as_bytes())
-            .and_then(|_| file.sync_all())
-            .map_err(|_| unavailable())?;
+        serde_json::to_writer(
+            &mut file,
+            &("claim/v2", &self.origin, "loopback", request_id, hash),
+        )
+        .map_err(|_| unavailable())?;
+        file.sync_all().map_err(|_| unavailable())?;
         self.sync_directory()
     }
 
@@ -401,4 +480,87 @@ async fn readback(
                     .all(|(key, value)| line[key].as_str() == Some(value))
         })
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_history_remains_readable_and_reserves_keys_after_migration() {
+        let cfg = crate::config::Config::for_test("http://127.0.0.1:9412/.");
+        let key = "61b10ac5-0279-46ef-93f0-f48faf8d4494";
+        let hash = "a".repeat(64);
+        let slot = Slot::for_detail(&cfg, 712).unwrap();
+        let mut history = History::new();
+        history.insert(
+            key.into(),
+            Record {
+                digest: hash.clone(),
+                phase: Phase::Confirmed,
+                matched: Some(true),
+            },
+        );
+        slot.mark_bound().unwrap();
+        slot.commit_history(&history).unwrap();
+        let legacy_scope = digest((SCHEMA, &cfg.base_url, "loopback", key)).unwrap();
+        fs::write(
+            slot.detail_path()
+                .with_file_name(format!("{legacy_scope}.claim")),
+            hash,
+        )
+        .unwrap();
+        assert!(slot.bind(key, "other").is_err());
+        assert_eq!(
+            slot.history().unwrap()[key].reply(712, key).0,
+            StatusCode::OK
+        );
+        drop(slot);
+        let slot = Slot::for_detail(&cfg, 713).unwrap();
+        assert!(slot.bind(key, "other").is_err());
+        let next = "71b10ac5-0279-46ef-93f0-f48faf8d4494";
+        slot.bind(next, "new").unwrap();
+        drop(slot);
+        let slot = Slot::for_detail(&cfg, 714).unwrap();
+        assert!(slot.bind(next, "new").is_err());
+        slot.bind("81b10ac5-0279-46ef-93f0-f48faf8d4494", "new")
+            .unwrap();
+        fs::remove_dir_all(&cfg.state_dir).unwrap();
+    }
+
+    #[test]
+    fn orphan_blocks_new_claims_but_not_trusted_history() {
+        let cfg = crate::config::Config::for_test("http://127.0.0.1:9413");
+        let slot = Slot::for_detail(&cfg, 712).unwrap();
+        let key = "61b10ac5-0279-46ef-93f0-f48faf8d4494";
+        let mut history = History::new();
+        history.insert(
+            key.into(),
+            Record {
+                digest: "a".repeat(64),
+                phase: Phase::Confirmed,
+                matched: Some(true),
+            },
+        );
+        slot.mark_bound().unwrap();
+        slot.commit_history(&history).unwrap();
+        fs::write(
+            slot.detail_path().with_file_name("orphan.claim"),
+            "b".repeat(64),
+        )
+        .unwrap();
+        assert!(slot
+            .bind("71b10ac5-0279-46ef-93f0-f48faf8d4494", "new")
+            .is_err());
+        assert_eq!(
+            slot.history().unwrap()[key].reply(712, key).0,
+            StatusCode::OK
+        );
+        drop(slot);
+        let slot = Slot::for_detail(&cfg, 713).unwrap();
+        assert!(slot
+            .bind("81b10ac5-0279-46ef-93f0-f48faf8d4494", "new")
+            .is_err());
+        fs::remove_dir_all(&cfg.state_dir).unwrap();
+    }
 }

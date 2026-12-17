@@ -1164,7 +1164,13 @@ def run_self_test(bridge_bin):
     import approval_evidence
     step('离线审批人员观测比对，未获实时提交凭证始终拒写')
     approval_evidence.self_test()
-    from detail_submissions import exercise
+    from detail_submissions import exercise, upgrade
+    with tempfile.TemporaryDirectory(prefix='zb-detail-upgrade-') as directory:
+        runtime = LoopbackRuntime(bridge_bin, directory)
+        try:
+            upgrade(runtime, Client, pick_free_port, json_bytes, bridge_bin)
+        finally:
+            runtime.close()
     step('明细单发、断开、双进程重启及损坏账本')
     with tempfile.TemporaryDirectory(prefix='zb-detail-') as directory:
         runtime = LoopbackRuntime(bridge_bin, directory)
