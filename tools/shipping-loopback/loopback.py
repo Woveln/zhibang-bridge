@@ -770,7 +770,7 @@ class LoopbackHandler(BaseHTTPRequestHandler):
             rows = []
             for contract in self.state.contracts.values():
                 subject = contract.get('details', {}).get('Title', '')
-                if htbh not in contract['number'] or title not in subject:
+                if htbh not in contract['number'] or (title and title not in (subject or '')):
                     continue
                 rows.append(
                     [
@@ -1116,7 +1116,9 @@ def exact_candidate(client, key, value):
             assert_true(type(ident) is int and ident > 0 and ident not in seen, error)
             seen.add(ident)
             assert_true(all(isinstance(row.get(name), str) and row[name].strip()
-                            for name in ('htbh', 'title', 'company')) and value in row[key], error)
+                            for name in ('htbh', 'company')) and 'title' in row
+                        and (isinstance(row['title'], str) or row['title'] is None)
+                        and isinstance(row[key], str) and value in row[key], error)
             assert_true(type(row.get('ord')) is int and row['ord'] == ident
                         and row.get('htid') == row['htbh'] and row.get('CompanyName') == row['company'],
                         '合同兼容列不一致')
@@ -1138,11 +1140,12 @@ def lookup_contract_by_number(client, number, customer_name):
 
 
 def create_and_receipt(client, state, number, customer_name="样例客户", customer_id=7):
+    title = "回环联调合同-" + number
     status, body = client.post(
         "/v1/openapi/sale/contract/add",
         {
             "HTId": number,
-            "Title": "回环联调合同-" + number,
+            "Title": title,
             "CompanyName": customer_name,
             "CompanyId": customer_id,
             "DeliveryAddress": "原有送货地址",
@@ -1165,6 +1168,7 @@ def create_and_receipt(client, state, number, customer_name="样例客户", cust
     assert_true(status == 200, "读取合同详情失败", detail)
     assert_true(detail.get("Code") == 200, "详情未成功", detail)
     validate_binding(detail['Data'], 'ord', 'Htid', receipt_ord, number, customer_id, customer_name)
+    assert_true(detail['Data'].get('Title') == title, '创建回执或详情绑定失败')
     client.versions[receipt_ord] = detail['Data']['contract_version']
     assert all(row['Id'] and row['sysIcusIInheritIdIidI4023'] == '模拟物流' for row in detail['Data']['contractlist'])
     return receipt_ord
@@ -1415,6 +1419,19 @@ def run_self_test(bridge_bin):
                     for ident in fixtures:
                         del state.contracts[ident]
 
+            step('部分编号命中允许空主题，精确命中必须核实主题')
+            matched = create_and_receipt(client, state, 'LOOPBACK')
+            original_title = state.contracts[matched]['details']['Title']
+            for empty in ('', None):
+                state.contracts[matched]['details']['Title'] = empty
+                try:
+                    lookup_contract_by_number(client, 'LOOPBACK', CUSTOMER_NAMES[7])
+                except AssertionError:
+                    pass
+                else:
+                    raise AssertionError('精确命中空主题被接受')
+            state.contracts[matched]['details']['Title'] = original_title
+
             step('不完整列表和矛盾详情禁止进入设址')
             class CorruptReceipt:
                 def post(self, path, payload):
@@ -1432,6 +1449,8 @@ def run_self_test(bridge_bin):
                         doc['body']['source']['table']['page']['pagecount'] = 2
                     if path.endswith('/detail') and fault == 'ord':
                         doc['Data']['ord'] = 48
+                    if path.endswith('/detail') and fault == 'title':
+                        doc['Data']['Title'] = 'OTHER'
                     return status, doc
 
             for fault in ('missing', 'duplicate'):
@@ -1449,16 +1468,17 @@ def run_self_test(bridge_bin):
             else:
                 raise AssertionError('兼容列 ord=49.0 不应匹配 Id=49')
 
-            for fault in ['ord', 'total', 'pagecount']:
+            for fault in ['ord', 'title', 'total', 'pagecount']:
+                reaches_detail = fault in ('ord', 'title')
                 before = dict(state.counters)
                 try:
                     create_and_receipt(CorruptReceipt(), state, 'BAD-' + fault)
                 except AssertionError as exc:
-                    assert_true(str(exc) == ('创建回执或详情绑定失败' if fault == 'ord' else '合同列表不完整或不唯一'), '拒绝原因错误', exc)
+                    assert_true(str(exc) == ('创建回执或详情绑定失败' if reaches_detail else '合同列表不完整或不唯一'), '拒绝原因错误', exc)
                 else:
                     raise AssertionError('错误回执通过')
-                for key, delta in [('contract_add', 1), ('contract_lookup', 1 + int(fault == 'ord')),
-                                   ('contract_detail', int(fault == 'ord')), ('contract_save', 0)]:
+                for key, delta in [('contract_add', 1), ('contract_lookup', 1 + int(reaches_detail)),
+                                   ('contract_detail', int(reaches_detail)), ('contract_save', 0)]:
                     assert_true(state.counters[key] == before[key] + delta, '异常回执出站次数错误', key)
 
             step("创建后留空地址：跳过设址且合同保持空白")
@@ -1469,6 +1489,16 @@ def run_self_test(bridge_bin):
             assert_true(body["shipping_address"] is None, "空白合同应为 null", body)
             assert_true(state.counters["contract_save"] == before_save, "留空不应触发保存", state.counters)
             assert_true(state.contracts[ord_blank]["address_rows"][0] == blank_contract_address(), "留空合同地址被改动", state.contracts[ord_blank])
+
+            step('空址和写前均拒绝页面主键错单')
+            blank_path = '/v1/contracts/%s/shipping-address' % ord_blank
+            state.contracts[ord_blank]['ord'] = ord1
+            try:
+                assert_true(client.get(blank_path)[0] == 502, '空址错单未拒绝')
+                assert_true(client.put(blank_path, set_payload(7, addr1))[0] == 502, '写前错单未拒绝')
+                assert_true(state.counters['contract_save'] == before_save, '错单发生保存')
+            finally:
+                state.contracts[ord_blank]['ord'] = ord_blank
 
             step("首次设址成功 + 五字段回读 + 保留无关字段")
             status, body = client.put("/v1/contracts/%s/shipping-address" % ord1, set_payload(7, addr1))

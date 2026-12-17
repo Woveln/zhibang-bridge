@@ -1674,7 +1674,8 @@ mod tests {
             let page = serde_json::json!({
                 "uistate": "modify",
                 "uistatetext": "修改",
-                "savetimestamp": revision,
+            "savetimestamp": revision,
+            "ord": 48,
                 "groups": [{"fields": [
                     {"dbname": "Company", "title": "关联主客户", "value": "7"},
                     {"dbname": "SpStatus", "title": "审批状态", "value": "未审核"},

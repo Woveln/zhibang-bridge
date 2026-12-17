@@ -1320,9 +1320,30 @@ async fn fetch_contract_context_at(
             page.status
         )));
     }
-    let parsed = contracts::parse_contract_page(&page.body)
+    let parsed = bound_contract_page(&page.body, ord)
         .map_err(|err| upstream_err(format!("解析{page_label}失败：{err:#}")))?;
     build_contract_context(parsed)
+}
+
+fn bound_contract_page(html: &str, ord: u64) -> Result<contracts::ContractPage> {
+    let (_, tail) = html
+        .split_once("window.PageInitParams[0]=")
+        .context("缺少合同页数据")?;
+    if tail.contains(PAGE_PARAMS_MARKER) {
+        bail!("合同页数据不唯一");
+    }
+    observation::UniqueKeys::deserialize(&mut serde_json::Deserializer::from_str(tail))?;
+    let page = contracts::parse_contract_page(html)?;
+    let root = page.root.as_object().context("合同页根节点异常")?;
+    if ord == 0
+        || page.root["ord"].as_u64() != Some(ord)
+        || root
+            .keys()
+            .any(|key| key != "ord" && key.trim().eq_ignore_ascii_case("ord"))
+    {
+        bail!("合同页主键缺失、冲突或与路径不一致");
+    }
+    Ok(page)
 }
 
 async fn fetch_contract_context(
@@ -2509,6 +2530,7 @@ mod tests {
             "uistate": uistate,
             "uistatetext": "修改",
             "savetimestamp": "TS1",
+            "ord": 48,
             "groups": [{"fields": [
                 {"dbname": "Company", "title": "关联主客户", "value": company.to_string()},
                 {"dbname": "SpStatus", "title": "审批状态", "value": approval},
@@ -2964,6 +2986,22 @@ mod tests {
                 value.replace('|', FIELD_SEP).replace(';', ROW_SEP),
                 "{key}"
             );
+        }
+    }
+
+    #[test]
+    fn contract_page_requires_unique_numeric_path_key() {
+        let mut root = empty_contract_root();
+        let html = synthetic_page(root.clone());
+        bound_contract_page(&html, 48).unwrap();
+        for prefix in [r#"{"ord":48,"#, r#"{"ord":49,"#, r#"{"Ord":48,"#] {
+            assert!(bound_contract_page(&html.replacen('{', prefix, 1), 48).is_err());
+        }
+        root.as_object_mut().unwrap().remove("ord");
+        assert!(bound_contract_page(&synthetic_page(root.clone()), 48).is_err());
+        for invalid in [json!(0), json!(49), json!("48"), json!(48.0), Value::Null] {
+            root["ord"] = invalid;
+            assert!(bound_contract_page(&synthetic_page(root.clone()), 48).is_err());
         }
     }
 
