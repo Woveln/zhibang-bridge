@@ -53,14 +53,14 @@ def exercise(runtime):
             item[prefix + suffix] = ''
         payload = dict(HTId=number, Title='回环联调合同-' + number, CompanyName='样例客户',
                        contractList=json.dumps([item], ensure_ascii=False))
-        if index == 0:
-            payload['CompanyId'] = 7
-        else:
+        payload['CompanyId'] = 7
+        if index == 1:
             for invalid in (dict(CompanyName='样例'), dict(CompanyId=None), dict(CompanyId=8)):
                 status, error = client.post('/v1/openapi/sale/contract/add', {**payload, **invalid})
                 assert status == 200 and error['Code'] == 300
             with patch.dict(lb.CUSTOMER_NAMES, {8: '样例客户'}):
-                status, error = client.post('/v1/openapi/sale/contract/add', payload)
+                without_id = {k: v for k, v in payload.items() if k != 'CompanyId'}
+                status, error = client.post('/v1/openapi/sale/contract/add', without_id)
                 assert status == 200 and error['Code'] == 300
             assert state.counters['contract_add'] == index and len(state.contracts) == index + 1
             print('partial/null/mismatch/ambiguous rejected=4 created=0')
@@ -109,41 +109,43 @@ def missing_receipt(runtime):
     """A stored order can lack a direct receipt. Only the test caller stops here."""
     client = lb.Client(runtime.bridge_url)
     state = runtime.state
-    send = lb.LoopbackHandler._send_json
-    response = dict(Code=200, Msg='成功', Data=None)
-
-    def omit_receipt(handler, status, value):
-        if handler.path.split('?')[0].endswith('/contract/add') and value.get('Code') == 200:
-            value = response
-        return send(handler, status, value)
-
     number = 'SMOKE-NULL'
     lines = [dict(ProductName='模拟商品1', ProductCode='P001', Num=1, Price=10,
                   Discount=1, Concessions=0, InvoiceTypeName='模拟票据',
                   productUnitName='件', Intro=label) for label in ('A', 'B')]
     payload = dict(HTId=number, Title='回环联调合同-' + number, CompanyName='样例客户',
-                   CompanyId=7, contractList=json.dumps(lines))
+                   contractList=json.dumps(lines))
     before = dict(state.counters)
-    with patch.object(lb.LoopbackHandler, '_send_json', omit_receipt):
-        status, body = client.post('/v1/openapi/sale/contract/add', payload)
-    assert status == 200 and body == response
+    status, body = client.post('/v1/openapi/sale/contract/add', payload)
+    assert status == 200 and body == dict(Code=200, Msg='成功', Data=None)
     event = dict(channel='openapi_add', source='final_response', redirected=False,
                  submissions=1, status=status, number=number, customer_id=7, body=body)
     assert evaluate(json.dumps(event)) == dict(reason='missing_direct_ord', ownership_verified=False,
                                               write_allowed=False, retry_allowed=False)
-    candidate = lb.lookup_contract_by_number(client, number, '样例客户')
+    candidate = lb.exact_candidate(client, 'htbh', number)['ord']
+    for cid in (7, 8):
+        filters = [dict(id='datatype', val='tel'), dict(id='ord', val=cid)]
+        table = lb.contract_page(client, 'htbh', number, 1, filters)
+        if cid == 8:
+            assert table['page']['recordcount'] == 0 and not table['rows']
+            continue
+        assert table['page']['recordcount'] == 1
+        row, = table['rows']
+        fields = dict(zip([column['id'] for column in table['cols']], row))
+        assert fields['ord'] == candidate and fields['htid'] == number
     with state.lock:
         first, second = state.contracts[candidate]['details']['contractlist']
         original = {row['Intro']: row['Id'] for row in (first, second)}
         first['Intro'], second['Intro'] = second['Intro'], first['Intro']
     status, detail = client.post('/v1/openapi/sales/contract/detail', dict(ord=candidate))
     assert status == 200 and detail['Code'] == 200
+    lb.validate_binding(detail['Data'], 'ord', 'Htid', candidate, number, 7, '样例客户')
     rows = detail['Data']['contractlist']
     assert len(rows) == 2 and original['A'] != original['B']
     assert {row['Intro']: row['Id'] for row in rows} == {'A': original['B'], 'B': original['A']}
-    for key, delta in [('contract_add', 1), ('contract_lookup', 2), ('contract_detail', 1), ('contract_save', 0)]:
+    for key, delta in [('contract_add', 1), ('contract_lookup', 3), ('contract_detail', 1), ('contract_save', 0)]:
         assert state.counters[key] == before[key] + delta, key
-    print(number, 'add=1 lookup=2 detail=1 save=0 missing_direct_ord swapped_notes')
+    print(number, 'add=1 lookup=3 detail=1 save=0 missing_direct_ord swapped_notes')
 
 
 if __name__ == '__main__':

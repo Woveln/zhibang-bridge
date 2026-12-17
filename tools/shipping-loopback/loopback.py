@@ -817,8 +817,8 @@ class LoopbackHandler(BaseHTTPRequestHandler):
             200,
             {
                 "Code": 200,
-                "Msg": "Mock contract stored",
-                "Data": data,
+                "Msg": "Mock contract stored" if "CompanyId" in payload else "成功",
+                "Data": data if "CompanyId" in payload else None,
             },
         )
 
