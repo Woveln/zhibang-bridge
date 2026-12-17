@@ -23,6 +23,9 @@ class ReceiptTest(unittest.TestCase):
             self.assertEqual(result, dict(reason=expected, ownership_verified=False,
                                           write_allowed=False, retry_allowed=False))
         raw = json.dumps(event)
+        for message in ['保存失败', {'error': '失败'}, None, False, ['成功']]:
+            body = dict(event['body'], Msg=message)
+            self.assertEqual(evaluate(json.dumps(dict(event, body=body)))['reason'], 'unsupported_response')
         self.assertEqual(evaluate(raw.replace('"Ord": 48', '"Ord": 49, "Ord": 48'))['reason'],
                          'invalid_evidence')
         for invalid in [True, 0, -1, '48', 48.0, None]:

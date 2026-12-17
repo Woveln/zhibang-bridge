@@ -13,6 +13,12 @@ class EvidenceTest(unittest.TestCase):
         self.data = dict(customers=[7, 8], selection=[[self.source, dict(self.source, id=12)], []],
                          management=[dict(self.target, id=12), self.target])
 
+    def test_contradictory_owner(self):
+        for row in (self.source, self.target):
+            row['CompanyId'] = 8
+            self.assertEqual(compare(self.data), 'owner_conflict')
+            del row['CompanyId']
+
     def test_two_customers(self):
         self.assertEqual(compare(self.data), 'fields_match_only')
         self.data['selection'][1].append(dict(self.source, id=13))
@@ -30,6 +36,11 @@ class EvidenceTest(unittest.TestCase):
                                   page=dict(pageindex=1, pagesize=10, recordcount=1, pagecount=1)))
         self.data['management_callbacks'] = callbacks
         self.assertEqual(compare(self.data), 'fields_match_only')
+        for error in [dict(SystemErrorSign=True), dict(Message='无权限'), dict(error={})]:
+            bad = deepcopy(self.data)
+            bad['management_callbacks'][0].update(error)
+            with self.assertRaises(ValueError):
+                compare(bad)
         for field, value in [('recordcount', 2), ('pageindex', True), ('pagecount', 2), ('pagesize', 0)]:
             bad = deepcopy(self.data)
             bad['management_callbacks'][0]['page'][field] = value

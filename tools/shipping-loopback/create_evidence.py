@@ -2,10 +2,12 @@
 import json
 import sys
 
-from address_evidence import positive, unique
+from address_evidence import positive, unique, valid_status
 
 
 def classify(event):
+    if not valid_status(event):
+        return 'unsupported_response'
     if event.get('source') != 'final_response' or event.get('redirected') is not False:
         return 'indirect_response'
     if not positive(event.get('submissions')) or event['submissions'] != 1:
@@ -14,6 +16,8 @@ def classify(event):
         return 'http_uncertain'
     body = event['body']
     if not isinstance(body, dict) or not positive(body.get('Code')) or body['Code'] != 200:
+        return 'unsupported_response'
+    if body.get('Msg', '') not in ('', '成功', '保存成功', '操作成功'):
         return 'unsupported_response'
     data = body.get('Data')
     if not isinstance(data, dict) or not positive(data.get('Ord')):

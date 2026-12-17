@@ -752,9 +752,11 @@ fn parse_address_rows(
                 columns.header_count
             );
         }
-        let raw_id = cell_optional(cell_at(cells, columns.id, &position, "行主键 id")?)
-            .with_context(|| format!("{position} 行主键 id 解析失败"))?
-            .ok_or_else(|| anyhow!("{position} 缺少行主键 id，不能把残缺列表当成功"))?;
+        let raw_id = match cell_at(cells, columns.id, &position, "行主键 id")? {
+            Value::String(key) if !key.is_empty() && key.trim() == key => key.clone(),
+            Value::Number(key) if key.is_u64() => key.to_string(),
+            _ => bail!("{position} 缺少行主键 id 或格式不符"),
+        };
         if raw_id == "0" {
             bail!("{position} 行主键 id 为 0（空行哨兵），不能当作真实收货地址");
         }
@@ -834,6 +836,8 @@ async fn fetch_customer_address_rows(
         if response.status != 200 {
             bail!("客户收货地址列表返回 HTTP {}", response.status);
         }
+        serde_json::from_str::<observation::UniqueKeys>(&response.body)
+            .context("客户收货地址列表 JSON 无效或存在重复键")?;
         let value: Value = serde_json::from_str(&response.body).with_context(|| {
             format!(
                 "客户收货地址列表不是 JSON（HTTP {}，content-type={}，{} 字节）",
@@ -842,6 +846,18 @@ async fn fetch_customer_address_rows(
                 response.body.len()
             )
         })?;
+        for (key, field) in value.as_object().context("列表回调不是对象")? {
+            let invalid = match key.trim().to_ascii_lowercase().as_str() {
+                "systemerrorsign" => field != false,
+                "message" | "msg" | "error" | "errormessage" => field != "",
+                "success" | "ok" => field != true,
+                "code" => field != 200,
+                _ => false,
+            };
+            if invalid {
+                bail!("客户收货地址列表回调包含异常状态");
+            }
+        }
         let meta = page_meta(&value)?;
         let empty_page = pageindex == 1
             && meta.recordcount == 0

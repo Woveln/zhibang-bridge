@@ -3,8 +3,7 @@ import json
 import sys
 
 
-def positive(value):
-    return type(value) is int and value > 0
+from address_evidence import positive, unique, valid_status
 
 
 def binding_matches(observation, event):
@@ -22,6 +21,8 @@ def check(evidence):
         return {'reason': reason, 'write_allowed': False, 'verified_submission': False}
 
     before = evidence['target']
+    if not valid_status(evidence) or not valid_status(before):
+        return result('invalid_evidence')
     if not binding_matches(before, before):
         return result('invalid_target')
     approver = before['approver_id']
@@ -36,7 +37,9 @@ def check(evidence):
         if (page['SpStatus'] not in ('未审核', '无需审批') or page['addresslist'] != []
                 or page.get('CurSp') != ''):
             return result('state_conflict')
-        if page.get('approver_id', approver) != approver or not positive(page.get('approver_id', approver)):
+        if not valid_status(page):
+            return result('invalid_evidence')
+        if not positive(page.get('approver_id')) or page['approver_id'] != approver:
             return result('approver_conflict')
         lines = page['contractlist']
         if not isinstance(lines, list) or not lines:
@@ -86,6 +89,13 @@ def evaluate(evidence):
         return {'reason': 'invalid_evidence', 'write_allowed': False, 'verified_submission': False}
 
 
+def parse(raw):
+    try:
+        return evaluate(json.loads(raw, object_pairs_hook=unique))
+    except (ValueError, RecursionError):
+        return evaluate({})
+
+
 def self_test():
     target = {'ord': 48, 'customer_id': 7, 'number': 'DEMO-48', 'operator_id': 31, 'approver_id': 32}
     option = {'value': '32', 'label': '模拟人员', 'disabled': False}
@@ -93,6 +103,10 @@ def self_test():
              'options': [{'value': '', 'label': ' '}, option]}
     page = {**target, 'SpStatus': '无需审批', 'CurSp': '', 'stages': [stage], 'addresslist': [],
             'contractlist': [{'Id': 1, 'sysIcusIInheritIdIidI4023': '模拟物流'}]}
+    evidence = {'target': target, 'observations': [page, page]}
+    raw = json.dumps(evidence)
+    assert parse(raw.replace('"CurSp":', '"CurSp":"other","CurSp":'))['reason'] == 'invalid_evidence'
+    assert parse(raw.replace('"approver_id": 32, "SpStatus"', '"SpStatus"'))['reason'] == 'approver_conflict'
     for changes, reason in [
         ({}, 'candidate_observed_only'),
         ({'operator_id': 32}, 'identity_conflict'),
@@ -117,4 +131,6 @@ if __name__ == '__main__':
     if sys.argv[1:] == ['--self-test']:
         self_test()
     else:
-        print(json.dumps(evaluate(json.load(sys.stdin))))
+        result = parse(sys.stdin.buffer.read())
+        print(json.dumps(result))
+        sys.exit(0 if result['reason'] == 'candidate_observed_only' else 1)

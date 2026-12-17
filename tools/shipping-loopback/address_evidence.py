@@ -11,6 +11,16 @@ def text(value):
     return isinstance(value, str) and bool(value.strip())
 
 
+def valid_status(data):
+    expected = {'systemerrorsign': False, 'message': '', 'msg': '', 'error': '',
+                'errormessage': '', 'success': True, 'ok': True, 'code': 200}
+    for key, value in data.items():
+        name = key.strip().casefold()
+        if name in expected and (type(value) is not type(expected[name]) or value != expected[name]):
+            return False
+    return True
+
+
 def management_rows(callbacks):
     required = {'id', 'Company', 'Customer', 'Supplier', 'AreaId', 'Receiver',
                 'Mobile', 'Phone', 'Zip', 'Address'}
@@ -18,6 +28,8 @@ def management_rows(callbacks):
         raise ValueError()
     results = []
     for callback in callbacks:
+        if not valid_status(callback):
+            raise ValueError()
         page = callback['page']
         expected = dict(pageindex=1, pagesize=10, recordcount=1, pagecount=1)
         if any(not positive(page[key]) or page[key] != value for key, value in expected.items()):
@@ -35,6 +47,8 @@ def management_rows(callbacks):
 
 
 def compare(data):
+    if not valid_status(data):
+        return 'invalid_evidence'
     if 'management_callbacks' in data:
         if 'management' in data:
             return 'ambiguous_management'
@@ -63,6 +77,13 @@ def compare(data):
                 return 'selection_key_conflict'
             seen.add(key)
             target = managed[key]
+            for row in (source, target):
+                if not valid_status(row):
+                    return 'invalid_evidence'
+                for name, value in row.items():
+                    if name.strip().casefold() in ('company', 'companyid', 'customerid'):
+                        if not positive(value) or value != customer:
+                            return 'owner_conflict'
             if (not positive(target['Company']) or target['Company'] != customer
                     or not text(target['Customer']) or target['Supplier'] != ''):
                 return 'owner_conflict'
@@ -95,7 +116,7 @@ def unique(pairs):
 def main():
     try:
         reason = compare(json.load(sys.stdin, object_pairs_hook=unique))
-    except (ValueError, KeyError, TypeError, RecursionError):
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
         reason = 'invalid_evidence'
     print(json.dumps(dict(reason=reason, ownership_verified=False, read_allowed=False, write_allowed=False)))
     return 0 if reason == 'fields_match_only' else 1

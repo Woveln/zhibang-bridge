@@ -25,6 +25,8 @@ class Handler(mock.LoopbackHandler):
         return True
 
     def _send_json(self, status, value):
+        if 'rows' in value and self.server.error_on_second and 'company=8' in self.path:
+            value.update(self.server.error_on_second)
         if 'rows' in value and not value['rows']:
             value['page'].update(pageindex=0, pagesize=0)
         super()._send_json(status, value)
@@ -68,6 +70,7 @@ def check(expected, success=False, contract=True, customers='7,8'):
 with mock.LoopbackServer(('127.0.0.1', 0), Handler) as server:
     state = server.loopback_state = mock.LoopbackState()
     server.rejections = 0
+    server.error_on_second = None
     threading.Thread(target=server.serve_forever, daemon=True).start()
     first = ['101', '甲', '001', '011', '示例甲', '021', '']
     second = ['102', '乙', '002', '012', '示例乙', '022', '']
@@ -75,6 +78,17 @@ with mock.LoopbackServer(('127.0.0.1', 0), Handler) as server:
     bill = state.contracts[48]
     bill['address_rows'] = [[*second, '0']]
     check(lists, True, False)
+    for invalid in ['0101', '101abc', '+101', '0', '18446744073709551616']:
+        sample['rows'][0]['key'] = invalid
+        check([], contract=False)
+    sample['rows'][0]['key'] = '101'
+    for invalid in ['101 ', '0101', '101abc', '__json:{"fieldvalue":"101"}']:
+        first[0] = invalid
+        check(lists[:4], contract=False)
+    first[0] = '101'
+    server.error_on_second = dict(SystemErrorSign=True, Message='无权限')
+    check(lists, contract=False)
+    server.error_on_second = None
     server.rejections = 1
     check(lists[:4] + login + lists[3:], True, False)
     server.rejections = 2
@@ -90,6 +104,10 @@ with mock.LoopbackServer(('127.0.0.1', 0), Handler) as server:
     check(lists)
     state.addresses[8] = [third]
     check(lists, True, False)
+    for error in [dict(SystemErrorSign=True), dict(Message='无权限'), dict(error={}), dict(success=False)]:
+        server.error_on_second = error
+        check(lists, contract=False)
+    server.error_on_second = None
     del sample['second_rows']
     state.addresses[8] = []
     for invalid in [[], [first, first], [first, ['102', '乙', '', '', '', '', '']],

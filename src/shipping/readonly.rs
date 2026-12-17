@@ -1,12 +1,13 @@
 use super::*;
 use anyhow::ensure;
 
+fn positive(raw: &str) -> Result<u64> {
+    let id = raw.parse::<u64>().context("样本编号格式错误")?;
+    ensure!(id > 0 && raw == id.to_string(), "样本编号必须为规范正整数");
+    Ok(id)
+}
+
 fn selection(customers: &str, contract: &str) -> Result<([u64; 2], u64)> {
-    let positive = |raw: &str| -> Result<u64> {
-        let id = raw.parse::<u64>().context("样本编号格式错误")?;
-        ensure!(id > 0 && raw == id.to_string(), "样本编号必须为规范正整数");
-        Ok(id)
-    };
     let (first, second) = customers.split_once(',').context("需要两个客户")?;
     let ids = [positive(first)?, positive(second)?];
     ensure!(ids[0] != ids[1], "客户不能重复");
@@ -36,20 +37,18 @@ impl Sample {
         ensure!(self.customers == customers, "样本客户或顺序不符");
         let mut keys = HashSet::new();
         for row in self.rows.iter().chain(&self.second_rows) {
-            ensure!(keys.insert(&row.key), "样本主键重复");
+            ensure!(keys.insert(positive(&row.key)?), "样本主键重复");
             let snapshot = &row.snapshot;
             ensure!(
-                row.key != "0"
-                    && [
-                        Some(&row.key),
-                        snapshot.recipient.as_ref(),
-                        snapshot.mobile.as_ref(),
-                        snapshot.phone.as_ref(),
-                        snapshot.address.as_ref(),
-                        snapshot.postal_code.as_ref()
-                    ]
-                    .into_iter()
-                    .all(|field| field.is_some_and(|text| !text.is_empty() && text.trim() == text)),
+                [
+                    snapshot.recipient.as_ref(),
+                    snapshot.mobile.as_ref(),
+                    snapshot.phone.as_ref(),
+                    snapshot.address.as_ref(),
+                    snapshot.postal_code.as_ref()
+                ]
+                .into_iter()
+                .all(|field| field.is_some_and(|text| !text.is_empty() && text.trim() == text)),
                 "样本主键或五项不完整"
             );
         }

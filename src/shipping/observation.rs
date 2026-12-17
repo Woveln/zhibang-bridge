@@ -103,7 +103,7 @@ fn field_types(line: &Value) -> Result<Value> {
     )
 }
 
-struct UniqueKeys;
+pub(super) struct UniqueKeys;
 
 impl<'de> serde::de::Visitor<'de> for UniqueKeys {
     type Value = ();
