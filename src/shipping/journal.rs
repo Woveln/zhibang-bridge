@@ -12,6 +12,7 @@ pub(super) struct Record {
 }
 
 pub(crate) struct Slot {
+    pub(crate) origin: String,
     _lock: File,
     directory: File,
     path: PathBuf,
@@ -62,8 +63,8 @@ impl Slot {
             return Err(unavailable());
         }
         // 模拟器中一个 origin 对应一个账套，切换登录身份不得切换锁。
-        let key: [u8; 32] =
-            Sha256::digest(format!("{}\n{ord}", url.origin().ascii_serialization())).into();
+        let origin = url.origin().ascii_serialization();
+        let key: [u8; 32] = Sha256::digest(format!("{origin}\n{ord}")).into();
         let dir = std::path::absolute(&cfg.state_dir)
             .map_err(|_| unavailable())?
             .join("shipping-writes-v1");
@@ -94,6 +95,7 @@ impl Slot {
             return Err(unavailable());
         }
         Ok(Self {
+            origin,
             _lock: lock,
             directory: File::open(dir).map_err(|_| unavailable())?,
             path: stem.with_extension("pending"),

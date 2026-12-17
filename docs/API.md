@@ -422,6 +422,8 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
 
 ### GET /v1/contracts/{ord}/detail-submissions/{request_id}
 
+请求键和合同锁统一使用上游 origin，等价 URL 写法不能重新占键。修改页行键必须为唯一规范正整数，重复或歧义时不提交。独立详情要求 `Id` 为唯一正整数且无大小写或空白别名，全部行键集合与修改页相同才可确认。
+
 只读本地已持久化证据，200/202 与 POST 同结构。404 `not_found` 不证明未发送。409 `state_conflict` 包括并发占用、同键异体、跨合同复用、未决换键、记录损坏。同键同体已有记录只读返回。抢占成功后即使修改页校验失败，键也不可复用。相同来源、账套与 `ZB_STATE_DIR` 下跨重启不自动过期。不得删除、回滚或切换目录解除未决。
 
 ### POST /v1/contracts/{ord}/detail-fields

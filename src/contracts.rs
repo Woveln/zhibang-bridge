@@ -5,7 +5,7 @@
 //! 按 cansave 列重建 b_f_sv_* 表单再 POST。该路径需要具备「合同修改」权限的账号，
 //! 因此使用独立的 ZB_SAVE_USER 会话，不影响只读的 ZB_WEB_USER。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Serialize;
@@ -247,6 +247,7 @@ fn check_modify(page: &ContractPage) -> Result<(), SaveError> {
 
 #[derive(Debug)]
 struct PreparedSave {
+    row_ids: BTreeSet<i64>,
     form: Vec<(String, String)>,
     rows: Vec<RowOutcome>,
     notes: Vec<String>,
@@ -303,6 +304,7 @@ fn build_save_form(page: &ContractPage, updates: &[RowUpdate]) -> Result<Prepare
         })
         .collect();
     Ok(PreparedSave {
+        row_ids: built.row_ids,
         form,
         rows,
         notes: built.skipped,
@@ -325,6 +327,7 @@ pub(crate) fn table_text(columns: &[(String, usize)], rows: &[Vec<String>]) -> S
 }
 
 struct GridBuild {
+    row_ids: BTreeSet<i64>,
     columns: Vec<(String, usize)>,
     rows: Vec<Vec<String>>,
     previous: Vec<Option<String>>,
@@ -346,6 +349,20 @@ fn grid_rows(grid: GridView<'_>, updates: &[RowUpdate]) -> Result<GridBuild, Sav
         .iter()
         .position(|(name, _)| name == "id")
         .ok_or_else(|| SaveError::Upstream("明细表格缺少 id 列".into()))?;
+    if grid
+        .headers
+        .iter()
+        .filter(|header| {
+            header["dbname"]
+                .as_str()
+                .is_some_and(|name| name.trim().eq_ignore_ascii_case("id"))
+        })
+        .count()
+        != 1
+    {
+        return Err(SaveError::Upstream("明细行键列不唯一".into()));
+    }
+    let mut row_ids = BTreeSet::new();
     let business_pos = columns
         .iter()
         .position(|(name, _)| name == BUSINESS_TYPE_DBNAME);
@@ -405,6 +422,13 @@ fn grid_rows(grid: GridView<'_>, updates: &[RowUpdate]) -> Result<GridBuild, Sav
         let row_id = values[id_pos]
             .parse::<i64>()
             .map_err(|_| SaveError::Upstream(format!("明细行 Id 不是数字：{}", values[id_pos])))?;
+        let raw = &cells[columns[id_pos].1];
+        if row_id <= 0
+            || (raw.as_i64() != Some(row_id) && raw.as_str() != Some(row_id.to_string().as_str()))
+            || !row_ids.insert(row_id)
+        {
+            return Err(SaveError::Upstream("明细行键重复或格式异常".into()));
+        }
         if let Some((update_index, update)) = updates
             .iter()
             .enumerate()
@@ -487,6 +511,7 @@ fn grid_rows(grid: GridView<'_>, updates: &[RowUpdate]) -> Result<GridBuild, Sav
         )));
     }
     Ok(GridBuild {
+        row_ids,
         columns,
         rows,
         previous,

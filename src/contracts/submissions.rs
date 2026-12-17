@@ -131,9 +131,27 @@ impl Slot {
         self.sync_directory()
     }
 
-    fn bind(&self, source: &str, request_id: &str, hash: &str) -> ApiResult<()> {
-        let scope = digest((SCHEMA, source, "loopback", request_id))?;
+    fn bind(&self, request_id: &str, hash: &str) -> ApiResult<()> {
+        let scope = digest((SCHEMA, &self.origin, "loopback", request_id))?;
         let path = self.detail_path().with_file_name(format!("{scope}.claim"));
+        if path.try_exists().map_err(|_| unavailable())? {
+            return Err(unavailable());
+        }
+        for entry in
+            fs::read_dir(path.parent().ok_or_else(unavailable)?).map_err(|_| unavailable())?
+        {
+            let prior = entry.map_err(|_| unavailable())?.path();
+            if prior.extension().is_some_and(|ext| ext == "detail-v1") {
+                let bytes = fs::read(&prior).map_err(|_| unavailable())?;
+                let (checksum, history): (String, History) =
+                    serde_json::from_slice(&bytes).map_err(|_| unavailable())?;
+                if checksum != digest((SCHEMA, prior.file_name(), &history))?
+                    || history.contains_key(request_id)
+                {
+                    return Err(unavailable());
+                }
+            }
+        }
         let mut file = File::create_new(path).map_err(|_| unavailable())?;
         file.write_all(hash.as_bytes())
             .and_then(|_| file.sync_all())
@@ -278,7 +296,7 @@ pub(crate) async fn submit(
     }
     slot.check_detail_idle()?;
     let rows = updates(request)?;
-    slot.bind(&state.cfg.base_url, &request_id, &hash)?;
+    slot.bind(&request_id, &hash)?;
     let session = state.save_session.as_ref().ok_or_else(unavailable)?;
     let path = format!("/SYSN/view/sales/contract/contract.ashx?view=Modify&ord={ord}");
     let page = state
@@ -322,7 +340,7 @@ pub(crate) async fn submit(
         Phase::Unknown
     };
     slot.commit_history(&history)?;
-    let matched = readback(&state, ord, &rows, customer).await;
+    let matched = readback(&state, ord, &rows, customer, &prepared.row_ids).await;
     let record = history.get_mut(&request_id).ok_or_else(unavailable)?;
     record.matched = matched;
     if reported && matched == Some(true) {
@@ -337,6 +355,7 @@ async fn readback(
     ord: u64,
     updates: &[RowUpdate],
     customer: u64,
+    expected_ids: &std::collections::BTreeSet<i64>,
 ) -> Option<bool> {
     let response = state
         .upstream
@@ -358,10 +377,20 @@ async fn readback(
     }
     let mut lines = BTreeMap::new();
     for line in data["contractlist"].as_array()? {
+        if line
+            .as_object()?
+            .keys()
+            .any(|key| key != "Id" && key.trim().eq_ignore_ascii_case("id"))
+        {
+            return None;
+        }
         let id = line["Id"].as_i64()?;
         if id <= 0 || lines.insert(id, line).is_some() {
             return None;
         }
+    }
+    if !lines.keys().eq(expected_ids.iter()) {
+        return Some(false);
     }
     Some(updates.iter().all(|row| {
         lines.get(&row.row_id).is_some_and(|line| {

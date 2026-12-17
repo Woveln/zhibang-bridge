@@ -1,4 +1,5 @@
 import hashlib
+import json
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -38,10 +39,49 @@ def exercise(runtime, client_class, capabilities, free_port, encode):
     assert client.post(path, dict(reversed(list(body.items()))))[0] == 409
     assert client.post(prepare(590)[0], body)[0] == 409
     assert before == state.counters and state.detail_applied[501] == 1
+    runtime.env['ZB_BASE_URL'] = runtime.mock_url + '/.'
+    alias_port = free_port()
+    runtime.start_bridge(alias_port)
+    alias = client_class(f'http://127.0.0.1:{alias_port}')
+    before = dict(state.counters)
+    assert alias.post(path, body) == (status, result)
+    assert alias.post(prepare(592)[0], body)[0] == 409
+    assert state.counters == before and state.detail_applied.get(592, 0) == 0
+    def claim(source):
+        raw = json.dumps(['detail-submission/v1', source, 'loopback', body['request_id']], separators=(',', ':'))
+        return directory / (hashlib.sha256(raw.encode()).hexdigest() + '.claim')
+
+    claim(runtime.mock_url).rename(claim(runtime.mock_url + '/.'))
+    assert client.post(prepare(593)[0], body)[0] == 409
+    assert state.counters == before and state.detail_applied.get(593, 0) == 0
+    runtime.env['ZB_BASE_URL'] = runtime.mock_url
     legacy = path.replace('detail-submissions', 'detail-fields')
     assert client.post(legacy, body)[0] == 400
     assert client.post(legacy, dict(rows=body['rows']))[1]['report']['saved']
     assert state.detail_applied[501] == 2
+
+    for number, key in enumerate(['64', '064', '+65', '65 '], 600):
+        path, body = prepare(number)
+        bill = state.contracts[number]
+        bill['contract_rows'].append([key, '', '正常'])
+        bill['details']['contractlist'].append({'Id': 65})
+        assert client.post(path, body)[0] >= 400
+        assert state.save_count_for(number) == state.detail_applied.get(number, 0) == 0
+    for number, case in enumerate(['alias', 'extra', 'missing', 'changed', 'same'], 610):
+        path, body = prepare(number)
+        bill = state.contracts[number]
+        lines = bill['details']['contractlist']
+        if case == 'alias':
+            lines[0]['id'] = 99
+        if case in ('missing', 'changed', 'same'):
+            bill['contract_rows'].append(['65', '', '正常'])
+        if case in ('extra', 'changed', 'same'):
+            lines.append({'Id': 66 if case == 'changed' else 65})
+        status, result = client.post(path, body)
+        assert status == (200 if case == 'same' else 202), result
+        assert result['independently_verified'] == (case == 'same')
+        assert client.post(path, body) == (status, result)
+        assert state.save_count_for(number) == state.detail_applied[number] == 1
 
     for number, mode in enumerate(['timeout_apply', 'timeout_no_apply', 'disconnect_apply',
                                    'login_apply', 'redirect', 'readback_mismatch', 'duplicate', 'uncertain'], 502):
