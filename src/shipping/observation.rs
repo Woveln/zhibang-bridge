@@ -1,0 +1,207 @@
+//! OpenAPI 独立对账。只读详情不具备创建归属证明，也不能核销 Web 提交日志。
+use super::*;
+use anyhow::ensure;
+
+#[cfg(test)]
+mod tests;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Request {
+    expected_number: String,
+    #[serde(default)]
+    expected_non_address_digest: Option<String>,
+}
+
+impl Request {
+    pub(crate) fn validate(&self) -> ApiResult<()> {
+        let n = &self.expected_number;
+        if n.trim().is_empty() || n.trim() != n || n.chars().any(char::is_control) {
+            return Err(invalid("必须提供精确的合同编号"));
+        }
+        if self
+            .expected_non_address_digest
+            .as_ref()
+            .is_some_and(|s| !valid_opaque_id(s, "bill1_"))
+        {
+            return Err(invalid("整单核对摘要格式错误"));
+        }
+        Ok(())
+    }
+}
+
+fn positive(value: &Value) -> Result<u64> {
+    let s = value.as_str().context("主键不是文本")?;
+    let id = s.parse::<u64>().context("主键不是整数")?;
+    ensure!(id > 0 && id.to_string() == s, "主键不是规范正整数");
+    Ok(id)
+}
+
+fn address(row: &Value) -> Result<Value> {
+    let obj = row.as_object().context("地址行不是对象")?;
+    ensure!(obj.len() == 8, "地址行列数变化");
+    let text = |key: &str| -> Result<&str> {
+        row[key].as_str().context("地址字段缺失或类型异常")
+    };
+    let key = text("addressId")?;
+    positive(&row["addressId"])?;
+    let area = text("Areaid")?;
+    if area != "0" {
+        positive(&row["Areaid"])?;
+    }
+    let values = [
+        text("receiver")?,
+        text("mobile")?,
+        text("phone")?,
+        text("AllAddress")?,
+        text("zip")?,
+    ];
+    ensure!(
+        values.iter().any(|s| !s.trim().is_empty()),
+        "非空地址行缺少全部收件信息"
+    );
+    Ok(
+        json!({"source_key":key,"area_key":area,"recipient":values[0],"mobile":values[1],
+        "phone":values[2],"address":values[3],"postal_code":values[4],"delivery_remark":text("DeliveryRemark")?}),
+    )
+}
+
+fn kind(value: Option<&Value>) -> &'static str {
+    match value {
+        None => "missing",
+        Some(Value::Null) => "null",
+        Some(Value::String(s)) if s.is_empty() => "empty_string",
+        Some(Value::String(s)) if s == "0" => "string_zero",
+        Some(Value::String(s)) if s.trim().is_empty() => "blank_string",
+        Some(Value::String(_)) => "string",
+        Some(Value::Number(n)) if n.as_i64() == Some(0) => "integer_zero",
+        Some(Value::Number(_)) => "number",
+        Some(Value::Bool(_)) => "boolean",
+        Some(Value::Object(_)) => "object",
+        Some(Value::Array(_)) => "array",
+    }
+}
+
+fn field_types(line: &Value) -> Result<Value> {
+    let line = line.as_object().context("明细行不是对象")?;
+    let mut report = serde_json::Map::new();
+    for suffix in ["4023", "4093", "4103", "4091", "4955", "4962"] {
+        let exact = format!("sysIcusIInheritIdIidI{suffix}");
+        let alternatives: BTreeMap<_, _> = line
+            .iter()
+            .filter(|(k, _)| {
+                *k != &exact
+                    && k.ends_with(suffix)
+                    && k.len() <= 96
+                    && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            })
+            .map(|(k, v)| (k, kind(Some(v))))
+            .collect();
+        report.insert(
+            suffix.into(),
+            json!({"exact":kind(line.get(&exact)),"other_suffix_keys":alternatives}),
+        );
+    }
+    Ok(
+        json!({"fields":report,"logistics_company":line.get("sysIcusIInheritIdIidI4023").and_then(Value::as_str)}),
+    )
+}
+
+pub(crate) fn parse(bytes: &[u8], ord: u64, request: &Request) -> Result<Value> {
+    let mut envelope: Value = serde_json::from_slice(bytes).context("详情非 JSON")?;
+    ensure!(envelope["Code"].as_u64() == Some(200), "详情未成功");
+    let data = envelope["Data"].as_object_mut().context("缺少 Data")?;
+    let number = data
+        .get("Htid")
+        .and_then(Value::as_str)
+        .context("缺少 Htid")?;
+    ensure!(
+        number == request.expected_number
+            && data
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case("Htid"))
+                .all(|(_, v)| v == number),
+        "合同编号不一致"
+    );
+    for key in [
+        "ord",
+        "CompanyId",
+        "contractlist",
+        "addresslist",
+        "SpStatus",
+        "CurSp",
+    ] {
+        ensure!(
+            !data
+                .keys()
+                .any(|other| other != key && other.trim().eq_ignore_ascii_case(key)),
+            "详情存在冲突列"
+        );
+    }
+    let reported_ord = data
+        .get("ord")
+        .map(|v| v.as_u64().context("ord 类型异常"))
+        .transpose()?;
+    ensure!(reported_ord.is_none_or(|id| id == ord), "合同主键不符");
+    let customer = data
+        .get("CompanyId")
+        .map(|v| v.as_u64().filter(|id| *id > 0).context("客户主键异常"))
+        .transpose()?;
+    ensure!(
+        data.get("SpStatus")
+            .and_then(Value::as_str)
+            .is_some_and(|v| !v.trim().is_empty()),
+        "审批状态缺失"
+    );
+    ensure!(
+        data.get("CurSp")
+            .is_none_or(|v| v.is_null() || v.is_string()),
+        "审批人类型异常"
+    );
+    if data["SpStatus"] == "待审批" {
+        ensure!(
+            data.get("CurSp")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty()),
+            "待审批缺少审批人"
+        );
+    }
+    let rows = data.remove("addresslist").context("缺少地址列表")?;
+    let shipping = match rows.as_array().context("地址列表类型变化")?.as_slice() {
+        [] => Value::Null,
+        [row] => address(row)?,
+        _ => bail!("存在多条地址"),
+    };
+    let lines = data
+        .get("contractlist")
+        .and_then(Value::as_array)
+        .filter(|v| !v.is_empty())
+        .context("缺少合同明细")?;
+    let diagnostics = lines.iter().map(field_types).collect::<Result<Vec<_>>>()?;
+    let day_aliases: BTreeMap<_, _> = data
+        .iter()
+        .filter(|(key, _)| *key != "FkDays" && key.trim().eq_ignore_ascii_case("FkDays"))
+        .map(|(k, v)| (k, kind(Some(v))))
+        .collect();
+    // 仅移除地址数组。审批轨迹、空值、额外字段和所有行顺序都参与核对。
+    let digest = format!("bill1_{}", hash_b64(&serde_json::to_vec(&(ord, &data))?));
+    let same = request
+        .expected_non_address_digest
+        .as_ref()
+        .map(|v| v == &digest);
+    Ok(json!({
+        "ok": true,
+        "write_allowed": false,
+        "requested_ord": ord,
+        "reported_ord": reported_ord,
+        "reported_customer_id": customer,
+        "number": request.expected_number,
+        "ownership_verified": false,
+        "shipping_address": shipping,
+        "approval_status": data["SpStatus"],
+        "current_approver": data.get("CurSp"),
+        "non_address_digest": digest,
+        "non_address_matches": same,
+        "field_types": {"FkDays":kind(data.get("FkDays")), "day_aliases":day_aliases, "lines":diagnostics}
+    }))
+}

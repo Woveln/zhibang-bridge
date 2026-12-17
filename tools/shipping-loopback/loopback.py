@@ -20,6 +20,9 @@
 """
 
 import argparse
+import datetime
+import uuid
+from decimal import Decimal, ROUND_HALF_UP, InvalidOperation
 import json
 import os
 import signal
@@ -127,6 +130,49 @@ def address_row(raw_id, recipient, mobile, phone, address, postal_code, remark="
     ]
 
 
+def capabilities(base):
+    req = urllib.request.Request(base + '/v1/contracts/capabilities', headers={'Authorization': 'Bearer ' + BRIDGE_TOKEN})
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=5) as response:
+        assert response.headers['Cache-Control'] == 'no-store'
+        doc = json.load(response)
+    assert uuid.UUID(doc['instance']).version == 4 and doc['create']['mode'] == 'receipt_ord'
+    assert doc['detail']['write_guard'] == doc['shipping']['write_guard'] == 'none'
+    expiry = datetime.datetime.fromisoformat(doc['expires_at'].replace('Z', '+00:00'))
+    assert 285 < expiry.timestamp() - time.time() <= 301
+    return doc
+
+
+def contract_items(raw):
+    items = json.loads(raw, parse_float=str) if isinstance(raw, str) else raw
+    if not isinstance(items, list) or not items:
+        raise ValueError()
+    total = Decimal(0)
+    for item in items:
+        unit = item['productUnitName']
+        qty, price, discount = (Decimal(str(item[k])) for k in ('Num', 'Price', 'Concessions'))
+        if not all(v.is_finite() and 0 <= v < 10**12 for v in (qty, price, discount)) or not qty or item['Discount'] != 1:
+            raise ValueError()
+        net = (price * qty).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP) - discount
+        if net < 0 or unit not in ('箱', '件'):
+            raise ValueError()
+        total += net
+        item.update(Title=item['ProductName'], Order1=item['ProductCode'], Type1=item.get('ProductType', ''),
+                    UnitName=unit, Unit={'箱': 107, '件': 106}[unit], num1=item['Num'],
+                    priceAfterTax=item['Price'], concessions=str(discount), InvoiceType=item['InvoiceTypeName'],
+                    Intro=item.get('Intro', ''), IsGift='是' if item.get('IsGift') else '否')
+        del item['Concessions']
+        if 'Points' in item:
+            item['Jf'] = str(item['Points'])
+        # 模拟上游建单时产生的字段，详情回读不对缺键或 null 兜底。
+        for suffix, value in [('4091', '0'), ('4093', '0'), ('4103', str(net) if net else '0'),
+                              ('4955', str(price) if price else '0'), ('4962', str(net) if net else '0')]:
+            key = 'sysIcusIInheritIdIidI' + suffix
+            if key in item and not isinstance(item[key], str):
+                raise ValueError()
+            item.setdefault(key, value)
+    return items, format(total, 'f')
+
+
 def blank_contract_address():
     return list(BLANK_CONTRACT_ADDRESS)
 
@@ -146,7 +192,7 @@ class LoopbackState:
         self.contracts = {}
         self.release_slow_save = threading.Event()
         self.next_ord = 49
-        self.next_line_id = 64
+        self.next_line_id = 65
         self.save_mode = None
         self.counters = {
             "web_login": 0,
@@ -171,16 +217,17 @@ class LoopbackState:
             "number": number,
             "customer_id": customer_id,
             "customer_name": customer_name,
-            "approval": "未审核",
+            "approval": "无需审批",
             "uistate": "modify",
             "remark": remark,
             "savetimestamp": "TS-%s-1" % ord_value,
             "timestamp_seq": 1,
             "address_rows": [blank_contract_address()],
-            "contract_rows": [[str(self.next_line_id), "2"]],
+            "contract_rows": [["64", "2"]],
+            "columns": CONTRACT_LINE_COLUMNS,
         }
 
-    def create_contract(self, number, customer_id, customer_name, remark="保留的表头备注"):
+    def create_contract(self, number, customer_id, customer_name, remark, payload, items, total):
         while self.next_ord in self.contracts:
             self.next_ord += 1
         ord_value = self.next_ord
@@ -188,8 +235,17 @@ class LoopbackState:
         self.contracts[ord_value] = self._new_contract(
             ord_value, number, customer_id, customer_name, remark
         )
-        self.next_line_id += 1
-        return self.contracts[ord_value]
+        contract = self.contracts[ord_value]
+        for item in items:
+            item.update(Id=self.next_line_id, Ord=ord_value)
+            self.next_line_id += 1
+        contract['details'] = {k: v for k, v in payload.items() if k not in ('contractList', 'addresslist')}
+        contract['details'].update(Title=payload.get('Title', ''), Money1=total, FkDays='0',
+                                   Intro2=remark, Intro4=payload.get('DeliveryAddress', ''),
+                                   Intro5=payload.get('DeliveryWay', ''), contractlist=items)
+        contract['columns'] = sorted(set().union(*(line.keys() for line in items)))
+        contract['contract_rows'] = [[str(line.get(k, '')) for k in contract['columns']] for line in items]
+        return contract
 
     def next_timestamp(self, contract):
         contract["timestamp_seq"] += 1
@@ -241,7 +297,7 @@ def contract_page_root(contract):
                         "id": "contractlist",
                         "headers": [
                             {"dbname": name, "cansave": True}
-                            for name in CONTRACT_LINE_COLUMNS
+                            for name in contract['columns']
                         ],
                         "rows": [list(row) for row in contract["contract_rows"]],
                     },
@@ -530,7 +586,7 @@ class LoopbackHandler(BaseHTTPRequestHandler):
                     self.state.corrupted_header_fields.append(ord_value)
                 line_table = parse_form_table(field("b_f_sv_contractlist"))
                 expected_lines = (
-                    CONTRACT_LINE_COLUMNS,
+                    contract['columns'],
                     [list(row) for row in contract["contract_rows"]],
                 )
                 if line_table != expected_lines:
@@ -597,14 +653,21 @@ class LoopbackHandler(BaseHTTPRequestHandler):
         if type(customer_id) is not int or CUSTOMER_NAMES.get(customer_id) != customer_name:
             self._send_json(200, {"Code": 300, "Msg": "valid CompanyId required"})
             return
-        remark = str(payload.get("Remark", "保留的表头备注")).strip() or "保留的表头备注"
+        remark = payload.get('Remark', '')
+        try:
+            items, total = contract_items(payload['contractList'])
+            if not isinstance(remark, str) or number != payload['HTId'] or customer_name != payload['CompanyName']:
+                raise ValueError()
+        except (ValueError, KeyError, TypeError, InvalidOperation):
+            self._send_json(200, {'Code': 300, 'Msg': 'invalid contract'})
+            return
         with self.state.lock:
             self.state.counters["contract_add"] += 1
             duplicate = any(c["number"] == number for c in self.state.contracts.values())
             if duplicate:
                 self._send_json(200, {"Code": 300, "Msg": "Duplicate contract number"})
                 return
-            contract = self.state.create_contract(number, customer_id, customer_name, remark)
+            contract = self.state.create_contract(number, customer_id, customer_name, remark, payload, items, total)
             ord_value = contract["ord"]
         self._send_json(
             200,
@@ -700,7 +763,11 @@ class LoopbackHandler(BaseHTTPRequestHandler):
                 "AllAddress": address[4],
                 "zip": address[5],
             }
-        self._send_json(200, {"Code": 200, "Msg": "OK", "Data": {"ord": ord_value, **data, "address": snapshot}})
+            detail = contract.get('observation_fixture', {**contract.get('details', {}), 'ord': ord_value, **data, 'address': snapshot,
+                'addresslist': [] if address == blank_contract_address() else [dict(zip(CONTRACT_ADDRESS_COLUMNS, address))],
+                'SpStatus': contract['approval'], 'CurSp': '',
+                'contractlist': contract.get('details', {}).get('contractlist', [])})
+        self._send_json(200, {'Code': 200, 'Msg': 'OK', 'Data': detail})
 
 
 class LoopbackServer(ThreadingHTTPServer):
@@ -789,6 +856,7 @@ class LoopbackRuntime:
                 "ZB_FORWARD_CACHE_SECONDS": "0",
                 "ZB_HTTP_TIMEOUT_SECONDS": "1",
                 "ZB_SHIPPING_ADDRESSES_ENABLED": "1",
+                "ZB_SHIPPING_OBSERVATION_ENABLED": "1",
                 "ZB_SHIPPING_ADDRESS_WRITE_ENABLED": "1",
                 "RUST_LOG": "warn",
             }
@@ -959,11 +1027,16 @@ def create_and_receipt(client, state, number, customer_name="样例客户", cust
             "DeliveryAddress": "原有送货地址",
             "DeliveryWay": "送货",
             "Remark": "保留的表头备注",
-            "contractList": [],
+            "contractList": [{'ProductName': '模拟商品1', 'ProductCode': 'P001', 'Num': 2,
+                              'productUnitName': '箱', 'Price': 90, 'Discount': 1,
+                              'Concessions': 0, 'InvoiceTypeName': '模拟票据'}],
         },
     )
     assert_true(status == 200, "OpenAPI 创建合同失败", body)
     assert_true(body.get("Code") == 200, "OpenAPI 创建合同未成功", body)
+    receipt = body.get('Data')
+    assert_true(isinstance(receipt, dict) and type(receipt.get('Ord')) is int and receipt['Ord'] > 0,
+                '无可信新增主键，停止后续请求')
     receipt_ord = lookup_contract_by_number(client, number, customer_name)
     validate_binding(body['Data'], 'Ord', 'HTID', receipt_ord, number, customer_id, customer_name)
     status, detail = client.post("/v1/openapi/sales/contract/detail", {"ord": receipt_ord})
@@ -1008,6 +1081,9 @@ def run_self_test(bridge_bin):
         steps.append(name)
         print("[loopback] %s" % name, flush=True)
 
+    import approval_evidence
+    step('离线审批人员观测比对，未获实时提交凭证始终拒写')
+    approval_evidence.self_test()
     with tempfile.TemporaryDirectory(prefix="zb-shipping-loopback-") as state_dir:
         runtime = LoopbackRuntime(bridge_bin, state_dir)
         try:
@@ -1025,6 +1101,41 @@ def run_self_test(bridge_bin):
             assert_true(features.get("simulator") is True, "未标记模拟器", features)
             assert_true(features.get("read_enabled") is True, "读取能力未开启", features)
             assert_true(features.get("write_enabled") is True, "写入能力未开启", features)
+
+            step('鉴权能力协商与模拟回执')
+            expect_error(*client.get('/v1/contracts/capabilities', auth=False), 401, 'unauthorized')
+            capability = capabilities(runtime.bridge_url)
+            assert capability['instance'] == capabilities(runtime.bridge_url)['instance']
+            step('OpenAPI 对账只读对象行，待审批不放行，非地址变化独立核对')
+            assert_true(features['observation_enabled'] and not features['trusted_creation_enabled']
+                        and not features['approval_submission_enabled'], '不得宣称正式审批或创建绑定能力')
+            obs_path = '/v1/contracts/48/shipping-observation'
+            observe = {'expected_number': 'LOOPBACK-48'}
+            before = dict(state.counters)
+            expect_error(*client.post(obs_path, dict(observe, approver_id=7)), 400, 'bad_request')
+            with state.lock:
+                state.contracts[48]['observation_fixture'] = {
+                    'Htid': 'LOOPBACK-48', 'SpStatus': '待审批', 'CurSp': '样例审核员', 'FkDays': '0',
+                    'contractlist': [{'sysIcusIInheritIdIidI4023': '模拟物流'}],
+                    'addresslist': [{'addressId': '731', 'receiver': '示例', 'mobile': '001', 'phone': '002',
+                                     'AllAddress': '样例路', 'zip': '000000', 'DeliveryRemark': '样例', 'Areaid': '33'}]}
+            try:
+                status, doc = client.post(obs_path, observe)
+                assert_ok_status(status, doc, 200, '原生详情核对')
+                assert_true(doc['shipping_address']['source_key'] == '731' and doc['approval_status'] == '待审批'
+                            and not doc['ownership_verified'] and not doc['write_allowed'], '归属或审批误报')
+                observe['expected_non_address_digest'] = doc['non_address_digest']
+                with state.lock:
+                    state.contracts[48]['observation_fixture']['FkDays'] = 0
+                status, doc = client.post(obs_path, observe)
+                assert_true(status == 200 and doc['non_address_matches'] is False, '漏报账期类型变化')
+                expect_error(*client.post(obs_path, {'expected_number': 'OTHER'}), 502, 'upstream_error')
+                assert_true(state.counters['contract_detail'] == before['contract_detail'] + 3 and
+                            all(state.counters[k] == before[k] for k in before if k not in ('api_login','contract_detail')),
+                            '只读核对访问了无关上游')
+            finally:
+                with state.lock:
+                    del state.contracts[48]['observation_fixture']
 
             step('合成员工登录响应与失败语义')
             for user, password, success in [('review117', 'mock', True), ('review117', '', False), ('unknown', 'mock', False)]:
@@ -1093,6 +1204,24 @@ def run_self_test(bridge_bin):
                         and five_fields(result['shipping_address']) == five_fields(addr8)
                         and state.save_count_for(ord8) == 1 and state.save_count_for(ord1) == 0,
                         '客户8合同归属或五字段异常')
+
+            step('合成回执 Data=null 不得查号补造绑定或重建')
+            class MissingReceipt:
+                def __init__(self):
+                    self.calls = []
+
+                def post(self, path, payload):
+                    self.calls.append(path)
+                    return 200, {'Code': 200, 'Data': None}
+
+            missing = MissingReceipt()
+            try:
+                create_and_receipt(missing, state, 'MISSING-RECEIPT')
+            except AssertionError as exc:
+                assert_true(str(exc) == '无可信新增主键，停止后续请求', '应拒绝空回执')
+            else:
+                raise AssertionError('空回执未拒绝')
+            assert_true(missing.calls == ['/v1/openapi/sale/contract/add'], '丢回执后不得再请求')
 
             step('不完整列表和矛盾详情禁止进入设址')
             class CorruptReceipt:
@@ -1409,6 +1538,7 @@ def run_serve(bridge_bin):
     runtime = LoopbackRuntime(bridge_bin, state_dir)
     manifest = {
         "bridge": runtime.bridge_url,
+        "instance": capabilities(runtime.bridge_url)['instance'],
         "mock": runtime.mock_url,
         "token": BRIDGE_TOKEN,
         "state_dir": state_dir,

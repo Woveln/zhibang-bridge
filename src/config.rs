@@ -42,6 +42,8 @@ pub struct Config {
     /// 真实页面列表响应没有客户列，`company` 参数是否严格按客户过滤尚未验证；
     /// 为避免仅凭请求参数返回无法确认归属的地址，真实进程即使设置环境变量也被硬禁用。
     pub shipping_addresses_enabled: bool,
+    /// 只读 OpenAPI 对账，与 Web 列表和写入能力独立。
+    pub shipping_observation_enabled: bool,
     /// 收货地址写入开关：默认关闭；仅在离线模拟器（测试）中生效，
     /// 真实上游整单写入因未验证锁/条件更新而被代码硬拒绝。
     pub shipping_write_enabled: bool,
@@ -137,6 +139,7 @@ impl Config {
             field_options_ttl: seconds("ZB_FIELD_OPTIONS_TTL_SECONDS", 300),
             logistics_ttl: seconds("ZB_LOGISTICS_TTL_SECONDS", 300),
             shipping_addresses_enabled: flag("ZB_SHIPPING_ADDRESSES_ENABLED"),
+            shipping_observation_enabled: flag("ZB_SHIPPING_OBSERVATION_ENABLED"),
             shipping_write_enabled: flag("ZB_SHIPPING_ADDRESS_WRITE_ENABLED"),
             shipping_simulator: false,
             forward_cache_paths: var("ZB_FORWARD_CACHE_PATHS")
@@ -248,6 +251,7 @@ impl Config {
             field_options_ttl: Duration::from_secs(300),
             logistics_ttl: Duration::from_secs(300),
             shipping_addresses_enabled: false,
+            shipping_observation_enabled: false,
             shipping_write_enabled: false,
             shipping_simulator: false,
             forward_cache_paths: vec!["/webapi/v3/".into()],

@@ -1,0 +1,125 @@
+use super::*;
+
+fn native() -> Value {
+    json!({"Code":200,"Data":{
+        "Htid":"SAMPLE-A", "SpStatus":"待审批", "CurSp":"模拟审批人",
+        "FkDays":"0", "Intro2":"<p>样例</p>", "Changelist":[{"ID":1}],
+        "addresslist":[{"addressId":"731","receiver":"样例","mobile":"001",
+        "phone":"002","AllAddress":"示例地区示例路","zip":"000003","DeliveryRemark":"样例备注","Areaid":"42"}],
+        "contractlist":[{"Id":11,"sysIcusIInheritIdIidI4023":"模拟物流",
+        "sysIcusIInheritIdIidI4091":0,"sysIcusIInheritIdIidI4093":"0","sysIcusIInheritIdIidI4103":"",
+        "sysIcusIInheritIdIidI4955":null,"alternate4962":"0"},{"Id":12}]
+    }})
+}
+
+fn observe(doc: &Value, baseline: Option<&str>) -> Result<Value> {
+    let request = Request {
+        expected_number: "SAMPLE-A".into(),
+        expected_non_address_digest: baseline.map(str::to_owned),
+    };
+    parse(&serde_json::to_vec(doc)?, 48, &request)
+}
+
+#[test]
+fn raw_object_row_and_diagnostics_preserve_absence_and_types() {
+    let report = observe(&native(), None).unwrap();
+    assert_eq!(
+        report["shipping_address"],
+        json!({"source_key":"731","area_key":"42","recipient":"样例","mobile":"001","phone":"002","address":"示例地区示例路","postal_code":"000003","delivery_remark":"样例备注"})
+    );
+    assert_eq!(report["approval_status"], "待审批");
+    assert_eq!(report["current_approver"], "模拟审批人");
+    for key in [
+        "reported_ord",
+        "reported_customer_id",
+        "non_address_matches",
+    ] {
+        assert!(report[key].is_null());
+    }
+    assert_eq!(report["ownership_verified"], false);
+    assert_eq!(report["write_allowed"], false);
+    let lines = &report["field_types"]["lines"];
+    assert_eq!(lines[0]["logistics_company"], "模拟物流");
+    assert_eq!(lines[1]["fields"]["4023"]["exact"], "missing");
+    for (suffix, expected) in [
+        ("4091", "integer_zero"),
+        ("4093", "string_zero"),
+        ("4103", "empty_string"),
+        ("4955", "null"),
+        ("4962", "missing"),
+    ] {
+        assert_eq!(lines[0]["fields"][suffix]["exact"], expected);
+    }
+    assert_eq!(
+        lines[0]["fields"]["4962"]["other_suffix_keys"]["alternate4962"],
+        "string_zero"
+    );
+}
+
+#[test]
+fn address_alone_cannot_reconcile_bill_changes() {
+    let doc = native();
+    let first = observe(&doc, None).unwrap();
+    let baseline = first["non_address_digest"].as_str();
+    let mut empty = doc.clone();
+    empty["Data"]["addresslist"] = json!([]);
+    let blank = observe(&empty, baseline).unwrap();
+    assert_eq!(blank["non_address_matches"], true);
+    assert!(blank["shipping_address"].is_null());
+    for (path, v) in [
+        ("/Data/FkDays", json!(0)),
+        ("/Data/SpStatus", json!("无需审批")),
+        ("/Data/CurSp", json!("其他")),
+        ("/Data/Changelist", json!([])),
+        ("/Data/Intro2", json!("样例")),
+        (
+            "/Data/contractlist/1",
+            json!({"Id":12,"sysIcusIInheritIdIidI4962":null}),
+        ),
+    ] {
+        let mut changed = doc.clone();
+        *changed.pointer_mut(path).unwrap() = v;
+        let result = observe(&changed, baseline).unwrap();
+        assert_eq!(result["non_address_matches"], false, "{path}");
+        assert_eq!(result["shipping_address"], first["shipping_address"]);
+    }
+    let data = empty["Data"].as_object_mut().unwrap();
+    data.remove("FkDays");
+    data.insert("fkdays".into(), json!("0"));
+    let changed = observe(&empty, baseline).unwrap();
+    assert_eq!(changed["field_types"]["FkDays"], "missing");
+    assert_eq!(
+        changed["field_types"]["day_aliases"]["fkdays"],
+        "string_zero"
+    );
+    assert_eq!(changed["non_address_matches"], false);
+}
+
+#[test]
+fn reject_ambiguous_or_incomplete_details() {
+    for (k, v) in [
+        ("HTId", json!("other")),
+        ("ord", json!(49)),
+        ("CompanyId", json!(false)),
+        ("SpStatus", json!(null)),
+        ("CurSp", json!("")),
+        ("AddressList", json!([])),
+        ("contractlist", json!([])),
+        ("addresslist", json!(null)),
+    ] {
+        let mut doc = native();
+        doc["Data"][k] = v;
+        assert!(observe(&doc, None).is_err(), "{k}");
+    }
+    let mut doc = native();
+    let row = doc["Data"]["addresslist"][0].clone();
+    for k in row.as_object().unwrap().keys() {
+        let mut bad = doc.clone();
+        bad["Data"]["addresslist"][0][k] = Value::Null;
+        assert!(observe(&bad, None).is_err(), "{k}");
+    }
+    doc["Data"]["addresslist"][0]["addressId"] = json!("0");
+    assert!(observe(&doc, None).is_err());
+    doc["Data"]["addresslist"] = json!([row, row]);
+    assert!(observe(&doc, None).is_err());
+}

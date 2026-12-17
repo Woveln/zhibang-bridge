@@ -773,6 +773,33 @@ fn parse_address_rows(
     Ok(out)
 }
 
+// 现场回调尚未见归属列。若上游提供了显式客户键，必须逐行核对，不能只信查询参数。
+// 无列时仅保留既有隔离模拟路径，不据此打开真实列表门禁。
+fn check_list_owner(value: &Value, columns: &AddressColumns, customer_id: u64) -> Result<()> {
+    let mut owners = columns
+        .signature
+        .iter()
+        .enumerate()
+        .filter(|(_, (name, _))| {
+            name.eq_ignore_ascii_case("Company") || name.eq_ignore_ascii_case("CompanyId")
+        });
+    let Some((index, _)) = owners.next() else {
+        return Ok(());
+    };
+    if owners.next().is_some() {
+        bail!("客户收货地址列表归属列不唯一");
+    }
+    let expected = customer_id.to_string();
+    for row in value["rows"].as_array().context("客户收货地址列表缺少行")? {
+        if row[index].as_u64() != Some(customer_id)
+            && row[index].as_str() != Some(expected.as_str())
+        {
+            bail!("客户收货地址列表行归属不符或无法确认");
+        }
+    }
+    Ok(())
+}
+
 async fn fetch_customer_address_rows(
     upstream: &Upstream,
     customer_id: u64,
@@ -841,6 +868,7 @@ async fn fetch_customer_address_rows(
         }
         baseline.get_or_insert(meta.recordcount);
         pagecount = meta.pagecount.max(1);
+        check_list_owner(&value, &columns, customer_id)?;
         for row in parse_address_rows(&value, &columns, pageindex)? {
             if !seen_ids.insert(row.raw_id.clone()) {
                 bail!("客户收货地址列表行主键重复（不返回残缺或重复地址列表）");
@@ -1405,6 +1433,7 @@ fn verify_contract_has_snapshot_grids(root: &Value) -> ApiResult<()> {
 }
 
 mod journal;
+pub(crate) mod observation;
 mod preserve;
 
 fn build_shipping_form(
@@ -3725,6 +3754,35 @@ mod tests {
                 "pagecount": pagecount
             }
         })
+    }
+
+    #[tokio::test]
+    async fn explicit_customer_key_must_match_every_list_row() {
+        for owner in [
+            json!(7),
+            json!("7"),
+            json!(8),
+            json!("07"),
+            json!(null),
+            json!(true),
+        ] {
+            let mut doc = default_list_response();
+            doc["headers"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"dbname":"CompanyId"}));
+            doc["rows"][0].as_array_mut().unwrap().push(json!(7));
+            doc["rows"][1].as_array_mut().unwrap().push(owner.clone());
+            let mut state = MockState::new(vec![]);
+            state.list_responses = vec![doc];
+            let (reply, shared) = run_list(state, 7).await;
+            if owner == 7 || owner == "7" {
+                assert_eq!(reply.unwrap().addresses.len(), 2);
+            } else {
+                assert_eq!(reply.unwrap_err().code, "upstream_error");
+            }
+            assert_eq!(shared.lock().unwrap().contract_get_count, 0);
+        }
     }
 
     #[tokio::test]

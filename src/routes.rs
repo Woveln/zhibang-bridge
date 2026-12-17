@@ -39,6 +39,7 @@ pub struct AppState {
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/healthz", get(health))
+        .route("/v1/contracts/capabilities", get(contract_capabilities))
         .route("/v1/session", get(session_status))
         .route("/v1/session/login", post(session_login))
         .route("/v1/price-schemes", get(schemes))
@@ -57,6 +58,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route(
             "/v1/contracts/{ord}/shipping-address",
             get(get_contract_shipping_address).put(set_contract_shipping_address),
+        )
+        .route(
+            "/v1/contracts/{ord}/shipping-observation",
+            post(shipping_observation),
         )
         // 自定义字段下拉选项：读只读的合同添加页，绝不用合同修改页。
         .route("/v1/fields/{dbname}/options", get(field_options))
@@ -104,6 +109,54 @@ async fn guard(
     }
 }
 
+// 每次启动独立标识。只有单独构建并显式启动的回环实例可以声明合成回执。
+async fn contract_capabilities(State(state): State<Arc<AppState>>) -> ApiResult<Response> {
+    if state
+        .cfg
+        .access_token
+        .as_deref()
+        .is_none_or(|s| s.trim().is_empty())
+    {
+        return Err(ApiError::unauthorized("能力查询需要配置 Bearer 鉴权"));
+    }
+    static INSTANCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let instance = INSTANCE.get_or_init(|| {
+        let mut b = rand::random::<[u8; 16]>();
+        b[6] = (b[6] & 15) | 0x40;
+        b[8] = (b[8] & 63) | 0x80;
+        let s = format!("{:032x}", u128::from_be_bytes(b));
+        format!(
+            "{}-{}-{}-{}-{}",
+            &s[..8],
+            &s[8..12],
+            &s[12..16],
+            &s[16..20],
+            &s[20..]
+        )
+    });
+    let simulator = cfg!(feature = "shipping-simulator") && state.cfg.shipping_simulator();
+    let expires = (chrono::Utc::now() + chrono::Duration::seconds(300))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let data = json!({
+        "schema":"contract-capabilities/v1", "instance":instance,
+        "environment": if simulator {"simulator"} else {"production"},
+        "tenant": if simulator {"loopback"} else {""},
+        "issuer": if simulator {"shipping-loopback"} else {"zhibang-bridge"},
+        "revision":"1", "expires_at":expires,
+        "proof_ref":if simulator {"loopback/receipt/v1"} else {""},
+        "create":{"mode":if simulator {"receipt_ord"} else {"none"}},
+        "customer":if simulator {json!({"namespace":"mobile.customer.ord","selector":"CompanyId","receipt_id":"Data.CompanyId","detail_id":"Data.CompanyId"})} else {json!({"namespace":"","selector":"","receipt_id":"","detail_id":""})},
+        "approval":{"source":"Data.SpStatus","status_map_version":if simulator {"approval/v1"} else {""}},
+        "detail":{"read_schema":if simulator {"contract-detail/v1"} else {""},"write_guard":"none","proof_ref":""},
+        "shipping":{"version":shipping::CONTRACT_VERSION,"list":simulator && state.cfg.shipping_customer_list_read_enabled(),"read":simulator && state.cfg.shipping_contract_read_enabled(),"write_guard":"none","proof_ref":""}
+    });
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(data),
+    )
+        .into_response())
+}
+
 async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
     let mirror = state.syncer.mirror().snapshot().await;
     let session = state.upstream.session().status().await;
@@ -136,6 +189,9 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
                 "simulator": state.cfg.shipping_simulator(),
                 "read_enabled": state.cfg.shipping_customer_list_read_enabled(),
                 "write_enabled": state.cfg.shipping_write_available(),
+                "observation_enabled": state.cfg.shipping_observation_enabled,
+                "trusted_creation_enabled": false,
+                "approval_submission_enabled": false,
             }
         }
     }))
@@ -534,6 +590,49 @@ async fn customer_shipping_addresses(
         "customer_id": reply.customer_id,
         "addresses": reply.addresses,
     })))
+}
+
+/// 独立核对 OpenAPI 详情，无 Web 会话、修改锁或日志核销。
+async fn shipping_observation(
+    State(state): State<Arc<AppState>>,
+    Path(ord): Path<String>,
+    headers: HeaderMap,
+    payload: Result<Json<shipping::observation::Request>, JsonRejection>,
+) -> ApiResult<Json<Value>> {
+    if !state.cfg.shipping_observation_enabled {
+        return Err(ApiError::config("未启用 OpenAPI 收货地址只读核对"));
+    }
+    let ord = path_positive_id("ord", &ord)?;
+    let Json(request) = payload.map_err(|_| ApiError::bad("核对请求格式无效"))?;
+    request.validate()?;
+    let token = headers
+        .get("zbapi-token")
+        .map(|v| {
+            v.to_str()
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| ApiError::bad("调用方身份无效"))
+        })
+        .transpose()?;
+    gateway_identity_precheck(&state.cfg, false, token.as_deref(), None)?;
+    let result = state
+        .upstream
+        .openapi(
+            Method::POST,
+            "/webapi/v3/sales/contract/detail",
+            Some(Bytes::from(json!({"ord":ord}).to_string())),
+            None,
+            token,
+        )
+        .await
+        .map_err(|_| ApiError::upstream("读取 OpenAPI 合同详情失败"))?;
+    if result.status != 200 {
+        return Err(ApiError::upstream("OpenAPI 详情 HTTP 状态异常"));
+    }
+    let observation = shipping::observation::parse(&result.body, ord, &request)
+        .map_err(|_| ApiError::upstream("无法确认合同编号、地址或详情结构"))?;
+    Ok(Json(observation))
 }
 
 /// 合同当前收货地址：GET /v1/contracts/{ord}/shipping-address
@@ -1863,6 +1962,27 @@ mod tests {
         assert_eq!(
             health["features"]["shipping_addresses"]["write_enabled"],
             false
+        );
+        for capability in [
+            "observation_enabled",
+            "trusted_creation_enabled",
+            "approval_submission_enabled",
+        ] {
+            assert_eq!(health["features"]["shipping_addresses"][capability], false);
+        }
+        let response = client
+            .post(format!("{gateway}/v1/contracts/48/shipping-observation"))
+            .json(&json!({"expected_number":"SAMPLE-A"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["error"]["code"],
+            "config_error"
         );
         // 即使两个环境开关都打开，真实模式列表/合同读取都在访问上游前 500 config_error，
         // 不能凭未验证的 company 参数返回归属不确定的地址。

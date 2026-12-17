@@ -486,7 +486,33 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
 注意：写入者审计是 `ZB_SAVE_USER` 这个 UI 账号，不是调用方的 OpenAPI 身份；主系统应在
 合同新增并回查成功后再调用本接口，失败时保留告警、提示人工在智邦合同详情补填。
 
-### 客户收货地址与合同收货地址（离线验证版，真实合同读取/写入禁用）
+### GET /v1/contracts/capabilities
+
+要求配置并提交 Bearer，未授权 401。返回 `Cache-Control: no-store` 的直接 JSON 对象，`schema=contract-capabilities/v1`，进程启动实例 UUID、字符串 revision `1`、动态有效期 300 秒。仅显式隔离构建的模拟器声明 `environment=simulator`、`issuer=shipping-loopback`、`tenant=loopback`、`proof_ref=loopback/receipt/v1`、`create.mode=receipt_ord`。受控启动器首行提供 bridge、token、instance，须核实同源、实例及上述各项。正式 `create.mode=none`。两种环境的 detail、shipping 的 `write_guard` 均为 `none`。建单前重验，失效、漂移、缺证即停止。只认本次同步原生回执，不重发、不按号补认。`approval/v1` 只允许无需审批且 CurSp 为空串的普通单继续。
+
+### POST /v1/contracts/{ord}/shipping-observation
+
+独立 OpenAPI 只读核对。`ZB_SHIPPING_OBSERVATION_ENABLED=1` 单独启用，默认关闭时返回 `500 config_error`。继承网关 Bearer 鉴权，使用调用方 `ZBAPI-Token` 或配置的网关 OpenAPI 身份。仅请求 `POST /webapi/v3/sales/contract/detail`，请求体只含整数 `ord`，不使用 Web 修改会话或缓存，不创建、审批、补写或核销待对账记录。
+
+```json
+{"expected_number":"SAMPLE-A"}
+```
+
+必须提供精确合同编号。复查可附带首次响应的 `expected_non_address_digest`（值取 `non_address_digest`）。不接受审批人、地址或其他未声明参数。HTTP 200 的 `ok` 只表示读取及解析完成。调用方按以下字段判断结果。
+
+| 字段 | 含义 |
+| --- | --- |
+| `requested_ord`、`number` | 请求主键及与详情 `Htid` 完全匹配的编号 |
+| `reported_ord`、`reported_customer_id` | 仅取详情显式整数 `ord`、`CompanyId`，缺失为 `null`。不以请求值、客户名或移动列表显示值回填 |
+| `ownership_verified`、`write_allowed` | 恒为 `false`，此接口不能证明本次创建归属，不能授权写入 |
+| `shipping_address` | `[]` 返回 `null`。唯一非空对象行返回字符串 `source_key/area_key/recipient/mobile/phone/address/postal_code/delivery_remark`，保留原值及前导零。来源行键不是 PUT 的 `sa_` 标识 |
+| `approval_status`、`current_approver` | `SpStatus` 和 `CurSp`。待审批必须有审批人，客户端停止后续写入，不自动审批 |
+| `non_address_digest`、`non_address_matches` | `bill1_` 加 SHA-256 的无填充 URL 安全 Base64。比较请求 `ord` 和去掉 `addresslist` 的完整 `Data` JSON，覆盖审批、表头、全部明细、类型、缺键及行顺序。无基线返回 `null`，差异返回 `false` 并要求停止；相同只证明可见内容一致，不能排除两次都缺少字段 |
+| `field_types` | `FkDays` 与 `day_aliases`，`lines` 按原行序返回 `logistics_company` 和 `fields`。每行检查 `sysIcusIInheritIdIidI` 加 `4023/4091/4093/4103/4955/4962`。`exact` 区分 `missing/null/empty_string/blank_string/string_zero/integer_zero/string/number/boolean/object/array`。`other_suffix_keys` 仅列同后缀候选及类型，不等同原字段。物流仅从原键字符串取值 |
+
+编号不符、缺失地址数组、多行、主键异常、地址字段缺少或类型异常、上游拒绝均返回 `502 upstream_error`。调用方必须核对每行物流、地址主键、五项和备注。必核字段缺失或存在歧义时应停止并取得可信等效来源。五项匹配不能覆盖其他差异。
+
+### 客户收货地址与合同收货地址（Web 路径仅离线验证）
 
 这组接口把客户多收货地址列表与合同收货地址设置收敛为显式契约。**当前已完成离线模拟器与本地假上游
 验证，以及对真实页面的只读抽查**；列表回调与真实合同读取/写入仍有明确未验边界，详见
@@ -503,6 +529,7 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
 | `ZB_SHIPPING_ADDRESSES_ENABLED` | 关 | 仅测试专用离线模拟器有效；真实进程硬禁用（客户列表响应无客户列，`company` 归属过滤与多页结构未验；合同页 `lockwatch` 未验） |
 | `ZB_SHIPPING_ADDRESS_WRITE_ENABLED` | 关 | 仅测试专用离线模拟器有效；真实进程因未验证可靠锁/条件更新、且真实页快照列 `cansave` 不足而硬拒绝 |
 
+- `features.shipping_addresses.observation_enabled` 表示独立核对开关。`trusted_creation_enabled` 和 `approval_submission_enabled` 目前均为 `false`。下游在建单前核对能力，缺失或为假时不得自动新增并接续设址。原始转发接口不会代调用方执行该预检。
 - `GET /healthz` 的 `features.shipping_addresses.{contract_version,simulator,read_enabled,write_enabled}`
   表示能力状态；默认与真实进程 `read_enabled/write_enabled` 两项**恒为 `false`**，三条收货地址路径
   在访问上游前返回 `500 config_error`：不会返回归属未确认的客户地址，不会打开可能锁单的
