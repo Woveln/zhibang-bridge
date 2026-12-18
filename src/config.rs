@@ -276,7 +276,6 @@ impl Config {
             && self.shipping_contract_read_enabled()
             && self.shipping_customer_list_read_enabled()
             && self.shipping_write_enabled
-            && self.shipping_simulator
     }
 
     pub fn manual_shipping_available(&self) -> bool {
@@ -469,25 +468,34 @@ mod tests {
     #[test]
     fn shipping_contract_requires_global_token_and_save_identity() {
         let mut cfg = Config::for_test("http://example.test");
+        assert!(!cfg.shipping_simulator());
         cfg.shipping_addresses_enabled = true;
         cfg.shipping_write_enabled = true;
+        // Formal mode requires a global caller token for the customer list.
         assert!(!cfg.shipping_customer_list_read_enabled());
+        assert!(!cfg.shipping_write_available());
         cfg.access_token = Some("test-token".into());
         assert!(cfg.shipping_customer_list_read_enabled());
+        // The contract read gate also requires its dedicated switch and save identity.
         assert!(!cfg.shipping_contract_read_enabled());
         assert!(!cfg.shipping_write_available());
 
         cfg.shipping_contract_enabled = true;
         assert!(!cfg.shipping_contract_read_enabled());
+        assert!(!cfg.shipping_write_available());
         cfg.save_user = Some("test".into());
         cfg.save_password = Some("test".into());
         assert!(cfg.shipping_contract_read_enabled());
-        assert!(!cfg.shipping_write_available());
+        assert!(cfg.shipping_write_available());
 
+        // Simulator mode takes its dedicated isolated branch, while formal mode
+        // remains disabled unless all of the above production gates are present.
         cfg.enable_shipping_simulator();
+        assert!(cfg.shipping_simulator());
         assert!(cfg.shipping_customer_list_read_enabled());
         assert!(cfg.shipping_contract_read_enabled());
         assert!(cfg.shipping_write_available());
+        assert!(!cfg.manual_shipping_available());
     }
 
     #[test]
