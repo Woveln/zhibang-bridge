@@ -2068,9 +2068,16 @@ mod tests {
         assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
 
         // 成功 PUT：回读确认后返回数字 ord/customer_id 与非空快照。
+        let contract_response = client
+            .get(format!("{gateway}/v1/contracts/48/shipping-address"))
+            .send()
+            .await
+            .unwrap();
+        let contract_body: Value = contract_response.json().await.unwrap();
+        let contract_version = contract_body["contract_version"].as_str().unwrap();
         let response = client
             .put(format!("{gateway}/v1/contracts/48/shipping-address"))
-            .json(&serde_json::json!({"customer_id": 7, "address_id": address_id, "expected_address_version": version,"expected_contract_version":"TS1"}))
+            .json(&serde_json::json!({"customer_id": 7, "address_id": address_id, "expected_address_version": version,"expected_contract_version":contract_version}))
             .send()
             .await
             .unwrap();

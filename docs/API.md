@@ -680,6 +680,7 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
   没有收货信息时 `shipping_address` 为 `null`；存在无法识别/多行内容时返回 `502 upstream_error`，
   不把未知结构当 `null` 或空值。
 - 快照不含 `address_id`/`address_version`；不猜未持久化的 ID。
+- `contract_version` 是剔除动态 `savetimestamp` 与地址网格行后的合同稳定字段摘要，供 GET→PUT 跨请求校验；写入时仍使用本次 Modify 页返回的 `savetimestamp`。
 - 合同不存在返回 404。配置缺失返回 500 config_error。ContractDetails.ashx 可能加锁，需在授权窗口确认释放行为。
 
 #### PUT /v1/contracts/{ord}/shipping-address/manual

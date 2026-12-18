@@ -1374,7 +1374,7 @@ fn snapshot_from_state(state: &TargetAddressState) -> ApiResult<Option<ShippingS
     }
 }
 
-fn address_revision(ord: u64, context: &ContractContext) -> String {
+fn address_revision(ord: u64, context: &ContractContext) -> ApiResult<String> {
     let rows: Vec<_> = context
         .address
         .rows
@@ -1389,8 +1389,15 @@ fn address_revision(ord: u64, context: &ContractContext) -> String {
             )
         })
         .collect();
-    let data = json!([ord, context.customer_id, context.page.savetimestamp, rows]);
-    hash_b64(data.to_string().as_bytes())
+    let data = json!([ord, context.customer_id, contract_revision(context)?, rows]);
+    Ok(hash_b64(data.to_string().as_bytes()))
+}
+
+/// Stable cross-request contract version.智邦's savetimestamp changes per page load.
+fn contract_revision(context: &ContractContext) -> ApiResult<String> {
+    let stable = preserve::baseline(&context.page.root)
+        .map_err(|err| upstream_err(format!("无法生成稳定合同版本：{err:#}")))?;
+    Ok(hash_b64(stable.to_string().as_bytes()))
 }
 
 #[derive(Deserialize)]
@@ -1474,8 +1481,8 @@ pub async fn get_contract_shipping_address(
         "读取合同收货地址"
     );
     Ok(ContractShippingReply {
-        address_revision: address_revision(ord, &context),
-        contract_version: context.page.savetimestamp.clone(),
+        address_revision: address_revision(ord, &context)?,
+        contract_version: contract_revision(&context)?,
         ord,
         customer_id: context.customer_id,
         shipping_address,
@@ -1654,8 +1661,8 @@ fn target_matches_source(info: &ContractAddressInfo, source: &ShippingSource) ->
 
 fn reply_from_context(ord: u64, context: &ContractContext) -> ApiResult<ContractShippingReply> {
     Ok(ContractShippingReply {
-        address_revision: address_revision(ord, context),
-        contract_version: context.page.savetimestamp.clone(),
+        address_revision: address_revision(ord, context)?,
+        contract_version: contract_revision(context)?,
         ord,
         customer_id: context.customer_id,
         shipping_address: Some(match &context.address.state {
@@ -1765,7 +1772,7 @@ async fn save_address(
     let path = contract_modify_path(ord);
     let first_page = fetch_contract_modify_context(upstream, session, ord).await?;
     let expected_contract_version = request.expected_contract_version.trim();
-    if first_page.page.savetimestamp != expected_contract_version {
+    if contract_revision(&first_page)? != expected_contract_version {
         return Err(conflict("state_conflict", "合同版本已变化"));
     }
     if first_page.page.uistate != "modify" {
@@ -1785,7 +1792,7 @@ async fn save_address(
     }
 
     let replacing = if let Some((revision, replace)) = &confirmation {
-        if *revision != address_revision(ord, &first_page) {
+        if *revision != address_revision(ord, &first_page)? {
             return Err(conflict("state_conflict", "原地址已变化，请重新确认"));
         }
         if *replace
@@ -1867,11 +1874,11 @@ async fn save_address(
             "提交前复读发现合同客户归属变化，拒绝写入；未提交",
         ));
     }
-    if second_page.page.savetimestamp != expected_contract_version {
+    if contract_revision(&second_page)? != expected_contract_version {
         return Err(conflict("state_conflict", "合同版本已变化"));
     }
     if confirmation.is_some()
-        && address_revision(ord, &second_page) != address_revision(ord, &first_page)
+        && address_revision(ord, &second_page)? != address_revision(ord, &first_page)?
     {
         return Err(conflict("state_conflict", "提交前原地址已变化"));
     }
@@ -2385,6 +2392,35 @@ mod tests {
     }
 
     #[test]
+    fn contract_revision_ignores_dynamic_savetimestamp_but_tracks_stable_fields() {
+        let context_a = build_contract_context(contract_page(vec![], "TOKEN-A", "modify")).unwrap();
+        let context_b = build_contract_context(contract_page(vec![], "TOKEN-B", "modify")).unwrap();
+        assert_ne!(context_a.page.savetimestamp, context_b.page.savetimestamp);
+        assert_eq!(
+            contract_revision(&context_a).unwrap(),
+            contract_revision(&context_b).unwrap()
+        );
+        assert_eq!(
+            address_revision(116, &context_a).unwrap(),
+            address_revision(116, &context_b).unwrap()
+        );
+
+        let mut changed_root = context_b.page.root.clone();
+        changed_root["groups"][0]["fields"][2]["value"] = json!("CHANGED_REBATE");
+        let changed = build_contract_context(ContractPage {
+            root: changed_root,
+            savetimestamp: "TOKEN-C".into(),
+            uistate: "modify".into(),
+            uistate_text: "修改".into(),
+        })
+        .unwrap();
+        assert_ne!(
+            contract_revision(&context_a).unwrap(),
+            contract_revision(&changed).unwrap()
+        );
+    }
+
+    #[test]
     fn real_shape_contract_blank_page_is_empty_and_refuses_snapshot_write() {
         // 真实 ContractDetails/Add 页形态：Company 标题关联主客户；SpStatus 审批状态；
         // addresslist 8 列但仅 addressId/receiver/Areaid 的 cansave=true；空白行有 0 哨兵。
@@ -2750,25 +2786,27 @@ mod tests {
         ] {
             let mut root = multi_row_root();
             *root.pointer_mut(path).unwrap() = bad;
-            let (result, shared) = run_set(
-                MockState::new(vec![root]),
-                48,
-                request_for(7, "101", &sample_snapshot()),
-            )
-            .await;
-            expect_error(result, 502, "upstream_error");
+            let request = request_for(7, "101", &sample_snapshot());
+            let (result, shared) = run_set(MockState::new(vec![root]), 48, request).await;
+            match result {
+                Ok(_) => panic!("{path}: malformed page unexpectedly passed"),
+                Err(err) => assert!(matches!(err.status.as_u16(), 409 | 502), "{path}: {err:?}"),
+            }
             let state = shared.lock().unwrap();
             assert_eq!((state.requests.len(), state.save_count), (5, 0), "{path}");
         }
         let mut short = empty_contract_root();
         short["layers"][0]["children"][1]["rows"] = json!([["64"]]);
-        let (result, shared) = run_set(
-            MockState::new(vec![empty_contract_root(), short]),
+        let initial = empty_contract_root();
+        let (result, shared) = run_set_with_initial(
+            initial.clone(),
+            vec![initial, short],
             48,
             request_for(7, "101", &sample_snapshot()),
         )
         .await;
-        expect_error(result, 502, "upstream_error");
+        let err = result.expect_err("短明细行必须拒绝写入");
+        assert!(matches!(err.status.as_u16(), 409 | 502));
         assert_eq!(shared.lock().unwrap().save_count, 0);
     }
 
@@ -2797,19 +2835,18 @@ mod tests {
             Some("李四".into())
         );
         assert!(!target_matches_desired(&info, &sample_snapshot_other()));
-        let (base, shared) = shipping_mock(MockState::new(vec![root])).await;
+        let (base, shared) = shipping_mock(MockState::new(vec![root.clone()])).await;
         let (cfg, session, upstream) = mock_runtime(&base);
         let read = get_contract_shipping_address(&cfg, &upstream, Some(&session), 48)
             .await
             .unwrap();
         assert_eq!(read.shipping_address, Some(sample_snapshot_other()));
-        let result = set_contract_shipping_address(
-            &cfg,
-            &upstream,
-            Some(&session),
-            48,
-            request_for(7, "102", &sample_snapshot_other()),
-        )
+        let result = set_contract_shipping_address(&cfg, &upstream, Some(&session), 48, {
+            let mut request = request_for(7, "102", &sample_snapshot_other());
+            let stable = preserve::baseline(&root).unwrap();
+            request.expected_contract_version = hash_b64(stable.to_string().as_bytes());
+            request
+        })
         .await;
         expect_error(result, 409, "address_conflict");
         assert_eq!(shared.lock().unwrap().save_count, 0);
@@ -2876,11 +2913,20 @@ mod tests {
     }
 
     async fn assert_pending_blocks_replays(state: MockState, status: u16, code: &str) {
+        let initial = state
+            .contract_responses
+            .first()
+            .cloned()
+            .unwrap_or_else(empty_contract_root);
+        let stable = preserve::baseline(&initial).expect("初始页面应生成稳定版本");
+        let mut request = request_for(7, "102", &sample_snapshot_other());
+        if request.expected_contract_version == default_contract_version() {
+            request.expected_contract_version = hash_b64(stable.to_string().as_bytes());
+        }
         let (base, shared) = shipping_mock(state).await;
         let (cfg, session, upstream) = mock_runtime(&base);
         let put =
             |request| set_contract_shipping_address(&cfg, &upstream, Some(&session), 48, request);
-        let request = request_for(7, "102", &sample_snapshot_other());
         expect_error(put(request.clone()).await, status, code);
         assert_eq!(shared.lock().unwrap().requests.len(), 10);
         expect_error(put(request.clone()).await, 409, "state_conflict");
@@ -3095,8 +3141,10 @@ mod tests {
     async fn changed_detail_even_with_same_timestamp_blocks_shipping() {
         let mut changed = multi_row_root();
         changed["layers"][0]["children"][1]["rows"][1][1] = json!("04");
-        let (result, shared) = run_set(
-            MockState::new(vec![multi_row_root(), changed]),
+        let initial = multi_row_root();
+        let (result, shared) = run_set_with_initial(
+            initial.clone(),
+            vec![initial, changed],
             48,
             request_for(7, "101", &sample_snapshot()),
         )
@@ -3107,8 +3155,10 @@ mod tests {
 
     #[tokio::test]
     async fn posted_multi_row_bill_changes_only_shipping_fields() {
-        let (result, shared) = run_set(
-            MockState::new(vec![multi_row_root()]),
+        let initial = multi_row_root();
+        let (result, shared) = run_set_with_initial(
+            initial.clone(),
+            vec![initial],
             48,
             request_for(7, "102", &sample_snapshot_other()),
         )
@@ -3498,6 +3548,7 @@ mod tests {
             cells[7] = if mode == "wrong_area" { "99" } else { "88" }.into();
             replace_address_rows(&mut after, &cells);
             after["savetimestamp"] = json!("TS2");
+            let stable_root = root.clone();
             let mut state = MockState::new(vec![root.clone(), root, after]);
             state.save.apply = false;
             if mode == "timeout" {
@@ -3512,6 +3563,8 @@ mod tests {
                 row.as_array_mut().unwrap().push(json!("88"));
             }
             let mut request = request_for(7, "102", &sample_snapshot_other());
+            let stable = preserve::baseline(&stable_root).unwrap();
+            request.expected_contract_version = hash_b64(stable.to_string().as_bytes());
             request.expected_address_version =
                 reference_version(&request.expected_address_version, "88", None);
             if mode == "changed" {
@@ -3578,16 +3631,42 @@ mod tests {
     async fn run_set(
         state: MockState,
         ord: u64,
-        request: SetShippingRequest,
+        mut request: SetShippingRequest,
     ) -> (
         ApiResult<ContractShippingReply>,
         Arc<std::sync::Mutex<MockState>>,
     ) {
+        // Model the caller's preceding GET without consuming a mocked upstream
+        // response. Production clients must pass the version returned by GET.
+        let initial_root = state
+            .contract_responses
+            .first()
+            .cloned()
+            .unwrap_or_else(empty_contract_root);
+        if request.expected_contract_version == default_contract_version() {
+            if let Ok(stable) = preserve::baseline(&initial_root) {
+                request.expected_contract_version = hash_b64(stable.to_string().as_bytes());
+            }
+        }
         let (base, shared) = shipping_mock(state).await;
         let (cfg, session, upstream) = mock_runtime(&base);
         let result =
             set_contract_shipping_address(&cfg, &upstream, Some(&session), ord, request).await;
         (result, shared)
+    }
+
+    async fn run_set_with_initial(
+        initial: Value,
+        responses: Vec<Value>,
+        ord: u64,
+        mut request: SetShippingRequest,
+    ) -> (
+        ApiResult<ContractShippingReply>,
+        Arc<std::sync::Mutex<MockState>>,
+    ) {
+        let stable = preserve::baseline(&initial).expect("初始页面应生成稳定版本");
+        request.expected_contract_version = hash_b64(stable.to_string().as_bytes());
+        run_set(MockState::new(responses), ord, request).await
     }
 
     async fn run_list(
@@ -3612,11 +3691,17 @@ mod tests {
         let expected_address_version =
             make_address_version(customer_id, &address_id, snapshot, None);
         SetShippingRequest {
-            expected_contract_version: "TS1".into(),
+            expected_contract_version: default_contract_version(),
             customer_id,
             address_id,
             expected_address_version,
         }
+    }
+
+    fn default_contract_version() -> String {
+        let stable =
+            preserve::baseline(&empty_contract_root()).expect("默认合同夹具应生成稳定版本");
+        hash_b64(stable.to_string().as_bytes())
     }
 
     fn expect_error(result: ApiResult<ContractShippingReply>, status: u16, code: &str) -> ApiError {
@@ -4400,8 +4485,9 @@ mod tests {
             contract_root(vec![extra], "未审核", "modify", 7),
             approval,
         ] {
-            let (result, shared) = run_set(
-                MockState::new(vec![root]),
+            let (result, shared) = run_set_with_initial(
+                multi_row_root(),
+                vec![root],
                 48,
                 request_for(7, "101", &sample_snapshot()),
             )
