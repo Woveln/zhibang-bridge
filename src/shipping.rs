@@ -1854,9 +1854,10 @@ async fn save_address(
         return Err(invalid("来源收货地址为空，拒绝写入"));
     }
     if formal && (source.area_id.is_none() || desired.recipient.is_none()) {
-        return Err(conflict(
-            "state_conflict",
+        return Err(logged_state_conflict(
             "正式地址来源缺少唯一地区主键或收件人姓名，不能生成可核验的合同地址引用",
+            "pre_submit_source_address",
+            "source_address",
         ));
     }
 
@@ -1872,13 +1873,15 @@ async fn save_address(
         ));
     }
     if first_page.page.uistate != "modify" {
-        return Err(conflict(
+        let error = conflict(
             "state_conflict",
             format!(
                 "合同页不是可编辑状态（uistate={}），拒绝写入",
                 first_page.page.uistate
             ),
-        ));
+        );
+        log_state_conflict(&error, "pre_submit_contract_state", "contract_state");
+        return Err(error);
     }
     if first_page.customer_id != customer_id {
         return Err(conflict(
@@ -1944,9 +1947,10 @@ async fn save_address(
         TargetAddressState::Empty => {}
     }
     if first_page.address.rows.len() > 1 {
-        return Err(conflict(
-            "state_conflict",
+        return Err(logged_state_conflict(
             "合同收货地址表有多行空白行，无法安全定位写入行；未提交写入",
+            "pre_submit_address_rows",
+            "address_rows",
         ));
     }
     writable_address_columns(&first_page.address.columns, formal)?;
@@ -1961,9 +1965,10 @@ async fn save_address(
     // 3. 提交前再次读取，捕获读后人工修改/并发变化（仍不能替代上游锁/条件更新）。
     let second_page = fetch_contract_modify_context(upstream, session, ord).await?;
     if second_page.page.uistate != "modify" {
-        return Err(conflict(
-            "state_conflict",
+        return Err(logged_state_conflict(
             "提交前复读发现合同已不可编辑，拒绝写入；未提交",
+            "reconcile_contract_state",
+            "contract_state",
         ));
     }
     if second_page.customer_id != customer_id {
@@ -1982,7 +1987,11 @@ async fn save_address(
     if confirmation.is_some()
         && address_revision(ord, &second_page)? != address_revision(ord, &first_page)?
     {
-        return Err(conflict("state_conflict", "提交前原地址已变化"));
+        return Err(logged_state_conflict(
+            "提交前原地址已变化",
+            "reconcile_address_revision",
+            "address_revision",
+        ));
     }
     let second_matches = if formal {
         target_matches_source(&second_page.address, &source)
@@ -1991,7 +2000,11 @@ async fn save_address(
     };
     if second_matches {
         if !write_snapshot_unchanged(&first_page.page.root, &second_page.page.root) {
-            return Err(conflict("state_conflict", "复读发现非地址内容变化，未提交"));
+            return Err(logged_state_conflict(
+                "复读发现非地址内容变化，未提交",
+                "reconcile_contract_snapshot",
+                "contract_snapshot",
+            ));
         }
         return reply_from_context(ord, &second_page);
     }
@@ -2014,9 +2027,10 @@ async fn save_address(
         TargetAddressState::Empty => {}
     }
     if second_page.address.rows.len() != first_page.address.rows.len() {
-        return Err(conflict(
-            "state_conflict",
+        return Err(logged_state_conflict(
             "读后合同发生其他变更（时间戳或表格行数变化），拒绝整单覆盖；未提交",
+            "reconcile_address_rows",
+            "address_rows",
         ));
     }
     writable_address_columns(&second_page.address.columns, formal)?;
@@ -2038,7 +2052,11 @@ async fn save_address(
     if !forms_equal_ignoring_save_token(&form, &initial_form)
         || !write_snapshot_unchanged(&first_page.page.root, &second_page.page.root)
     {
-        return Err(conflict("state_conflict", "合同表单在复读期间变化，未提交"));
+        return Err(logged_state_conflict(
+            "合同表单在复读期间变化，未提交",
+            "reconcile_form_snapshot",
+            "contract_form",
+        ));
     }
 
     // 提交前确认会话可用（登录失败属于提交前错误）。
