@@ -21,7 +21,9 @@ class ManualRuntime(DefaultRuntime):
 
 original_save = lb.LoopbackHandler._handle_contract_save
 columns = ['addressId', 'receiver', 'Areaid']
-
+# 真实浏览器形态（2026-12-18 实测）：正式提交的 receiver 单元格是空串
+# （linkbox 隐藏 input fieldvalue），收件人显示名不进入表单，服务端按
+# addressId 派生快照。
 
 def save(handler, body):
     form = parse_qs(body.decode(), keep_blank_values=True)
@@ -39,7 +41,7 @@ def save(handler, body):
         assert field('b_f_sv_remark') == contract['remark']
         assert lb.parse_form_table(field('b_f_sv_contractlist'))[1] == contract['contract_rows']
         source, = [row for row in state.addresses[contract['customer_id']]
-                   if rows == [[row[0], row[1], row[-1]]]]
+                   if rows == [[row[0], '', row[-1]]]]
         state.counters['contract_save'] += 1
         state.save_counts[ident] = state.save_count_for(ident) + 1
         contract['address_rows'] = [list(source)]

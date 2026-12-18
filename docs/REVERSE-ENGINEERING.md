@@ -428,6 +428,82 @@ v2.0.15 人工设址 PUT 在任何保存 POST 之前即返回 502（`整单表�
   回归测试见 `contract_form_retains_named_groups_and_their_children`（PR #27）与
   `contract_form_named_groups_keep_strict_rejections_beyond_parent_values`（严格拒绝边界）。
 
+**2026-12-18 Modify 页叶控件缺 value 与浏览器取值规则（第二轮 502 根因，Ord=132 只读）**：
+PR #27/#28 合入后，人工设址 PUT 仍会在任何保存 POST 之前返回 502
+（`整单表单无法无损保留：字段值无法无损还原`）。对 Modify 页 `PageInitParams` 的只读观察
+（未再次写入、未触发保存）确认表头叶控件存在缺 `value` 的形态，并在真实 Modify DOM 直接
+只读运行 `Bill.getBillData` 核对取值规则：
+
+- 普通输入控件（`textbox`/`hiddenbox`/`intbox`/`editorbox`）缺 `value`：DOM 控件 `value=""`，
+  按空串提交；`defvalue` 是布局默认值，**不能**代替 `value` 参与提交。
+- `textlabel`：提交的是渲染后的 `label.innerHTML`，其**初始化来源是 `defvalue`**；实测
+  `slectBzHl` 的 PageInitParams `value` 与实际提交值不同，`value` 不参与 textlabel 提交。
+  仅非空 `defvalue` 有实测依据。
+- `nullspace` 是布局占位（dbname 常以 `@` 开头，如 `@field_i__1`），`button` 是页面按钮
+  控件；两者均不出现在 `Bill.getBillData`，重建时跳过不提交。
+- 网关实现见 `src/shipping/preserve.rs::leaf_text`：四种输入控件缺 value 按 `""` 重建；
+  textlabel 仅取非空 `defvalue`（即 innerHTML 的初始化来源；缺/null/空串 `defvalue` 无法
+  从 PageInitParams 确定渲染值，按 `reason=defvalue-absent/defvalue-null/defvalue-empty`
+  拒绝，不猜 `""` 也不用页面 value）；nullspace/button 跳过。显式 `value: null`、未知/缺失 uitype、对象/浮点值、
+  控制分隔符、畸形或带关联的 `__json` 包装仍全部在保存前拒绝；拒绝信息只携带
+  dbname/uitype/reason，不含字段值。回归测试见
+  `contract_form_rebuilds_browser_bill_values_for_modify_page_shape`（严格按可见模型语义的
+  合成夹具：slectBzHl 页面 value="0"、defvalue="0.5"、提交 "0.5"，无 PII）、
+  `contract_form_keeps_strict_rejections_for_unknown_value_shapes` 与
+  `shipping::preserve::browser_value_tests`。
+- 未验证边界（保持拒绝，不猜测）：textlabel 无非空 `defvalue`（含空串）时浏览器的实际
+  提交值（无法从 PageInitParams 确定 innerHTML）；`nullspace`/`button` 携带 value/children 的
+  形态（按分组/占位既有规则处理）；其他 uitype 缺 value 的行为（无观察证据，不跳过
+  不默认）。
+
+**2026-12-18 真实选址保存流程与 `b_f_sv_addresslist` 序列化（第三轮实测）**：用户在
+真实浏览器完成完整流程：Modify 页点收货地址字段右侧放大镜
+（`div.autocompleteico[fordbname="@addresslist_receiver_0_1"]`）打开 `sendaddresslist.ashx`
+选择页，点「点击选择此收货地址」回填收件人/手机/电话/详细地址后点「保存」。已抓到真实
+保存请求 `POST contract.ashx?view=Modify&ord=...`，整单表单确实带 `__uilayout`（布局
+JSON，含 `addresses` 组的 `addresslist`/`upDeliveryAddress` 与 `shipaddresses` 组的
+`ShipAddressList` 声明）；CDP 抓包 `postData` 截断在 4000 字符、全部被 `__uilayout`
+占用，`b_f_sv_addresslist` 的值未落入抓包，序列化形态由同页只读运行的 `Bill.getBillData`
+钉住：
+
+- `Bill.getBillData` 产出的 `addresslist` 字段（即提交的 `b_f_sv_addresslist`）在空白
+  地址行实测长度 35，恰等于 `addressId<01 03>receiver<01 03>Areaid<02 04>0<01 03><01 03>0`
+  ——**浏览器按 cansave 列序列化，只提交 addressId/receiver/Areaid 三列**；8 列表头本身
+  76 字符，任何包含 mobile/phone/AllAddress/zip/DeliveryRemark 的形态都远超 35，空白行
+  mobile 是空串而 Areaid 是 "0"，也排除其他三列组合。网关 `preserve::form` 的
+  `save_columns` 三列序列化与浏览器一致；**不得**按页面网格 8 列展开提交。
+- 选址后页面模型 `lvw_JsonData_addresslist` 仍是完整 8 列：`addressId` 是数字、
+  `receiver` 是对象（`fieldvalue` 为空、`links[0].title` 为收件人显示名、DOM 隐藏 input
+  value 为空而显示 input 是收件人）、mobile/phone/AllAddress 已回填、zip/DeliveryRemark
+  空串——8 列只是页面网格模型，不进入提交序列化。未保存的选址行 Areaid 保持 "0"，
+  不是地区引用；保存重开后（服务端按 addressId 派生）Areaid 是真实数字地区键。
+- `Bill.getBillDataItem` 的 `listview` 分支走 `Bill.SV.addListViewFieldData`；表头
+  linkbox（如 `company`）提交隐藏 input 的 fieldvalue（实测 4 字符客户主键，非显示名）。
+- **第四轮实测（同日，选址保存并重开后只读运行 `Bill.getBillData`）**：`addresslist`
+  第一行三值为数字 `addressId`、**空串 `receiver`**、真实数字 `Areaid`——receiver 提交的
+  是 linkbox 隐藏 input 的 fieldvalue（选址后为空），收件人显示名只存在于
+  `links[0].title` 与显示 input，不进入表单；服务端按 addressId 派生收件人并回填
+  links。**网关修复**：`preserve::form` 正式分支此前把 receiver 写成来源收件人姓名，
+  与真实浏览器不一致，已改为提交空串（`("receiver", "")`），保留目标 `addressId` 与
+  真实 `Areaid`；来源收件人姓名仍是前置必要条件（写后回读按地址引用确认需要它与
+  服务端派生快照相等），但不再进入提交序列化。
+- 保存成功后重新打开 Modify 页可见已持久化的完整地址行（收件人 linkbox 显示名、
+  手机/电话/详细地址），与 2026-12-17 结论一致：服务端按 addressId 派生完整快照，
+  提交的 receiver/Areaid 单元格值不决定持久化结果。
+- 保存前置校验：明细物流列 `sysIcusIInheritIdIidI4023` 为空时保存被「不允许为空」
+  弹窗拒绝，须先补齐才能保存。
+- `__uilayout` 是布局 JSON（分组/字段与 `ui` 布局标志），网关解析的 PageInitParams 不含
+  同构信息、没有可稳定复现的取值；且同端点的生产明细写入（`contracts.rs::build_save_form`）
+  不带 `__uilayout` 已多次成功，证明服务端不要求该字段。网关继续省略，不盲造。
+- 网关回归测试见 `real_shape_contract_form_serializes_three_cansave_columns_like_browser`
+  （钉住三列序列化、空串 receiver、真实 Areaid、整单控制参数、不带 `__uilayout`）与
+  `real_shape_selected_address_row_keeps_all_eight_page_columns`（选址后 8 列页面模型的
+  读取解析：数字主键、linkbox 收件人、未保存行 Areaid="0" 不是地区引用、保存重开后
+  真实地区键计入 area_key）；正式回环契约见 `tools/shipping-loopback/manual_address.py`
+  （三列 POST 的 receiver 为空串，服务端按 addressId 派生快照）。
+- 未验证边界：`__uilayout` 对服务端地址表处理的实际作用；receiver 提交非空值时
+  服务端的行为（已无必要：网关与浏览器一致提交空串）。
+
 限定客户的本地只读候选验证了 `MainList/keyfield=id` 与一次列表 POST，12 列、`id` 首列、单页两行。浏览器加载后的模型有 14 列，正整数 `id` 为第十列。解析按列名匹配，`AllAddress` 含地区和详细地址。网页重复加载及独立候选的主键和五字段均一致。隐藏 `IsTelDefault` 的空串不推断为布尔。未保存合同选址后 `addressId=id`，`receiver.links[0].title` 为显示名，`fieldvalue` 为空。正式旧网关无此路由。
 
 后续授权的专用零元单经 Web 选择地址、补齐明细必填物流说明，并在 `newApprovers_0` 选择本人后提交一次。候选由共享审批节点决定，个人审批权限不足以保证入选。网页详情通过 `receiver.links[0].title` 确认显示名，Bridge 转发 OpenAPI 详情中 `addresslist` 从空数组变一行，主键和五项、配送备注均与来源匹配，`SpStatus` 为待审批，`CurSp` 与指定人相符。账期、备注及五项计算字段亦有差异，前值类型未留存。详见 [脱敏差异表](SHIPPING-ADDRESSES.md)。Bridge 保存身份未执行此次提交。

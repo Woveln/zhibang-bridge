@@ -3201,6 +3201,222 @@ mod tests {
         assert!(err.message.contains("不可保存"), "{err:?}");
     }
 
+    /// 2026-12-18 真实浏览器证据（ego-browser，生产 Modify 页只读运行 Bill.getBillData
+    /// 核对，未写入）：浏览器提交的 `b_f_sv_addresslist` 按 cansave 列序列化，空白行
+    /// 实测长度 35，恰等于 `addressId<FS>receiver<FS>Areaid<RS>0<FS><FS>0`——8 列表头
+    /// 本身 76 字符，任何包含 mobile/phone/AllAddress/zip/DeliveryRemark 的形态都
+    /// 远超 35；空白行 mobile 是空串而 Areaid 是 "0"，也排除了其他三列组合。选址后
+    /// 页面模型 `lvw_JsonData_addresslist` 仍是完整 8 列，但那只是页面网格模型，
+    /// 不进入提交序列化。第二轮实测（选址保存后重新打开）：Bill.getBillData 第一行
+    /// 三值为数字 addressId、空串 receiver、真实数字 Areaid——receiver 提交的是
+    /// linkbox 隐藏 input 的 fieldvalue（选址后为空），显示名只在 links[0].title，
+    /// 服务端按 addressId 派生收件人。本测试钉住网关与浏览器一致的 cansave 三列
+    /// 整表编码：addressId 引用、空串 receiver、真实 Areaid。
+    #[test]
+    fn real_shape_contract_form_serializes_three_cansave_columns_like_browser() {
+        let root = json!({
+            "uistate": "modify",
+            "uistatetext": "修改",
+            "savetimestamp": "TS-REAL",
+            "groups": [
+                {"fields": [
+                    {"dbname": "Company", "title": "关联主客户", "value": "5890"},
+                    {"dbname": "SpStatus", "title": "审批状态", "value": "无需审批"}
+                ]},
+                {"fields": [
+                    {"dbname": "addresslist", "uitype": "listview", "value": ""},
+                    {"dbname": "contractlist", "uitype": "listview", "value": ""}
+                ]}
+            ],
+            "layers": [{"children": [
+                {
+                    "id": "addresslist",
+                    "headers": [
+                        {"dbname": "addressId", "title": "addressId", "display": "hidden", "cansave": true},
+                        {"dbname": "receiver", "title": "收件人姓名", "display": "editable", "cansave": true, "uitype": "linkbox"},
+                        {"dbname": "mobile", "title": "收件人手机", "display": "editable"},
+                        {"dbname": "phone", "title": "收件人电话", "display": "editable"},
+                        {"dbname": "AllAddress", "title": "收件人地址", "display": "editable"},
+                        {"dbname": "zip", "title": "邮编", "display": "editable"},
+                        {"dbname": "DeliveryRemark", "title": "备注", "display": "editable"},
+                        {"dbname": "Areaid", "title": "Areaid", "display": "hidden", "cansave": true}
+                    ],
+                    "rows": [[
+                        0,
+                        "__json:{\"fieldvalue\":\"\",\"links\":[]}",
+                        "",
+                        "",
+                        " ",
+                        "",
+                        "",
+                        "0"
+                    ]]
+                },
+                {
+                    "id": "contractlist",
+                    "headers": [{"dbname": "id", "cansave": true}],
+                    "rows": [["64"]]
+                }
+            ]}]
+        });
+        let page = contracts::parse_contract_page(&synthetic_page(root)).unwrap();
+        let context = build_contract_context(page).unwrap();
+        // 真实页引用写入前置校验：仅 addressId/receiver/Areaid 可保存。
+        writable_address_columns(&context.address.columns, true).unwrap();
+        let source = ShippingSource {
+            raw_id: "102".into(),
+            snapshot: sample_snapshot_other(),
+            area_id: Some("88".into()),
+            remark: None,
+        };
+        let form = build_shipping_form(
+            &context.page,
+            &context.address,
+            &source.snapshot,
+            Some(&source),
+        )
+        .unwrap();
+        let field = |name: &str| {
+            form.iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.as_str())
+        };
+        // 整表序列化与浏览器一致：cansave 三列列头 + 引用行，字段分隔 01 03、
+        // 行分隔 02 04；快照列不进入提交序列化。receiver 单元格提交空串
+        // （真实浏览器隐藏 input fieldvalue 为空，显示名不提交）。
+        assert_eq!(
+            field("b_f_sv_addresslist"),
+            Some(concat!(
+                "addressId",
+                "\u{1}\u{3}",
+                "receiver",
+                "\u{1}\u{3}",
+                "Areaid",
+                "\u{2}\u{4}",
+                "102",
+                "\u{1}\u{3}",
+                "",
+                "\u{1}\u{3}",
+                "88"
+            ))
+        );
+        // 整单 POST 的控制参数齐备；真实请求的 __uilayout 没有可稳定复现的取值，
+        // 且同端点的生产明细写入已证明不带 __uilayout 也能保存，不盲造。
+        assert_eq!(field("b_f_sv_contractlist"), Some("id\u{2}\u{4}64"));
+        assert_eq!(field("__cmdtag"), Some("__cmd_change"));
+        assert_eq!(field("__tempbillord"), Some("0"));
+        assert_eq!(field("__billsavetimestamp"), Some("TS-REAL"));
+        assert_eq!(field("__msgid"), Some("SysBillSave"));
+        assert_eq!(field("__ajaxsign"), Some("1"));
+        assert!(!form.iter().any(|(key, _)| key == "__uilayout"));
+    }
+
+    /// 2026-12-18 选址后真实页面模型（实测 `lvw_JsonData_addresslist`）：网格仍是
+    /// 完整 8 列——addressId 是数字、receiver 是空 fieldvalue + title 链接的
+    /// linkbox、mobile/phone/AllAddress 已回填、zip/DeliveryRemark 空串；未保存的
+    /// 选址行 Areaid 保持 "0"，保存重开后（服务端按 addressId 派生）Areaid 是真实
+    /// 数字地区键。读取路径必须解析出完整五项快照并按主键识别引用；Areaid 的 "0"
+    /// 不是地区引用，不能当成已绑定地区，真实地区键才计入 area_key。
+    #[test]
+    fn real_shape_selected_address_row_keeps_all_eight_page_columns() {
+        let root = json!({
+            "uistate": "view",
+            "uistatetext": "查看",
+            "savetimestamp": "TS-REAL",
+            "groups": [
+                {"fields": [
+                    {"dbname": "Company", "title": "关联主客户", "value": "5890"}
+                ]},
+                {"fields": [
+                    {"dbname": "addresslist", "uitype": "listview", "value": ""},
+                    {"dbname": "contractlist", "uitype": "listview", "value": ""}
+                ]}
+            ],
+            "layers": [{"children": [
+                {
+                    "id": "addresslist",
+                    "headers": [
+                        {"dbname": "addressId", "title": "addressId", "display": "hidden", "cansave": true},
+                        {"dbname": "receiver", "title": "收件人姓名", "uitype": "linkbox", "cansave": true},
+                        {"dbname": "mobile", "title": "收件人手机"},
+                        {"dbname": "phone", "title": "收件人电话"},
+                        {"dbname": "AllAddress", "title": "收件人地址"},
+                        {"dbname": "zip", "title": "邮编"},
+                        {"dbname": "DeliveryRemark", "title": "备注"},
+                        {"dbname": "Areaid", "title": "Areaid", "display": "hidden", "cansave": true}
+                    ],
+                    "rows": [[
+                        1198,
+                        "__json:{\"fieldvalue\":\"\",\"links\":[{\"title\":\"李四\",\"url\":\"\"}]}",
+                        "13900000000",
+                        "010-0",
+                        "示例路 2 号",
+                        "",
+                        "",
+                        "0"
+                    ]]
+                },
+                {
+                    "id": "contractlist",
+                    "headers": [{"dbname": "id", "cansave": true}],
+                    "rows": [["64"]]
+                }
+            ]}]
+        });
+        let info = parse_contract_address_info(&root).unwrap();
+        assert_eq!(info.rows.len(), 1);
+        assert_eq!(info.rows[0].address_key.as_deref(), Some("1198"));
+        // Areaid 保持 "0"：选址回填不产生地区引用。
+        assert_eq!(info.rows[0].area_key, None);
+        assert_eq!(info.rows[0].remark, None);
+        // 实测选址行 zip 为空串：快照 postal_code 为 None，其余四项齐备。
+        assert_eq!(
+            info.rows[0].snapshot,
+            ShippingSnapshot {
+                recipient: Some("李四".into()),
+                mobile: Some("13900000000".into()),
+                phone: Some("010-0".into()),
+                address: Some("示例路 2 号".into()),
+                postal_code: None,
+            }
+        );
+        assert!(matches!(
+            &info.state,
+            TargetAddressState::Occupied {
+                unknown_extra: false,
+                ..
+            }
+        ));
+        // 收件人显示名取 linkbox links[0].title，fieldvalue 为空。
+        assert_eq!(
+            contract_recipient(&json!(
+                "__json:{\"fieldvalue\":\"\",\"links\":[{\"title\":\"李四\",\"url\":\"\"}]}"
+            ))
+            .unwrap(),
+            Some("李四".into())
+        );
+        // 保存重开后的持久化行（第二轮实测形态）：Areaid 是真实数字地区键，
+        // 读取时计入 area_key，回读可按地址引用（主键 + 地区键）确认。
+        let persisted = {
+            let mut root = root.clone();
+            root["layers"][0]["children"][0]["rows"][0][7] = json!("33010");
+            root
+        };
+        let info = parse_contract_address_info(&persisted).unwrap();
+        assert_eq!(info.rows[0].address_key.as_deref(), Some("1198"));
+        assert_eq!(info.rows[0].area_key.as_deref(), Some("33010"));
+        assert_eq!(
+            info.rows[0].snapshot,
+            ShippingSnapshot {
+                recipient: Some("李四".into()),
+                mobile: Some("13900000000".into()),
+                phone: Some("010-0".into()),
+                address: Some("示例路 2 号".into()),
+                postal_code: None,
+            }
+        );
+    }
+
     #[test]
     fn contract_address_state_treats_remark_and_partial_as_occupied_not_empty() {
         let empty = contract_page(vec![json!(["", "", "", "", "", ""])], "TS1", "modify");
@@ -3430,6 +3646,29 @@ mod tests {
             assert!(err.message.contains("整单表单无法无损保留"), "{err:?}");
         }
 
+        // 边界：子字段缺 value（未知/缺失 uitype）或显式 null 仍在保存前拒绝；
+        // 普通输入控件缺 value 的浏览器取值规则由
+        // contract_form_rebuilds_browser_bill_values_for_modify_page_shape 钉住。
+        // 拒绝信息不携带字段值（不含 sentinel）。
+        let mut missing_value = group.clone();
+        missing_value["children"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("value");
+        let err = build(&root_with(missing_value)).unwrap_err();
+        assert_eq!(err.code, "upstream_error");
+        assert!(err
+            .message
+            .contains("dbname=bz uitype=<missing> reason=absent"));
+        assert!(!err.message.contains("sentinel"));
+
+        let mut null_value = group.clone();
+        null_value["children"][0]["value"] = Value::Null;
+        let err = build(&root_with(null_value)).unwrap_err();
+        assert!(err
+            .message
+            .contains("dbname=bz uitype=<missing> reason=null"));
+
         // 严格拒绝：父值分组缺 dbname；子字段与表头字段重名。
         let mut no_name = group.clone();
         no_name["value"] = json!("父级值");
@@ -3441,6 +3680,123 @@ mod tests {
         duplicate["children"][0]["dbname"] = json!("rebate");
         let err = build(&root_with(duplicate)).unwrap_err();
         assert!(err.message.contains("整单表单无法无损保留"), "{err:?}");
+    }
+
+    #[test]
+    fn contract_form_rebuilds_browser_bill_values_for_modify_page_shape() {
+        // 生产 Modify 页（Ord=132，只读观察，已在真实 DOM 直接运行 Bill.getBillData
+        // 核对；合成夹具不含真实值，严格按可见模型语义建模）表头叶控件的浏览器
+        // 取值规则：普通 textbox/hiddenbox/intbox/editorbox 缺 value 提交 ""，
+        // defvalue 不代替 value；textlabel 提交渲染后的 label.innerHTML（由
+        // defvalue 初始化），实测 slectBzHl 的 PageInitParams value="0" 与实际
+        // 提交值不同、不参与提交；nullspace 布局占位不出现在提交里。
+        let mut root = contract_page(vec![json!(["", "", "", "", "", ""])], "TS1", "modify").root;
+        let fields = root["groups"][0]["fields"].as_array_mut().unwrap();
+        fields.insert(
+            0,
+            json!({
+                "dbname": "companydiv",
+                "children": [
+                    {"dbname": "bz", "uitype": "textbox", "defvalue": "0.00"},
+                    {"dbname": "xxdj", "uitype": "textbox", "value": "1"},
+                    {"dbname": "hiddenFlag", "uitype": "hiddenbox"},
+                    {"dbname": "intDays", "uitype": "intbox", "defvalue": "30"},
+                    {"dbname": "editorNote", "uitype": "editorbox"},
+                    {"dbname": "slectBzHl", "uitype": "textlabel", "value": "0", "defvalue": "0.5"},
+                    {"dbname": "areaLabel", "uitype": "textlabel", "defvalue": "display text"},
+                    {"dbname": "@field_i__1", "uitype": "nullspace"},
+                    {"dbname": "btnSave", "uitype": "button", "defvalue": "保存"}
+                ]
+            }),
+        );
+        let page = contract_page_with_root(root, "TS1", "modify");
+        let info = parse_contract_address_info(&page.root).unwrap();
+        let desired = ShippingSnapshot {
+            recipient: Some("收件人".into()),
+            mobile: None,
+            phone: None,
+            address: None,
+            postal_code: None,
+        };
+        let form = build_shipping_form(&page, &info, &desired, None).unwrap();
+        let field = |name: &str| {
+            form.iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.as_str())
+        };
+        // 缺 value 的普通输入控件按浏览器 DOM 空值提交 ""，defvalue 不代替 value。
+        assert_eq!(field("b_f_sv_bz"), Some(""));
+        assert_eq!(field("b_f_sv_hiddenFlag"), Some(""));
+        assert_eq!(field("b_f_sv_intDays"), Some(""));
+        assert_eq!(field("b_f_sv_editorNote"), Some(""));
+        assert_eq!(field("b_f_sv_xxdj"), Some("1"));
+        // textlabel 提交渲染后的 label.innerHTML（由 defvalue 初始化）；
+        // slectBzHl 的页面 value="0" 与实际提交值不同，不参与提交。
+        assert_eq!(field("b_f_sv_slectBzHl"), Some("0.5"));
+        assert_eq!(field("b_f_sv_areaLabel"), Some("display text"));
+        // nullspace 布局占位与 button 按钮控件不出现在表单。
+        assert!(!form.iter().any(|(key, _)| key.contains("field_i")));
+        assert!(!form.iter().any(|(key, _)| key == "b_f_sv_btnSave"));
+        // 既有字段照旧保留。
+        assert_eq!(field("b_f_sv_company"), Some("7"));
+        assert_eq!(field("b_f_sv_htid"), Some("HT-TEST-48"));
+        assert_eq!(field("b_f_sv_rebate"), Some("PRIVATE_REBATE_SENTINEL"));
+        assert!(form.iter().any(|(key, _)| key == "b_f_sv_addresslist"));
+        assert!(form.iter().any(|(key, _)| key == "b_f_sv_contractlist"));
+    }
+
+    #[test]
+    fn contract_form_keeps_strict_rejections_for_unknown_value_shapes() {
+        // 没有浏览器行为证据的取值形态仍拒绝：未知/缺失 uitype 缺 value、
+        // 显式 null、对象/浮点值、无法确定渲染值的 textlabel（无/空 defvalue，
+        // 不猜 "" 也不用页面 value）、控制符 defvalue。宁可 502 也不把猜测值
+        // 写进整单。
+        let root_with = |field: Value| {
+            let mut root =
+                contract_page(vec![json!(["", "", "", "", "", ""])], "TS1", "modify").root;
+            root["groups"][0]["fields"]
+                .as_array_mut()
+                .unwrap()
+                .insert(0, field);
+            contract_page_with_root(root, "TS1", "modify")
+        };
+        let desired = ShippingSnapshot {
+            recipient: Some("收件人".into()),
+            mobile: None,
+            phone: None,
+            address: None,
+            postal_code: None,
+        };
+        let build = |page: &ContractPage| {
+            let info = parse_contract_address_info(&page.root).unwrap();
+            build_shipping_form(page, &info, &desired, None)
+        };
+        for bad in [
+            json!({"dbname": "plain", "uitype": "selectbox"}),
+            json!({"dbname": "plain"}),
+            json!({"dbname": "plain", "uitype": "textbox", "value": null}),
+            json!({"dbname": "label", "uitype": "textlabel", "value": "kept"}),
+            json!({"dbname": "label", "uitype": "textlabel"}),
+            json!({"dbname": "label", "uitype": "textlabel", "defvalue": null}),
+            json!({"dbname": "label", "uitype": "textlabel", "defvalue": ""}),
+            json!({"dbname": "label", "uitype": "textlabel", "defvalue": {"fieldvalue": "x"}}),
+            json!({"dbname": "plain", "uitype": "textbox", "value": 0.5}),
+            json!({"dbname": "label", "uitype": "textlabel", "defvalue": "a\u{1}b"}),
+        ] {
+            let err = build(&root_with(bad)).unwrap_err();
+            assert_eq!(err.code, "upstream_error", "{err:?}");
+            assert!(err.message.contains("整单表单无法无损保留"), "{err:?}");
+        }
+        // 拒绝信息只含 dbname/uitype/reason，不泄漏字段值。
+        let err = build(&root_with(json!({
+            "dbname": "rebate",
+            "uitype": "unknown",
+            "value": {"private": "SECRET"}
+        })))
+        .unwrap_err();
+        assert!(!err.message.contains("SECRET"), "{err:?}");
+        assert!(err.message.contains("uitype=unknown"), "{err:?}");
+        assert!(err.message.contains("reason=object"), "{err:?}");
     }
 
     #[test]
@@ -4521,10 +4877,7 @@ mod tests {
             assert_eq!(state.save_count, 1);
             let body = state.last_save_form.as_deref().unwrap();
             assert!(!body.contains("__commit_version"));
-            assert_eq!(
-                parse_posted_address_cells(body).unwrap(),
-                ["102", "李四", "88"]
-            );
+            assert_eq!(parse_posted_address_cells(body).unwrap(), ["102", "", "88"]);
         }
     }
 
@@ -4711,10 +5064,7 @@ mod tests {
             assert_eq!(state.details_get_count, 2, "客户端 GET + 提交后回读各一次");
             let body = state.last_save_form.as_deref().unwrap();
             assert!(!body.contains("__commit_version"));
-            assert_eq!(
-                parse_posted_address_cells(body).unwrap(),
-                ["102", "李四", "88"]
-            );
+            assert_eq!(parse_posted_address_cells(body).unwrap(), ["102", "", "88"]);
         }
     }
 
