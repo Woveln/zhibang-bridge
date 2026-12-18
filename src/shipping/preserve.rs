@@ -58,10 +58,16 @@ impl<'a> Layout<'a> {
         for field in fields.as_array().context("字段列表损坏")? {
             if let Some(children) = field.get("children") {
                 if !children.as_array().context("子字段列表损坏")?.is_empty() {
-                    ensure!(
-                        field.get("value").is_none() && field.get("dbname").is_none(),
-                        "分组有独立值或字段名"
-                    );
+                    // Some pages give a group a dbname even though only its children
+                    // are submitted. Treat that name as layout metadata. If the group
+                    // also has a value, it is an independent form field and must be
+                    // preserved alongside its children.
+                    if field.get("value").is_some() {
+                        let key = name(field)?;
+                        ensure!(self.keys.insert(key.to_ascii_lowercase()), "表头字段重复");
+                        self.fields
+                            .push((format!("b_f_sv_{key}"), text(&field["value"])?));
+                    }
                     self.fields(children)?;
                     continue;
                 }
