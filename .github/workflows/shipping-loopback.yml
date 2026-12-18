@@ -1,0 +1,24 @@
+name: Shipping loopback (manual)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  loopback:
+    name: Shipping simulator loopback
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: shipping-loopback
+
+      - name: Build shipping simulator
+        run: cargo build --features shipping-simulator --locked
+
+      - name: Run isolated shipping loopback
+        run: python3 -B tools/shipping-loopback/loopback.py --bridge target/debug/zhibang-bridge

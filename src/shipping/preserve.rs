@@ -107,7 +107,7 @@ impl<'a> Layout<'a> {
 
 // 只排除保存时间戳和唯一地址表的行。保留字段是否存在及 JSON 类型，
 // 不用表单字符串比较，避免将数值 0、字符串 "0" 等视为相同。
-fn baseline(root: &Value) -> Result<Value> {
+pub(super) fn baseline(root: &Value) -> Result<Value> {
     fn clear_rows(node: &mut Value) -> usize {
         match node {
             Value::Object(obj) => {
