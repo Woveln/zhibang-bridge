@@ -21,6 +21,22 @@ done
 
 ## 1. 当前状态（重要）
 
+### 2026-12-19 复读误拒：Modify 页每读必变的 TimeStamp 令牌
+
+实机只读诊断（Ord=132）：两次只读复读 Modify 页构建的整单表单不一致（首差异键
+`b_f_sv_TimeStamp`）、跨页稳定投影一致，独立只读 GET 确认业务未变。根因：Modify 页根
+`savetimestamp` 与叶字段 `TimeStamp`（hiddenbox）都是每次读取都重新生成的服务端动态令牌，
+旧版复读对账把它们当业务差异，正式改址必然误拒 409（`reconcile_form_snapshot`）。修复：
+复读对账只忽略这两个键（键名 trim + 忽略大小写），其余任何键的值或形状差异（含明细/物流
+网格单元格）仍拒绝；正式幂等命中与复读对账不再对两个 Modify 页做整树比较（每读必变令牌
+与易变布局必然误拒），非地址业务一致性由「两页各自对 `expected_contract_version` 的跨页
+稳定投影校验 + 表单对账」保证；提交表单带第二次读取的最新令牌（对齐浏览器保存语义，见
+[REVERSE-ENGINEERING.md](REVERSE-ENGINEERING.md) §3.7），绝不删除、不用旧值。模拟器协议
+不变。回环 `manual_address.py` 开启每读必变令牌（`volatile_modify_tokens`）验证：正式写
+放行、提交最新根/叶令牌、remark 在两次复读之间变化仍 409 零提交。验证：`cargo fmt
+--check`、`cargo test --locked`（257 项）、双特性 clippy、order_smoke/manual_address 回环
+全部通过；未重试真实保存 POST、未访问 ERP。
+
 ### 2026-12-18 跨页字段比对与正式 GET→PUT 冲突修复
 
 生产 v2.0.13 只读证据（Ord=132 测试合同）证实：连续两次

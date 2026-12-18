@@ -688,7 +688,8 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
   动态 `savetimestamp` 与地址网格行均不参与。字段名比较 trim + 小写；缺失、null、空串与空白串
   归一为同一「空」值；金额/天数字段按数值语义规范化；字段重复或包装畸形拒绝并返回 `502`。
   `company` 只取真实 `customer_id` 主值，绝不用链接标题兜底。写入时仍使用本次 Modify 页返回的
-  `savetimestamp`。
+  `savetimestamp` 与叶字段 `b_f_sv_TimeStamp`（每次读取都重新生成的动态令牌，真实浏览器
+  保存提交当次页面最新值，网关提交第二次读取的值，不用旧值、不删除字段）。
 - 合同不存在返回 404。配置缺失返回 500 config_error。ContractDetails.ashx 可能加锁，需在授权窗口确认释放行为。
 
 #### PUT /v1/contracts/{ord}/shipping-address/manual
@@ -795,8 +796,11 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
    畸形或带关联包装，以及对象/浮点值、控制分隔符、父值无法无损还原、父值分组缺 dbname、
    子字段与表头重名、表头字段重复、行宽与列数不符、表格声明与网格不一一对应、不可保存列等
    无法无损保留的情况仍返回 `502 upstream_error`（fail closed，零提交，拒绝信息只含
-   dbname/uitype/原因分类、不含字段值）。两次生成的表单不同则返回 `409 state_conflict`。
-   两种情况均不提交。
+   dbname/uitype/原因分类、不含字段值）。两次生成的表单不同则返回 `409 state_conflict`：
+   仅豁免每次读取都重新生成的动态令牌 `__billsavetimestamp` 与叶字段 `b_f_sv_TimeStamp`
+   （复读期间仅这两个键的值变化不是业务冲突，提交表单带复读后当次页面的最新令牌，对齐
+   真实浏览器保存语义；键名比较 trim + 忽略大小写），其余任何键的值或形状差异，包括
+   明细/物流网格单元格与表头字段，仍拒绝。两种情况均不提交。
    真实正式写入口当前硬禁用，如实保留：本条规则变化不改变任何写入门禁，不代表生产写启用；
    隔离模拟器写入仍仅限本机回环。
    写请求只发送**一次**；即使响应是登录页/会话失效也只会标记会话失效并回读对账，绝不自动重发
