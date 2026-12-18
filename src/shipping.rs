@@ -488,12 +488,54 @@ fn field_raw_text(value: Option<&Value>) -> Result<Option<String>> {
     let Some(value) = value else {
         return Ok(None);
     };
+    if let Value::Object(object) = value {
+        if object
+            .keys()
+            .any(|key| !matches!(key.as_str(), "fieldvalue" | "value" | "defvalue" | "links"))
+        {
+            bail!("字段控件对象含未知属性");
+        }
+        for key in ["value", "defvalue"] {
+            if object
+                .get(key)
+                .is_some_and(|value| !value.is_null() && value != "")
+            {
+                bail!("字段控件包含非空备用值");
+            }
+        }
+        let fieldvalue = scalar_raw(&object.get("fieldvalue").cloned().unwrap_or(Value::Null))?
+            .and_then(|value| normalize_text(&value));
+        let links = object.get("links").and_then(Value::as_array);
+        let linked_title = match links.map(Vec::as_slice) {
+            None | Some([]) => None,
+            Some([link]) => {
+                let link = link.as_object().context("字段控件链接格式异常")?;
+                if link
+                    .keys()
+                    .any(|key| !matches!(key.as_str(), "title" | "url"))
+                {
+                    bail!("字段控件链接含未知属性");
+                }
+                link.get("title")
+                    .and_then(Value::as_str)
+                    .and_then(normalize_text)
+            }
+            Some(_) => bail!("字段控件链接不唯一"),
+        };
+        if fieldvalue.is_some() && linked_title.is_some() && fieldvalue != linked_title {
+            bail!("字段控件显示值与链接标题不一致");
+        }
+        return Ok(fieldvalue.or(linked_title));
+    }
     let Some(raw) = scalar_raw(value)? else {
         return Ok(None);
     };
     if let Some(rest) = raw.strip_prefix("__json:") {
         let parsed: Value =
             serde_json::from_str(rest).map_err(|_| anyhow!("字段值 __json 解析失败"))?;
+        if parsed.is_object() {
+            return field_raw_text(Some(&parsed));
+        }
         return Ok(scalar_raw(&parsed["fieldvalue"])?.and_then(|v| normalize_text(&v)));
     }
     Ok(normalize_text(&raw))
@@ -1440,11 +1482,17 @@ fn contract_revision(context: &ContractContext) -> ApiResult<String> {
             continue;
         }
         let value = if key == "company" {
-            json!(context.customer_id)
+            Some(context.customer_id.to_string())
         } else {
-            field.get("value").cloned().unwrap_or(Value::Null)
+            field_raw_text(field.get("value")).map_err(|err| {
+                upstream_err(format!("合同稳定字段 {key} 的值无法规范化：{err:#}"))
+            })?
         };
-        business.insert(key, value);
+        if business.insert(key.clone(), value).is_some() {
+            return Err(upstream_err(format!(
+                "合同页稳定字段 {key} 重复，无法生成合同版本"
+            )));
+        }
     }
     if business.is_empty() {
         return Err(upstream_err("合同页缺少稳定业务字段，无法生成合同版本"));
@@ -1854,9 +1902,10 @@ async fn save_address(
         return Err(invalid("来源收货地址为空，拒绝写入"));
     }
     if formal && (source.area_id.is_none() || desired.recipient.is_none()) {
-        return Err(conflict(
-            "state_conflict",
+        return Err(logged_state_conflict(
             "正式地址来源缺少唯一地区主键或收件人姓名，不能生成可核验的合同地址引用",
+            "pre_submit_source_address",
+            "source_address",
         ));
     }
 
@@ -1872,13 +1921,15 @@ async fn save_address(
         ));
     }
     if first_page.page.uistate != "modify" {
-        return Err(conflict(
+        let error = conflict(
             "state_conflict",
             format!(
                 "合同页不是可编辑状态（uistate={}），拒绝写入",
                 first_page.page.uistate
             ),
-        ));
+        );
+        log_state_conflict(&error, "pre_submit_contract_state", "contract_state");
+        return Err(error);
     }
     if first_page.customer_id != customer_id {
         return Err(conflict(
@@ -1944,9 +1995,10 @@ async fn save_address(
         TargetAddressState::Empty => {}
     }
     if first_page.address.rows.len() > 1 {
-        return Err(conflict(
-            "state_conflict",
+        return Err(logged_state_conflict(
             "合同收货地址表有多行空白行，无法安全定位写入行；未提交写入",
+            "pre_submit_address_rows",
+            "address_rows",
         ));
     }
     writable_address_columns(&first_page.address.columns, formal)?;
@@ -1961,9 +2013,10 @@ async fn save_address(
     // 3. 提交前再次读取，捕获读后人工修改/并发变化（仍不能替代上游锁/条件更新）。
     let second_page = fetch_contract_modify_context(upstream, session, ord).await?;
     if second_page.page.uistate != "modify" {
-        return Err(conflict(
-            "state_conflict",
+        return Err(logged_state_conflict(
             "提交前复读发现合同已不可编辑，拒绝写入；未提交",
+            "reconcile_contract_state",
+            "contract_state",
         ));
     }
     if second_page.customer_id != customer_id {
@@ -1982,7 +2035,11 @@ async fn save_address(
     if confirmation.is_some()
         && address_revision(ord, &second_page)? != address_revision(ord, &first_page)?
     {
-        return Err(conflict("state_conflict", "提交前原地址已变化"));
+        return Err(logged_state_conflict(
+            "提交前原地址已变化",
+            "reconcile_address_revision",
+            "address_revision",
+        ));
     }
     let second_matches = if formal {
         target_matches_source(&second_page.address, &source)
@@ -1991,7 +2048,11 @@ async fn save_address(
     };
     if second_matches {
         if !write_snapshot_unchanged(&first_page.page.root, &second_page.page.root) {
-            return Err(conflict("state_conflict", "复读发现非地址内容变化，未提交"));
+            return Err(logged_state_conflict(
+                "复读发现非地址内容变化，未提交",
+                "reconcile_contract_snapshot",
+                "contract_snapshot",
+            ));
         }
         return reply_from_context(ord, &second_page);
     }
@@ -2014,9 +2075,10 @@ async fn save_address(
         TargetAddressState::Empty => {}
     }
     if second_page.address.rows.len() != first_page.address.rows.len() {
-        return Err(conflict(
-            "state_conflict",
+        return Err(logged_state_conflict(
             "读后合同发生其他变更（时间戳或表格行数变化），拒绝整单覆盖；未提交",
+            "reconcile_address_rows",
+            "address_rows",
         ));
     }
     writable_address_columns(&second_page.address.columns, formal)?;
@@ -2038,7 +2100,11 @@ async fn save_address(
     if !forms_equal_ignoring_save_token(&form, &initial_form)
         || !write_snapshot_unchanged(&first_page.page.root, &second_page.page.root)
     {
-        return Err(conflict("state_conflict", "合同表单在复读期间变化，未提交"));
+        return Err(logged_state_conflict(
+            "合同表单在复读期间变化，未提交",
+            "reconcile_form_snapshot",
+            "contract_form",
+        ));
     }
 
     // 提交前确认会话可用（登录失败属于提交前错误）。
@@ -2493,6 +2559,79 @@ mod tests {
             ]}]
         });
         contracts::parse_contract_page(&synthetic_page(root)).unwrap()
+    }
+
+    fn contract_page_with_root(root: Value, timestamp: &str, uistate: &str) -> ContractPage {
+        let groups = root["groups"].clone();
+        let mut root = contract_page(vec![], timestamp, uistate).root;
+        root["groups"] = groups;
+        root["uistate"] = json!(uistate);
+        root["uistatetext"] = json!("合同");
+        root["savetimestamp"] = json!(timestamp);
+        contracts::parse_contract_page(&synthetic_page(root)).unwrap()
+    }
+
+    #[test]
+    fn contract_revision_normalizes_equivalent_detail_and_modify_field_encodings() {
+        let details = json!({
+            "groups": [{"fields": [
+                {"dbname":"company", "uitype":"company", "value":"7"},
+                {"dbname":"SpStatus", "uitype":"text", "value":"审批通过"},
+                {"dbname":"remark", "uitype":"textarea", "value":null},
+                {"dbname":"total", "uitype":"number", "value":12},
+                {"dbname":"addresslist", "uitype":"listview", "value":"volatile"}
+            ]}]
+        });
+        let modify = json!({
+            "groups": [{"fields": [
+                {"dbname":"total", "uitype":"currency", "value":"12"},
+                {"dbname":"remark", "uitype":"text", "value":""},
+                {"dbname":"SpStatus", "uitype":"select", "value":{"fieldvalue":"审批通过", "links":[]}},
+                {"dbname":"company", "uitype":"linkbox", "value":"7"},
+                {"dbname":"addresslist", "uitype":"listview", "value":"different volatile payload"}
+            ]}]
+        });
+        let details =
+            build_contract_context(contract_page_with_root(details, "DETAIL-TOKEN", "view"))
+                .unwrap();
+        let modify =
+            build_contract_context(contract_page_with_root(modify, "MODIFY-TOKEN", "modify"))
+                .unwrap();
+        assert_eq!(
+            contract_revision(&details).unwrap(),
+            contract_revision(&modify).unwrap()
+        );
+
+        let changed = json!({
+            "groups": [{"fields": [
+                {"dbname":"total", "uitype":"currency", "value":"13"},
+                {"dbname":"remark", "value":""},
+                {"dbname":"SpStatus", "value":"审批通过"},
+                {"dbname":"company", "value":"7"}
+            ]}]
+        });
+        let changed =
+            build_contract_context(contract_page_with_root(changed, "NEXT-TOKEN", "modify"))
+                .unwrap();
+        assert_ne!(
+            contract_revision(&details).unwrap(),
+            contract_revision(&changed).unwrap()
+        );
+    }
+
+    #[test]
+    fn contract_revision_rejects_duplicate_allowlisted_fields() {
+        let duplicate = json!({
+            "groups": [{"fields": [
+                {"dbname":"company", "value":"7"},
+                {"dbname":"SpStatus", "value":"审批通过"},
+                {"dbname":"total", "value":"12"},
+                {"dbname":"TOTAL", "value":"12.00"}
+            ]}]
+        });
+        let context =
+            build_contract_context(contract_page_with_root(duplicate, "TOKEN", "modify")).unwrap();
+        assert!(contract_revision(&context).is_err());
     }
 
     #[test]
@@ -2992,6 +3131,7 @@ mod tests {
     #[tokio::test]
     async fn lossy_whole_bill_never_posts() {
         let options = json!(r#"__json:{"fieldvalue":"","source":{"options":[{"v":"1"}]}}"#);
+        let initial_version = test_revision(multi_row_root());
         for (path, bad) in [
             ("/groups/0/fields/5/value", options.clone()),
             ("/layers/0/children/1/rows/1/2", options),
@@ -3009,7 +3149,8 @@ mod tests {
         ] {
             let mut root = multi_row_root();
             *root.pointer_mut(path).unwrap() = bad;
-            let request = request_for(7, "101", &sample_snapshot());
+            let mut request = request_for(7, "101", &sample_snapshot());
+            request.expected_contract_version = initial_version.clone();
             let (result, shared) = run_set(MockState::new(vec![root]), 48, request).await;
             match result {
                 Ok(_) => panic!("{path}: malformed page unexpectedly passed"),
@@ -3930,14 +4071,14 @@ mod tests {
             });
             fields.push(json!({"dbname":"Company", "value":"7"}));
         }
-        build_contract_context(ContractPage {
+        let context = build_contract_context(ContractPage {
             root,
             savetimestamp: "test".into(),
             uistate: "modify".into(),
             uistate_text: "修改".into(),
         })
-        .and_then(|context| contract_revision(&context))
-        .unwrap()
+        .expect("test contract page must parse");
+        contract_revision(&context).expect("test contract page must have a stable revision")
     }
 
     fn expect_error(result: ApiResult<ContractShippingReply>, status: u16, code: &str) -> ApiError {
