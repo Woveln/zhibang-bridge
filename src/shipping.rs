@@ -45,6 +45,30 @@ const PAGE_SIZE: u32 = 500;
 const MAX_PAGES: u32 = 50;
 const PAGE_PARAMS_MARKER: &str = "PageInitParams[0]=";
 const SHA256_B64_LEN: usize = 43;
+const CONTRACT_REVISION_FIELDS: &[&str] = &[
+    "company",
+    "spstatus",
+    "cursp",
+    "complete1name",
+    "mzt1",
+    "mzt2",
+    "planprestatus",
+    "remark",
+    "contractdate",
+    "begindate",
+    "enddate",
+    "paytype",
+    "currency",
+    "total",
+    "totalmoney",
+    "amount",
+    "tax",
+    "discount",
+    "invoicetype",
+    "invoice",
+    "address",
+    "rebate",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ShippingAddress {
@@ -273,7 +297,11 @@ fn invalid(message: impl Into<String>) -> ApiError {
 }
 
 fn conflict(code: &'static str, message: impl Into<String>) -> ApiError {
-    ApiError::conflict(code, message)
+    let error = ApiError::conflict(code, message);
+    if code == "state_conflict" {
+        log_state_conflict(&error, "validation", "contract_state");
+    }
+    error
 }
 
 fn upstream_err(message: impl Into<String>) -> ApiError {
@@ -1406,15 +1434,16 @@ fn contract_revision(context: &ContractContext) -> ApiResult<String> {
         let Some(dbname) = field.get("dbname").and_then(Value::as_str) else {
             continue;
         };
-        if matches!(dbname, "addresslist" | "contractlist") || field["uitype"] == "listview" {
+        let key = dbname.to_ascii_lowercase();
+        if !CONTRACT_REVISION_FIELDS.contains(&key.as_str()) || field["uitype"] == "listview" {
             continue;
         }
-        let value = if dbname.eq_ignore_ascii_case("company") {
+        let value = if key == "company" {
             json!(context.customer_id)
         } else {
             field.get("value").cloned().unwrap_or(Value::Null)
         };
-        business.insert(dbname.to_ascii_lowercase(), value);
+        business.insert(key, value);
     }
     if business.is_empty() {
         return Err(upstream_err("合同页缺少稳定业务字段，无法生成合同版本"));
@@ -2459,7 +2488,7 @@ mod tests {
         );
 
         let mut changed_root = context_b.page.root.clone();
-        changed_root["groups"][0]["fields"][2]["value"] = json!("CHANGED_REBATE");
+        changed_root["groups"][0]["fields"][0]["value"] = json!("8");
         let changed = build_contract_context(ContractPage {
             root: changed_root,
             savetimestamp: "TOKEN-C".into(),
@@ -2502,6 +2531,47 @@ mod tests {
             contract_revision(&context_a).unwrap(),
             contract_revision(&changed_address).unwrap()
         );
+    }
+
+    #[test]
+    fn state_conflict_log_contains_only_safe_diagnostic_fields() {
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct Buffer(Arc<Mutex<Vec<u8>>>);
+        impl Write for Buffer {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let buffer = Buffer::default();
+        let sink = buffer.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .flatten_event(true)
+            .without_time()
+            .with_target(false)
+            .with_level(false)
+            .with_writer(move || sink.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let _ = conflict(
+            "state_conflict",
+            "PRIVATE_VALUE / 13800000000 / PRIVATE_ADDRESS",
+        );
+        let output = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+        assert!(output.contains("state_conflict"));
+        assert!(output.contains("validation"));
+        assert!(output.contains("contract_state"));
+        assert!(!output.contains("PRIVATE_VALUE"));
+        assert!(!output.contains("13800000000"));
+        assert!(!output.contains("PRIVATE_ADDRESS"));
     }
 
     #[test]
