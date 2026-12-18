@@ -1528,15 +1528,18 @@ fn address_revision(ord: u64, context: &ContractContext) -> ApiResult<String> {
 }
 
 fn revision_field_value(key: &str, raw: Option<String>) -> Option<String> {
-    raw.map(|value| {
-        if CONTRACT_NUMERIC_REVISION_FIELDS.contains(&key) {
+    let value = raw?;
+    if matches!(key, "person1" | "person2") && (value.trim().is_empty() || value.trim() == "0") {
+        return None;
+    }
+    if CONTRACT_NUMERIC_REVISION_FIELDS.contains(&key) {
+        return Some(
             canonical_decimal(&value)
                 .map(|number| format!("n:{number}"))
-                .unwrap_or_else(|| format!("s:{}", value.trim()))
-        } else {
-            format!("s:{value}")
-        }
-    })
+                .unwrap_or_else(|| format!("s:{}", value.trim())),
+        );
+    }
+    Some(format!("s:{value}"))
 }
 
 /// 跨页稳定合同投影：只哈希白名单业务字段。白名单字段的缺失、null、空串与空白串
@@ -2805,6 +2808,7 @@ mod tests {
             json!({"dbname":"Intro", "uitype":"htmlfield", "value":"总备注"}),
             json!({"dbname":"Intro2", "uitype":"htmlfield", "value":""}),
             json!({"dbname":"Person1", "uitype":"htmlfield", "value":"经办人"}),
+            json!({"dbname":"Person2", "uitype":"textbox", "value":""}),
             // CKAccModel 是页面 UI 模式（Details=0、Modify=1），不得纳入稳定版本。
             json!({"dbname":"CKAccModel", "uitype":"selectbox", "value":"0"}),
             // 仅 Details 页存在的只读状态字段。
@@ -2832,6 +2836,7 @@ mod tests {
             json!({"dbname":"intro", "uitype":"textarea", "value":"总备注"}),
             json!({"dbname":"intro2", "uitype":"textarea", "value":"  "}),
             json!({"dbname":"person1", "uitype":"linkbox", "value":"经办人"}),
+            json!({"dbname":"person2", "uitype":"linkbox", "value":"0"}),
             json!({"dbname":"CKAccModel", "uitype":"selectbox", "value":"1"}),
         ]
     }
@@ -2880,6 +2885,7 @@ mod tests {
             ("invoicemode", json!("3")),
             ("intro", json!("总备注改")),
             ("person1", json!("另一人")),
+            ("person2", json!("另一关联人员")),
             ("htid", json!("HT-2026-002")),
             ("fkdays", json!("45")),
         ] {
@@ -3085,6 +3091,19 @@ mod tests {
         );
         assert_eq!(canonical_decimal("1.2x"), None);
         assert_ne!("s:001.20", "s:1.2");
+        assert_eq!(revision_field_value("person2", Some("0".into())), None);
+        assert_eq!(
+            revision_field_value("person2", Some("人员甲".into())),
+            Some("s:人员甲".into())
+        );
+        assert_eq!(
+            revision_field_value("title", Some("0".into())),
+            Some("s:0".into())
+        );
+        assert_eq!(
+            revision_field_value("money1", Some("0".into())),
+            Some("n:0".into())
+        );
     }
 
     #[test]
