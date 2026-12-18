@@ -115,27 +115,38 @@ def verify(runtime, frozen):
     runtime.proc, runtime.health = runtime.start_bridge(runtime.bridge_port)
     current = read()
     assert current['shipping_address']['recipient'] == '李四'
-    assert put(choose(current, first, True))[0] == 409 and state.save_count_for(48) == 3
-    print('fill=1 replace=1 stale=0 timeout_apply=1 restart_replay=0')
+    # 只读 GET 命中目标地址核销待核：重试同一目标（第二地址）应幂等 200 且零提交。
+    assert put(choose(current, second, True))[0] == 200 and state.save_count_for(48) == 3
+    # 待核已核销：不同目标（第一地址）的正常改址不再是 busy 409，允许新写入。
+    status, result = put(choose(current, first, True))
+    assert status == 200 and result == read(), (status, result)
+    assert state.save_count_for(48) == 4
+    print('fill=1 replace=1 stale=0 timeout_apply=1 restart_replay=0 reconcile_then_new_write=1')
 
     path = f'/v1/contracts/{order}/shipping-address'
     state.save_mode = 'timeout_apply'
-    assert put(choose(read(), first, True))[0] == 504
+    current = read()
+    assert put(choose(current, first, True))[0] == 504
     update = dict(business_type='正常', rows=[dict(row_id=after['contractlist'][0]['Id'],
                   fields={'sysIcusIInheritIdIidI4090': '3.00'})])
-    for restart in (False, True):
-        if restart:
-            runtime.proc.terminate()
-            runtime.proc.wait(timeout=5)
-            runtime.env['ZB_SHIPPING_MANUAL_ENABLED'] = '0'
-            runtime.proc, runtime.health = DefaultRuntime.start_bridge(runtime, runtime.bridge_port)
-            assert not runtime.health['features']['shipping_addresses']['manual_write_enabled']
-        assert read()['shipping_address']['recipient'] == '张三'
-        before_counts = dict(state.counters)
-        status, result = client.post(f'/v1/contracts/{order}/detail-fields', update)
-        assert status == 409 and result['error']['code'] == 'state_conflict', result
-        assert state.counters == before_counts
-    print('pending_address detail_before_restart=409 detail_after_restart=409 upstream=0')
+    # 待核未核销（结果不明且尚未读取合同地址）时，明细写入被共享合同锁阻断，零上游出站。
+    before_counts = dict(state.counters)
+    status, result = client.post(f'/v1/contracts/{order}/detail-fields', update)
+    assert status == 409 and result['error']['code'] == 'state_conflict', result
+    assert state.counters == before_counts
+    # 待核跨重启保留：重启并关闭手动改址后仍先被阻断，零上游出站。
+    runtime.proc.terminate()
+    runtime.proc.wait(timeout=5)
+    runtime.env['ZB_SHIPPING_MANUAL_ENABLED'] = '0'
+    runtime.proc, runtime.health = DefaultRuntime.start_bridge(runtime, runtime.bridge_port)
+    assert not runtime.health['features']['shipping_addresses']['manual_write_enabled']
+    before_counts = dict(state.counters)
+    status, result = client.post(f'/v1/contracts/{order}/detail-fields', update)
+    assert status == 409 and result['error']['code'] == 'state_conflict', result
+    assert state.counters == before_counts
+    # 只读 GET 命中目标地址后核销待核：地址读取恢复正常，不再阻断后续写入。
+    assert read()['shipping_address']['recipient'] == '张三'
+    print('pending_address detail_before_read=409 detail_after_restart=409 upstream=0 read_reconcile=1')
 
 
 def main():

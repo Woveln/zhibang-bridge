@@ -349,7 +349,7 @@ def contract_page_root(contract):
     fields.extend([
         {"dbname": "Htid", "title": "合同编号", "value": contract['number']},
         {"dbname": "Title", "title": "合同名称",
-         "value": contract.get('title', contract['details'].get('Title', ''))},
+         "value": contract.get('title', contract.get('details', {}).get('Title', ''))},
         {"dbname": "Money1", "title": "合同金额", "value": str(contract.get("total", "0"))},
         {"dbname": "FkDays", "title": "付款天数", "value": contract.get('fkdays', '0')},
         {"dbname": "Intro2", "title": "备注2", "value": contract.get('intro2', '')},
