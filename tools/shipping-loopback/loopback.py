@@ -1035,7 +1035,9 @@ class LoopbackRuntime:
                 "ZB_SHIPPING_ADDRESSES_ENABLED": "1",
                 "ZB_SHIPPING_OBSERVATION_ENABLED": "1",
                 "ZB_DETAIL_SUBMISSIONS_ENABLED": "1",
-                "ZB_SHIPPING_ADDRESS_WRITE_ENABLED": "1",
+                # Default loopback exercises the production-safe closed gate;
+                # the simulator start path opts in explicitly below.
+                "ZB_SHIPPING_ADDRESS_WRITE_ENABLED": "0",
                 "RUST_LOG": "warn",
             }
         )
@@ -1047,7 +1049,7 @@ class LoopbackRuntime:
         bind = '127.0.0.1:%s' % port
         proc = subprocess.Popen(
             [self.bridge_bin, '--shipping-simulator'],
-            env=dict(self.env, ZB_BIND=bind),
+            env=dict(self.env, ZB_BIND=bind, ZB_SHIPPING_ADDRESS_WRITE_ENABLED='1'),
             stdout=self.log_file,
             stderr=subprocess.STDOUT,
         )
