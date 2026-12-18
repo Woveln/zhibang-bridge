@@ -17,8 +17,13 @@ from create_evidence import evaluate
 
 class DefaultRuntime(lb.LoopbackRuntime):
     def start_bridge(self, port):
+        # All formal write switches deliberately ON: the plain binary must still
+        # keep both write entrances closed in front of the upstream, because
+        # unconfirmed formal commits cannot be safely reconciled.
         proc = subprocess.Popen([self.bridge_bin], stdout=self.log_file, stderr=subprocess.STDOUT,
-                                env=dict(self.env, ZB_SHIPPING_CONTRACT_ENABLED='1'))
+                                env=dict(self.env, ZB_SHIPPING_CONTRACT_ENABLED='1',
+                                         ZB_SHIPPING_ADDRESS_WRITE_ENABLED='1',
+                                         ZB_SHIPPING_MANUAL_ENABLED='1'))
         self.children.append(proc)
         client = lb.Client(self.bridge_url)
         for _ in range(100):
@@ -32,6 +37,14 @@ class DefaultRuntime(lb.LoopbackRuntime):
                 time.sleep(0.05)
         self.close()
         raise RuntimeError('Gateway startup failed')
+
+
+def pending_records(runtime):
+    """Durable shipping pending records must never appear in formal mode."""
+    root = os.path.join(runtime.state_dir, 'bridge-state', 'shipping-writes-v1')
+    if not os.path.isdir(root):
+        return []
+    return [name for name in os.listdir(root) if name.endswith('.pending')]
 
 
 def create_by_name(client, payload):
@@ -49,7 +62,9 @@ def exercise(runtime):
     state = runtime.state
     flags = runtime.health['features']['shipping_addresses']
     assert flags['read_enabled'] and flags['contract_read_enabled']
+    # All write switches are ON in this default build; both write gates stay closed.
     assert not flags['simulator'] and not flags['write_enabled']
+    assert not flags['manual_write_enabled']
     status, caps = client.get('/v1/contracts/capabilities')
     assert status == 200
     assert caps['create']['mode'] == caps['shipping']['write_guard'] == 'none'
@@ -100,7 +115,14 @@ def exercise(runtime):
         before = dict(state.counters)
         status, rejected = client.request('PUT', path, selection)
         assert status == 500 and rejected['error']['code'] == 'config_error'
+        manual = dict(expected_address_revision=current['address_revision'],
+                      replace_existing=False, selection=selection)
+        status, rejected = client.request('PUT', path + '/manual', manual)
+        assert status == 500 and rejected['error']['code'] == 'config_error', rejected
+        # Both formal write routes fail closed in front of the upstream: no extra
+        # requests, no saves, and no durable pending records.
         assert before == state.counters
+        assert not pending_records(runtime)
         detail = '/v1/openapi/sales/contract/detail'
         status, initial = client.post(detail, dict(ord=order))
         assert status == 200 and initial['Code'] == 200

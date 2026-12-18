@@ -1,4 +1,4 @@
-"""Default binary, local synthetic three-column contract address form."""
+"""Isolated simulator binary, manual address selection flow on loopback only."""
 import json
 import os
 import signal
@@ -7,51 +7,67 @@ import tempfile
 import threading
 import time
 from urllib.parse import parse_qs, urlparse
+
 from unittest.mock import patch
 
 import loopback as lb
-from order_smoke import DefaultRuntime, exercise
-
-
-class ManualRuntime(DefaultRuntime):
-    def start_bridge(self, port):
-        self.env['ZB_SHIPPING_MANUAL_ENABLED'] = '1'
-        return super().start_bridge(port)
-
 
 original_save = lb.LoopbackHandler._handle_contract_save
-columns = ['addressId', 'receiver', 'Areaid']
 
 
-def save(handler, body):
+def manual_save(handler, body):
+    """Simulator-protocol manual saves: five-field snapshot rows, replace allowed."""
     form = parse_qs(body.decode(), keep_blank_values=True)
     def field(name):
-        return form[name][0]
+        return form.get(name, [''])[0]
+    if field('__completion') == '1' or not field('__commit_version') or not field('__customer'):
+        return original_save(handler, body)
     keys, rows = lb.parse_form_table(field('b_f_sv_addresslist'))
-    if not rows or rows[0][0] in ('', '0'):
+    if not rows or rows[0][0] not in ('', '0'):
         return original_save(handler, body)
     ident = int(parse_qs(urlparse(handler.path).query)['ord'][0])
     state = handler.state
+    mode = None
     with state.lock:
         contract = state.contracts[ident]
-        assert keys == columns and '__commit_version' not in form
+        assert keys == lb.CONTRACT_ADDRESS_COLUMNS and len(rows) == 1
+        assert field('__customer') == str(contract['customer_id'])
         assert field('__billsavetimestamp') == contract['savetimestamp']
-        assert field('b_f_sv_remark') == contract['remark']
-        assert lb.parse_form_table(field('b_f_sv_contractlist'))[1] == contract['contract_rows']
+        commit = field('__commit_version')
+        assert commit and commit != contract['savetimestamp']
+        # 表单五项必须来自所选来源地址；引用列保持当前行原值（模拟器协议）。
         source, = [row for row in state.addresses[contract['customer_id']]
-                   if rows == [[row[0], row[1], row[-1]]]]
+                   if [value.strip() for value in row[1:6]] == rows[0][1:6]]
+        values = [value.strip() for value in source[1:6]]
+        canonical = dict(v=1, customer_id=contract['customer_id'], address_id=field('__address'),
+                         is_default=None, recipient=values[0] or None, mobile=values[1] or None,
+                         phone=values[2] or None, address=values[3] or None, postal_code=values[4] or None)
+        version = 'v1_' + lb.opaque(json.dumps(canonical, sort_keys=True, ensure_ascii=False,
+                                               separators=(',', ':')))
+        assert version == field('__address_version')
+        assert [value.strip() for value in source[1:6]] == rows[0][1:6]
+        mode = state.save_mode
+        state.save_mode = None
         state.counters['contract_save'] += 1
         state.save_counts[ident] = state.save_count_for(ident) + 1
-        contract['address_rows'] = [list(source)]
-        state.next_timestamp(contract)
-        mode, state.save_mode = state.save_mode, None
-    if mode == 'timeout_apply':
-        time.sleep(1.5)
-    else:
-        handler._send(200, '保存成功', 'text/plain; charset=utf-8')
+        if mode != 'timeout_no_apply':
+            contract['address_rows'] = [list(rows[0])]
+            contract['savetimestamp'] = commit
+    # 超时模式让网关 1 秒 HTTP 超时先生效；未应用即结果不明。
+    if mode in ('timeout_no_apply', 'timeout_apply'):
+        time.sleep(1.2)
+    handler._send(200, '保存成功', 'text/plain; charset=utf-8')
 
 
-def verify(runtime, frozen):
+class ManualRuntime(lb.LoopbackRuntime):
+    """The manual entrance is simulator-only: formal manual writes stay closed."""
+
+    def start_bridge(self, port):
+        self.env.setdefault('ZB_SHIPPING_MANUAL_ENABLED', '1')
+        return super().start_bridge(port)
+
+
+def verify(runtime):
     client = lb.Client(runtime.bridge_url)
     state = runtime.state
     path = '/v1/contracts/48/shipping-address'
@@ -69,35 +85,24 @@ def verify(runtime, frozen):
     assert client.get('/v1/contracts/capabilities')[1]['shipping']['manual_write']
     assert runtime.health['features']['shipping_addresses']['manual_write_enabled']
     first, second = client.get('/v1/customers/7/shipping-addresses')[1]['addresses']
-    # Use the address chosen before creation for the order with positive freight.
-    order = lb.lookup_contract_by_number(client, 'SMOKE-1', '样例客户')
-    path = f'/v1/contracts/{order}/shipping-address'
-    detail = '/v1/openapi/sales/contract/detail'
-    before = client.post(detail, dict(ord=order))[1]['Data']
-    update = dict(business_type='正常', rows=[dict(row_id=before['contractlist'][0]['Id'])])
-    for override in ({'SpStatus': '待审批'}, {'CurSp': '审批人员'}, {'CurSp': None},
-                     {'SpStatus': '待审批', 'CurSp': None}):
-        state.contracts[order]['web_override'] = override
-        for status, body in (client.post(f'/v1/contracts/{order}/detail-fields', update),
-                             put(choose(read(), frozen))):
-            assert status == 409 and body['error']['code'] == 'state_conflict', body
-        assert state.save_count_for(order) == 1
-    del state.contracts[order]['web_override']
-    print('approval conflicts detail=4 address=4 extra_saves=0')
-    status, reply = put(choose(read(), frozen))
-    assert status == 200 and reply == read(), (status, reply)
-    after = client.post(detail, dict(ord=order))[1]['Data']
-    assert after['contractlist'] == before['contractlist'] and after['Money1'] == '24.70'
-    assert after['addresslist'][0]['addressId'] == '102' and state.save_count_for(order) == 2
-    print('SMOKE-1 add=1 detail=1 address=1 lines_preserved')
-    path = '/v1/contracts/48/shipping-address'
     current = read()
     assert current['shipping_address'] is None
     request = choose(current, second)
     assert client.request('PUT', path + '/manual', request, auth=False)[0] == 401
+    # 审批未通过时先拒绝手动改址，也不产生任何保存。
+    for override in ({'SpStatus': '待审批'}, {'CurSp': '审批人员'}, {'CurSp': None},
+                     {'SpStatus': '待审批', 'CurSp': None}):
+        state.contracts[48]['web_override'] = override
+        status, body = put(request)
+        assert status == 409 and body['error']['code'] == 'state_conflict', body
+        assert state.save_count_for(48) == 0
+    del state.contracts[48]['web_override']
     status, result = put(request)
     assert status == 200 and result == read(), (status, result)
     assert result['shipping_address']['recipient'] == '李四'
+    assert state.save_count_for(48) == 1
+    print('manual_fill approval_conflicts=4 save=1')
+    # 旧版本重放与未确认换址都被版本/地址修订阻断。
     assert put(request)[0] == 409
     assert put(choose(result, first))[0] == 409
     replace = choose(result, first, True)
@@ -107,50 +112,45 @@ def verify(runtime, frozen):
     assert status == 200 and result == read(), (status, result)
     assert result['shipping_address']['recipient'] == '张三'
     assert state.save_count_for(48) == 2
-    state.save_mode = 'timeout_apply'
+    print('manual_replace stale=0 save=2')
+    # 超时且未生效：结果不明，待对账记录阻断一切后续写入，重启后同样。
+    update = dict(business_type='正常', rows=[dict(
+        row_id=int(state.contracts[48]['contract_rows'][0][0]),
+        fields={'sysIcusIInheritIdIidI4023': '模拟物流'})])
+    state.save_mode = 'timeout_no_apply'
     status, reply = put(choose(result, second, True))
     assert status == 504, (status, reply)
     runtime.proc.terminate()
     runtime.proc.wait(timeout=5)
     runtime.proc, runtime.health = runtime.start_bridge(runtime.bridge_port)
     current = read()
-    assert current['shipping_address']['recipient'] == '李四'
+    assert current['shipping_address']['recipient'] == '张三'
     assert put(choose(current, first, True))[0] == 409 and state.save_count_for(48) == 3
-    print('fill=1 replace=1 stale=0 timeout_apply=1 restart_replay=0')
-
-    path = f'/v1/contracts/{order}/shipping-address'
-    state.save_mode = 'timeout_apply'
-    assert put(choose(read(), first, True))[0] == 504
-    update = dict(business_type='正常', rows=[dict(row_id=after['contractlist'][0]['Id'],
-                  fields={'sysIcusIInheritIdIidI4090': '3.00'})])
-    for restart in (False, True):
-        if restart:
-            runtime.proc.terminate()
-            runtime.proc.wait(timeout=5)
-            runtime.env['ZB_SHIPPING_MANUAL_ENABLED'] = '0'
-            runtime.proc, runtime.health = DefaultRuntime.start_bridge(runtime, runtime.bridge_port)
-            assert not runtime.health['features']['shipping_addresses']['manual_write_enabled']
-        assert read()['shipping_address']['recipient'] == '张三'
-        before_counts = dict(state.counters)
-        status, result = client.post(f'/v1/contracts/{order}/detail-fields', update)
-        assert status == 409 and result['error']['code'] == 'state_conflict', result
-        assert state.counters == before_counts
-    print('pending_address detail_before_restart=409 detail_after_restart=409 upstream=0')
+    before_counts = dict(state.counters)
+    status, result = client.post('/v1/contracts/48/detail-fields', update)
+    assert status == 409 and result['error']['code'] == 'state_conflict', result
+    assert state.counters == before_counts
+    print('pending manual replay=0 detail=409 upstream=0')
+    # 关闭手动开关后入口关闭，读取与阻断保持。
+    runtime.proc.terminate()
+    runtime.proc.wait(timeout=5)
+    runtime.env['ZB_SHIPPING_MANUAL_ENABLED'] = '0'
+    runtime.proc, runtime.health = runtime.start_bridge(runtime.bridge_port)
+    assert not runtime.health['features']['shipping_addresses']['manual_write_enabled']
+    assert read()['shipping_address']['recipient'] == '张三'
+    before_counts = dict(state.counters)
+    status, result = client.post('/v1/contracts/48/detail-fields', update)
+    assert status == 409 and result['error']['code'] == 'state_conflict', result
+    assert state.counters == before_counts
+    print('manual_disabled read=200 detail=409 upstream=0')
 
 
 def main():
-    headers = [dict(h, cansave=h['dbname'] in columns) for h in lb.CONTRACT_ADDRESS_HEADERS]
-    source = lb.ADDRESS_HEADERS + [dict(dbname='areaId', title='地区')]
-    with tempfile.TemporaryDirectory() as directory, patch.object(lb, 'ADDRESS_HEADERS', source), \
-            patch.object(lb, 'CONTRACT_ADDRESS_HEADERS', headers), \
-            patch.object(lb.LoopbackHandler, '_handle_contract_save', save):
+    with tempfile.TemporaryDirectory() as directory, \
+            patch.object(lb.LoopbackHandler, '_handle_contract_save', manual_save):
         runtime = ManualRuntime(os.path.abspath(sys.argv[1]), directory)
         try:
-            for addresses in runtime.state.addresses.values():
-                for row in addresses:
-                    row.append('88')
             if '--serve' in sys.argv:
-                runtime.state.omit_freight_unit = '--omit-4090' in sys.argv
                 stop = threading.Event()
                 for sig in (signal.SIGINT, signal.SIGTERM):
                     signal.signal(sig, lambda *_: stop.set())
@@ -160,9 +160,7 @@ def main():
                                       customers=lb.CUSTOMER_NAMES, contracts={'48': 'LOOPBACK-48'})), flush=True)
                 stop.wait()
             else:
-                frozen = lb.Client(runtime.bridge_url).get('/v1/customers/7/shipping-addresses')[1]['addresses'][1]
-                exercise(runtime)
-                verify(runtime, frozen)
+                verify(runtime)
         finally:
             runtime.close()
 

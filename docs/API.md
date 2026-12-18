@@ -580,7 +580,7 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
 | `ZB_SHIPPING_ADDRESSES_ENABLED` | 关 | 普通构建可启用客户列表，需配置 Web 读取身份及 `ZB_ACCESS_TOKEN` 或 `ZB_SHIPPING_LIST_TOKEN_FILE` |
 | `ZB_SHIPPING_LIST_TOKEN_FILE` | — | 受限普通文件（Unix 权限 0400/0600），读入单行非空 Bearer；仅授权客户地址 GET，不启用其他接口鉴权。设置 `ZB_ACCESS_TOKEN` 时列表采用全局令牌 |
 | ZB_SHIPPING_CONTRACT_ENABLED | 关 | 合同地址 GET 同时要求列表开关、全局 ZB_ACCESS_TOKEN、ZB_SAVE_USER 和 ZB_SAVE_PASSWORD。全局鉴权影响所有调用方，启用前同步客户端配置 |
-| ZB_SHIPPING_ADDRESS_WRITE_ENABLED | 关 | 仅隔离模拟器可写。真实条件保存与锁释放待验证 |
+| ZB_SHIPPING_ADDRESS_WRITE_ENABLED | 关 | 仅隔离模拟器可写。正式写入恒关闭（主 PUT 与 /manual 手动改址均不例外）：未确认正式提交无法安全核销，设置本开关为 1 也不能开启正式写入，详见「未确认提交与只读对账」 |
 
 - `features.shipping_addresses.observation_enabled` 表示独立核对开关。`trusted_creation_enabled` 和 `approval_submission_enabled` 目前均为 `false`。下游在建单前核对能力，缺失或为假时不得自动新增并接续设址。原始转发接口不会代调用方执行该预检。
 - `GET /healthz` 的 `features.shipping_addresses.{contract_version,simulator,read_enabled,write_enabled}`
@@ -685,7 +685,7 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
 
 #### PUT /v1/contracts/{ord}/shipping-address/manual
 
-普通构建按经办人选址保存。`GET /v1/contracts/capabilities` 要求 `shipping.list/read/manual_write` 均为 true。`write_guard=none`，最后一次读取到提交之间的并发保护依赖智邦。健康检查 `features.shipping_addresses.manual_write_enabled` 表示配置可用。
+仅测试专用离线模拟器可用（`cargo build --features shipping-simulator` 且显式 `--shipping-simulator`）。普通构建即使设置 `ZB_SHIPPING_MANUAL_ENABLED=1` 也恒返回 `500 config_error`：与主写入入口一致，正式写入的未确认提交无法安全核销，落盘待对账记录将永久阻断该合同。`GET /v1/contracts/capabilities` 的 `shipping.manual_write` 仅在模拟器且开关打开时为 true。健康检查 `features.shipping_addresses.manual_write_enabled` 同口径。
 
 经办人在开单时选一次，销售端冻结客户、地址键和版本。合同归属确认并完成明细补写后，GET 当前合同地址，获取 `address_revision` 和 `contract_version`。空址用 false。已有地址由经办人看过当前值后明确换址才传 true。留空跳过调用。含地区的地址版本绑定地区和备注，升级后需刷新旧缓存。
 
@@ -702,7 +702,7 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
 }
 ```
 
-200 返回与 GET 同结构，含版本、地址修订及五项快照。409 查看错误码并重新读取。结果不明或 502/504 时仅 GET 对账，保留待核记录，禁止自动重发。正式页面保存回执目前要求 HTTP 200 和正文 `保存成功`，并要求独立读取匹配地址引用、地区、五项、备注及其他业务字段。
+200 返回与 GET 同结构，含版本、地址修订及五项快照。409 查看错误码并重新读取。结果不明或 502/504 时仅 GET 对账，保留待核记录，禁止自动重发。正式写入恒关闭（全部开关与凭据齐备仍返回 `500 config_error`）；下述回执要求（HTTP 200 和正文 `保存成功`，及独立读取匹配地址引用、地区、五项、备注及其他业务字段）是隔离验证固化的语义记录，正式路径不会执行保存。
 
 #### PUT /v1/contracts/{ord}/shipping-address
 
@@ -762,8 +762,8 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
    （`502 upstream_error` / `404 not_found`）。这些均发生在提交前，不写任何数据；不调用反审/重审。
    真实页目前只有 `addressId/receiver/Areaid` 可保存，因此快照列写前检查会在真实结构上返回
    `state_conflict`；只有测试离线模拟器可继续写入。
-3. 同一上游及 `ord` 在「来源预检 → 合同读/复读 → 提交 → 回读」期间持有独占文件锁。同机共享状态目录的第二个并发 `PUT` 直接返回 `409 state_conflict`，零出站。锁或状态目录不可用、记录损坏、保存前落盘失败同样拒绝提交。真实上游因缺少可靠锁/条件更新证据仍硬禁用，真实进程不会打开
-   `view=Modify` 或提交保存。
+3. 同一上游及 `ord` 在「来源预检 → 合同读/复读 → 提交 → 回读」期间持有独占文件锁。同机共享状态目录的第二个并发 `PUT` 直接返回 `409 state_conflict`，零出站。锁或状态目录不可用、记录损坏、保存前落盘失败同样拒绝提交。正式写入恒关闭：除缺少可靠锁/条件更新证据外，未确认正式提交的待对账记录无法安全核销（正式保存回执无逐次令牌、提交版本为常量摘要），一旦落盘将永久阻断该合同，因此真实进程不会打开
+   `view=Modify` 或提交保存，即使全部环境开关与凭据齐备也返回 `500 config_error`。
 4. 隔离模拟器重建整单表单，仅更新地址网格的五个收件字段。两次预读分别校验表头和全部网格，缺值、歧义包装、缺格、重复或不可保存列、表格声明与数据不一致等无法无损保留的情况返回 `502 upstream_error`。两次生成的表单不同则返回 `409 state_conflict`。两种情况均不提交。
    写请求只发送**一次**；即使响应是登录页/会话失效也只会标记会话失效并回读对账，绝不自动重发
    保存 POST。
@@ -783,6 +783,7 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
 
 - POST 前在 `ZB_STATE_DIR/shipping-writes-v1` 以独占创建方式写入 `.pending`，文件和目录均同步后才发送。每条 81 字节，含 16 字节随机代号、客户与目标五项及整单基线和本次提交版本的 SHA-256 摘要、格式字节及绑定文件键的校验摘要。异版、版本未知、旧 80 字节格式、残缺或校验失败均不核销。未确认时后续合法 PUT 一律 `409 state_conflict`，零上游请求。两次写前复读均先检查版本，再判断同址幂等。
 - 仅在写请求结束后发起的独立 GET 可核销同一次待对账记录。它只读取上游详情，要求目标五项、客户、单行无额外内容及整单基线同时匹配。GET 返回 `200` 仅表示当前地址可读，空地址、只匹配五项或其他字段变化均不能解除阻止。核销不会补写或触发重试。无法确认时保持阻止并交人工核对整单与提交记录。
+- 核销仅限测试专用离线模拟器：模拟器把逐次 `__commit_version` 令牌回显为保存后的版本，GET 重算摘要能归因到同一次提交。正式保存回执没有逐次令牌，待核摘要的提交版本是常量 `formal-singleflight`，GET 无法区分「本次写入落地」与「他人或人工造成相同终态」，也不能验证正式写入的地址引用绑定，因此正式待对账记录不可安全核销，正式写入（含 `/manual` 手动改址入口）保持恒关闭。
 - 待对账记录无自动过期。同机重启须复用原持久目录与上游 origin。模拟器以规范化协议、主机和端口代表单账套，连同合同号散列成文件键，不按登录账号分锁。相同 origin 下不同路径保守共用锁。不同目录、别名、端口、跨机或不支持可靠文件锁的共享存储不提供协调保证。真实账套标识、其他写入方及上游条件更新仍未验证，生产门禁保持关闭。
 
 ### GET /v1/fields/{dbname}/options
