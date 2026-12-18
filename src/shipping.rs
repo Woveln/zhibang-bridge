@@ -3353,6 +3353,97 @@ mod tests {
     }
 
     #[test]
+    fn contract_form_named_groups_keep_strict_rejections_beyond_parent_values() {
+        // PR #27（main）已确认分组 dbname 是布局元数据、父值分组按独立字段与子字段
+        // 一并保留（生产 502 根因随之解除）。本回归钉住其安全边界：父值无法无损
+        // 还原、父值分组缺 dbname、子字段与表头重名，都必须在任何保存 POST 之前
+        // 拒绝，整单无损保留语义不被削弱。
+        let root_with = |group: Value| {
+            let mut root =
+                contract_page(vec![json!(["", "", "", "", "", ""])], "TS1", "modify").root;
+            root["groups"][0]["fields"]
+                .as_array_mut()
+                .unwrap()
+                .insert(0, group);
+            contract_page_with_root(root, "TS1", "modify")
+        };
+        let desired = ShippingSnapshot {
+            recipient: Some("张三".into()),
+            mobile: None,
+            phone: None,
+            address: None,
+            postal_code: None,
+        };
+        let build = |page: &ContractPage| {
+            let info = parse_contract_address_info(&page.root).unwrap();
+            build_shipping_form(page, &info, &desired, None)
+        };
+        let group = json!({
+            "dbname": "companydiv",
+            "children": [
+                {"dbname": "bz", "value": ""},
+                {"dbname": "xxdj", "value": "1"}
+            ]
+        });
+
+        // 无值 dbname 分组：递归子字段，不提交分组名（生产 502 回归核心）。
+        let form = build(&root_with(group.clone())).unwrap();
+        let field = |name: &str| {
+            form.iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.as_str())
+        };
+        assert_eq!(field("b_f_sv_bz"), Some(""));
+        assert_eq!(field("b_f_sv_xxdj"), Some("1"));
+        assert!(!form.iter().any(|(key, _)| key == "b_f_sv_companydiv"));
+
+        // 父值分组：父值与子字段一并按独立字段保留（数值按表单文本传输）。
+        let mut valued = group.clone();
+        valued["value"] = json!(1);
+        let form = build(&root_with(valued)).unwrap();
+        assert_eq!(
+            form.iter()
+                .find(|(key, _)| key == "b_f_sv_companydiv")
+                .map(|(_, value)| value.as_str()),
+            Some("1")
+        );
+        assert_eq!(
+            form.iter()
+                .find(|(key, _)| key == "b_f_sv_xxdj")
+                .map(|(_, value)| value.as_str()),
+            Some("1")
+        );
+
+        // 严格拒绝：父值无法无损还原（对象、null、控制分隔符、带关联的包装、
+        // 畸形包装）仍在保存前拒绝，宁可 502 也不丢整单数据。
+        for bad in [
+            json!({"manual": true}),
+            Value::Null,
+            json!("x\u{1}y"),
+            json!("__json:{\"fieldvalue\":\"ok\",\"links\":[{}]}}"),
+            json!("__json:not-json"),
+        ] {
+            let mut valued = group.clone();
+            valued["value"] = bad;
+            let err = build(&root_with(valued)).unwrap_err();
+            assert_eq!(err.code, "upstream_error", "{err:?}");
+            assert!(err.message.contains("整单表单无法无损保留"), "{err:?}");
+        }
+
+        // 严格拒绝：父值分组缺 dbname；子字段与表头字段重名。
+        let mut no_name = group.clone();
+        no_name["value"] = json!("父级值");
+        no_name.as_object_mut().unwrap().remove("dbname");
+        let err = build(&root_with(no_name)).unwrap_err();
+        assert_eq!(err.code, "upstream_error", "{err:?}");
+
+        let mut duplicate = group;
+        duplicate["children"][0]["dbname"] = json!("rebate");
+        let err = build(&root_with(duplicate)).unwrap_err();
+        assert!(err.message.contains("整单表单无法无损保留"), "{err:?}");
+    }
+
+    #[test]
     fn contract_readback_state_is_parsed_without_approval_gate() {
         let page = contract_page(
             vec![json!([
