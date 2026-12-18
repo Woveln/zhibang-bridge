@@ -285,6 +285,7 @@ class LoopbackState:
             "approval": "无需审批",
             "uistate": "modify",
             "remark": remark,
+            "total": "0",
             "savetimestamp": "TS-%s-1" % ord_value,
             "timestamp_seq": 1,
             "address_rows": [blank_contract_address()],
@@ -312,6 +313,7 @@ class LoopbackState:
         contract['details'].update(Title=payload.get('Title', ''), Money1=total, FkDays='0',
                                    Intro2=remark, Intro4=payload.get('DeliveryAddress', ''),
                                    Intro5=payload.get('DeliveryWay', ''), contractlist=items)
+        contract['total'] = str(total)
         contract['columns'] = sorted({'sysIcusIInheritIdIidI4102', 'sysIcusIInheritIdIidI4023'}.union(*(line.keys() for line in items)))
         contract['contract_rows'] = [[str(line.get(k, '')) for k in contract['columns']] for line in items]
         return contract
@@ -344,6 +346,11 @@ def contract_page_root(contract):
             {"dbname": "CurSp", "value": contract.get('approver', '')},
         ])
     fields.extend([
+        {
+            "dbname": "total",
+            "title": "合同金额",
+            "value": str(contract.get("total", "0")),
+        },
         {
             "dbname": "remark",
             "title": "备注",
@@ -934,7 +941,7 @@ class LoopbackHandler(BaseHTTPRequestHandler):
                     zip(CONTRACT_ADDRESS_COLUMNS, address), addressId=contract.get('address_row_id', address[0]))],
                 **({'SpStatus': contract['approval'], 'CurSp': contract.get('approver', '')}
                    if not contract.get('omit_approval', False) else {}),
-                'contract_version': contract['savetimestamp'],
+                'contract_version': contract.get('stable_contract_version', contract['savetimestamp']),
                 'contractlist': contract.get('details', {}).get('contractlist', [])})
             envelope = {'Code': 200, 'Msg': 'OK', 'Data': detail, **contract.get('detail_status', {})}
         self._send_json(200, envelope)
@@ -1501,6 +1508,13 @@ def run_self_test(bridge_bin):
             step('第二客户创建绑定及独立回读')
             ord8 = create_and_receipt(client, state, 'LOOP-SECOND', CUSTOMER_NAMES[8], 8)
             path8 = '/v1/contracts/%s/shipping-address' % ord8
+            status, version = client.get(path8)
+            assert_ok_status(status, version, 200, '客户8设址前版本读取')
+            status, repeated_version = client.get(path8)
+            assert_ok_status(status, repeated_version, 200, '客户8重复版本读取')
+            assert_true(version['contract_version'] == repeated_version['contract_version'],
+                        '重复读取合同版本不稳定')
+            client.versions[ord8] = version['contract_version']
             status, result = client.put(path8, set_payload(8, addr8))
             assert_ok_status(status, result, 200, '客户8设址')
             status, result = client.get(path8)
@@ -1657,7 +1671,15 @@ def run_self_test(bridge_bin):
                 state.contracts[ord_blank]['ord'] = ord_blank
 
             step("首次设址成功 + 五字段回读 + 保留无关字段")
-            status, body = client.put("/v1/contracts/%s/shipping-address" % ord1, set_payload(7, addr1))
+            path1 = "/v1/contracts/%s/shipping-address" % ord1
+            status, version = client.get(path1)
+            assert_ok_status(status, version, 200, "首次设址前版本读取")
+            status, repeated_version = client.get(path1)
+            assert_ok_status(status, repeated_version, 200, "首次设址重复版本读取")
+            assert_true(version["contract_version"] == repeated_version["contract_version"],
+                        "首次设址重复读取合同版本不稳定")
+            client.versions[ord1] = version["contract_version"]
+            status, body = client.put(path1, set_payload(7, addr1))
             reply = assert_ok_status(status, body, 200, "首次设址")
             desired = expected_five("张三", "13800000000", None, "示例路 1 号", "310000")
             assert_true(five_fields(reply["shipping_address"]) == desired, "设址响应五字段不符", reply)
@@ -1683,7 +1705,11 @@ def run_self_test(bridge_bin):
 
             step("跨客户合同归属不符 -> customer_mismatch，未提交")
             before_save = state.counters["contract_save"]
-            status, body = client.put("/v1/contracts/%s/shipping-address" % ord_blank, set_payload(8, addr8))
+            mismatch_path = "/v1/contracts/%s/shipping-address" % ord_blank
+            status, mismatch_version = client.get(mismatch_path)
+            assert_ok_status(status, mismatch_version, 200, "客户归属反例版本读取")
+            client.versions[ord_blank] = mismatch_version["contract_version"]
+            status, body = client.put(mismatch_path, set_payload(8, addr8))
             expect_error(status, body, 409, "customer_mismatch")
             assert_true(state.counters["contract_save"] == before_save, "客户不符不得提交", state.counters)
 
@@ -1692,7 +1718,11 @@ def run_self_test(bridge_bin):
             ord_approved = create_and_receipt(client, state, "LOOP-APPROVED")
             with state.lock:
                 state.contracts[ord_approved]["approval"] = "审批通过"
-            status, body = client.put("/v1/contracts/%s/shipping-address" % ord_approved, set_payload(7, addr2))
+            approved_path = "/v1/contracts/%s/shipping-address" % ord_approved
+            status, approved_version = client.get(approved_path)
+            assert_ok_status(status, approved_version, 200, "审批通过合同版本读取")
+            client.versions[ord_approved] = approved_version["contract_version"]
+            status, body = client.put(approved_path, set_payload(7, addr2))
             reply = assert_ok_status(status, body, 200, "审批通过合同修改")
             assert_true(five_fields(reply["shipping_address"]) == desired2, "审批通过合同五字段不符", reply)
             assert_true(state.save_count_for(ord_approved) == 1, "审批通过合同应只提交一次", state.save_counts)
@@ -1701,8 +1731,12 @@ def run_self_test(bridge_bin):
             ord_no_approval_fields = create_and_receipt(client, state, "LOOP-NO-APPROVAL-FIELDS")
             with state.lock:
                 state.contracts[ord_no_approval_fields]["omit_approval"] = True
+            no_approval_path = "/v1/contracts/%s/shipping-address" % ord_no_approval_fields
+            status, no_approval_version = client.get(no_approval_path)
+            assert_ok_status(status, no_approval_version, 200, "无审批字段合同版本读取")
+            client.versions[ord_no_approval_fields] = no_approval_version["contract_version"]
             status, body = client.put(
-                "/v1/contracts/%s/shipping-address" % ord_no_approval_fields,
+                no_approval_path,
                 set_payload(7, addr2),
             )
             reply = assert_ok_status(status, body, 200, "无审批字段合同修改")
@@ -1716,7 +1750,11 @@ def run_self_test(bridge_bin):
                     ["0", "李四", "13900000000", "010-0", "示例路 2 号", "100000", "人工备注", "0"]
                 ]
             before_save = state.counters["contract_save"]
-            status, body = client.put("/v1/contracts/%s/shipping-address" % ord_manual, set_payload(7, addr2))
+            manual_path = "/v1/contracts/%s/shipping-address" % ord_manual
+            status, manual_version = client.get(manual_path)
+            assert_ok_status(status, manual_version, 200, "人工备注合同版本读取")
+            client.versions[ord_manual] = manual_version["contract_version"]
+            status, body = client.put(manual_path, set_payload(7, addr2))
             expect_error(status, body, 409, "address_conflict")
             assert_true(state.counters["contract_save"] == before_save, "人工备注不得覆盖", state.counters)
 
@@ -1734,8 +1772,12 @@ def run_self_test(bridge_bin):
             try:
                 state.redirect_target = 'http://127.0.0.1:%d' % sink.server_port
                 target = create_and_receipt(client, state, 'LOOP-OTHER')
+                target_path = '/v1/contracts/%s/shipping-address' % target
+                status, target_version = client.get(target_path)
+                assert_ok_status(status, target_version, 200, '不确定提交合同版本读取')
+                client.versions[target] = target_version['contract_version']
                 state.save_mode = 'redirect_other'
-                status, body = client.put('/v1/contracts/%s/shipping-address' % target, set_payload(7, addr2))
+                status, body = client.put(target_path, set_payload(7, addr2))
                 expect_error(status, body, 502, 'upstream_uncertain')
                 assert_true(state.save_count_for(target) == 1 and Sink.hits == 0, '跨端口重发')
             finally:
@@ -1749,10 +1791,14 @@ def run_self_test(bridge_bin):
                 ("readback_mismatch", 502, "readback_mismatch", ("对账",)),
             ]:
                 ord_case = create_and_receipt(client, state, "LOOP-" + mode.upper())
+                case_path = "/v1/contracts/%s/shipping-address" % ord_case
+                status, case_version = client.get(case_path)
+                assert_ok_status(status, case_version, 200, mode + "合同版本读取")
+                client.versions[ord_case] = case_version["contract_version"]
                 with state.lock:
                     state.save_mode = mode
                 status, body = client.put(
-                    "/v1/contracts/%s/shipping-address" % ord_case,
+                    case_path,
                     set_payload(7, addr2),
                 )
                 expect_error(status, body, expected_status, expected_code, hint_contains=needles)
@@ -1769,6 +1815,10 @@ def run_self_test(bridge_bin):
 
             step("提交后返回登录页：不重发写请求，仅回读并重新登录")
             ord_login = create_and_receipt(client, state, "LOOP-LOGIN-PAGE")
+            login_path = "/v1/contracts/%s/shipping-address" % ord_login
+            status, login_version = client.get(login_path)
+            assert_ok_status(status, login_version, 200, "登录页合同版本读取")
+            client.versions[ord_login] = login_version["contract_version"]
             before_login = state.counters["web_login"]
             with state.lock:
                 state.save_mode = "login_apply"
@@ -1782,6 +1832,10 @@ def run_self_test(bridge_bin):
 
             step("提交超时：已生效仅回读确认；未生效 504 且禁止重发")
             ord_timeout_ok = create_and_receipt(client, state, "LOOP-TIMEOUT-OK")
+            timeout_ok_path = "/v1/contracts/%s/shipping-address" % ord_timeout_ok
+            status, timeout_ok_version = client.get(timeout_ok_path)
+            assert_ok_status(status, timeout_ok_version, 200, "超时成功合同版本读取")
+            client.versions[ord_timeout_ok] = timeout_ok_version["contract_version"]
             with state.lock:
                 state.save_mode = "timeout_apply"
             status, body = client.put(
@@ -1792,6 +1846,10 @@ def run_self_test(bridge_bin):
             assert_true(state.save_count_for(ord_timeout_ok) == 1, "超时后不得重发", state.save_counts)
 
             ord_timeout_fail = create_and_receipt(client, state, "LOOP-TIMEOUT-FAIL")
+            timeout_fail_path = "/v1/contracts/%s/shipping-address" % ord_timeout_fail
+            status, timeout_fail_version = client.get(timeout_fail_path)
+            assert_ok_status(status, timeout_fail_version, 200, "超时失败合同版本读取")
+            client.versions[ord_timeout_fail] = timeout_fail_version["contract_version"]
             with state.lock:
                 state.save_mode = "timeout_no_apply"
             status, body = client.put(
@@ -1850,6 +1908,10 @@ def run_self_test(bridge_bin):
             runtime.start_bridge(peer_port)
             peer = Client('http://127.0.0.1:%s' % peer_port)
             ord_concurrent = create_and_receipt(client, state, "LOOP-CONCURRENT")
+            concurrent_path = "/v1/contracts/%s/shipping-address" % ord_concurrent
+            status, concurrent_version = client.get(concurrent_path)
+            assert_ok_status(status, concurrent_version, 200, "并发合同版本读取")
+            client.versions[ord_concurrent] = concurrent_version["contract_version"]
             with state.lock:
                 state.save_mode = "slow_apply"
             first_result = {}
@@ -1884,28 +1946,34 @@ def run_self_test(bridge_bin):
                 state.save_counts,
             )
 
-            step('整单改回后旧详情版本不可用于设址')
+            step('稳定业务字段变化后旧详情版本不可用于设址')
             target = create_and_receipt(client, state, 'LOOP-ABA')
             path = f'/v1/contracts/{target}/shipping-address'
-            frozen = client.versions[target]
+            status, frozen_reply = client.get(path)
+            assert_ok_status(status, frozen_reply, 200, 'ABA初始版本读取')
+            frozen = frozen_reply['contract_version']
             with state.lock:
                 contract = state.contracts[target]
-                for approval in ['待审批', '无需审批']:
-                    contract['approval'] = approval
-                    state.next_timestamp(contract)
+                contract['remark'] = '稳定字段变化'
             assert client.get(path)[1]['contract_version'] != frozen
-            expect_error(*client.put(path, set_payload(7, addr2)), 409, 'state_conflict')
+            expect_error(*client.request(
+                'PUT', path,
+                dict(set_payload(7, addr2), expected_contract_version=frozen),
+            ), 409, 'state_conflict')
             assert state.save_count_for(target) == 0
 
             step('最终保存锁内校验，提交后发生其他变更也不得认领')
-            for mode, status, code in [('race_revision', 409, 'state_conflict'),
+            for mode, expected_status, code in [('race_revision', 409, 'state_conflict'),
                                        ('race_source', 409, 'address_changed'),
                                        ('race_after', 502, 'readback_mismatch')]:
                 target = create_and_receipt(client, state, mode)
                 path = f'/v1/contracts/{target}/shipping-address'
                 with state.lock:
                     state.save_mode = mode
-                expect_error(*client.put(path, set_payload(7, addr2)), status, code)
+                status, mode_version = client.get(path)
+                assert_ok_status(status, mode_version, 200, mode + '合同版本读取')
+                client.versions[target] = mode_version['contract_version']
+                expect_error(*client.put(path, set_payload(7, addr2)), expected_status, code)
                 with state.lock:
                     state.addresses[7][1][1] = '李四'
                     assert state.save_count_for(target) == 1
@@ -1927,31 +1995,39 @@ def run_self_test(bridge_bin):
                 expect_error(*writer.request('PUT', path, payload), 409, 'state_conflict')
             assert before == state.counters and state.save_count_for(target) == 1
 
-            step('复读时同址换版不得幂等成功')
+            step('复读时合同字段变化不得幂等成功')
             target = create_and_receipt(client, state, 'LOOP-SAME-CHANGED')
             path = f'/v1/contracts/{target}/shipping-address'
-            payload = dict(set_payload(7, addr2), expected_contract_version=client.versions[target])
+            status, stable_before = client.get(path)
+            assert_ok_status(status, stable_before, 200, '同址换版前版本读取')
             with state.lock:
-                state.contracts[target]['change_after_read'] = True
+                state.contracts[target]['web_override'] = {'remark': '复读变化'}
+            payload = dict(set_payload(7, addr2), expected_contract_version=stable_before['contract_version'])
             expect_error(*client.request('PUT', path, payload), 409, 'state_conflict')
             assert state.save_count_for(target) == 0
 
             step('同版详情、空址、提交及双读回')
             target = create_and_receipt(client, state, 'LOOP-SAME')
             path = f'/v1/contracts/{target}/shipping-address'
-            frozen = client.versions[target]
             initial = client.get(path)[1]
+            frozen = initial['contract_version']
+            with state.lock:
+                state.contracts[target]['stable_contract_version'] = frozen
+            client.versions[target] = frozen
             assert initial['contract_version'] == frozen and initial['shipping_address'] is None
             observation = f'/v1/contracts/{target}/shipping-observation'
             request = {'expected_number': 'LOOP-SAME'}
             request['expected_non_address_digest'] = client.post(observation, request)[1]['non_address_digest']
             saved = assert_ok_status(*client.put(path, set_payload(7, addr2)), 200, '条件保存')
+            with state.lock:
+                state.contracts[target]['stable_contract_version'] = saved['contract_version']
             request['expected_contract_version'] = saved['contract_version']
             report = client.post(observation, request)[1]
-            expect_error(*client.post(observation, dict(request, expected_contract_version=frozen)), 502, 'upstream_error')
+            stale = client.post(observation, dict(request, expected_contract_version='stale-version'))
+            assert_true(stale[0] == 502 and stale[1]['error']['code'] == 'upstream_error', '错误详情版本应拒绝')
             assert report['non_address_matches'] and report['contract_version'] == saved['contract_version']
             detail = client.post('/v1/openapi/sales/contract/detail', {'ord': target})[1]['Data']
-            assert frozen != saved['contract_version'] == detail['contract_version'] == client.get(path)[1]['contract_version']
+            assert saved['contract_version'] == detail['contract_version'] == client.get(path)[1]['contract_version']
             assert detail['SpStatus'] == '无需审批' and detail['CurSp'] == ''
             assert five_fields(saved['shipping_address']) == five_fields(addr2)
             assert state.save_count_for(target) == 1

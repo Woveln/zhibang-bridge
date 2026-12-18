@@ -69,6 +69,7 @@ const CONTRACT_REVISION_FIELDS: &[&str] = &[
     "address",
     "rebate",
 ];
+const PRESERVE_VOLATILE_ROOT_FIELDS: &[&str] = &["savetimestamp"];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ShippingAddress {
@@ -1452,10 +1453,43 @@ fn contract_revision(context: &ContractContext) -> ApiResult<String> {
     Ok(hash_b64(stable.to_string().as_bytes()))
 }
 
+fn write_snapshot_unchanged(before: &Value, after: &Value) -> bool {
+    let mut before = before.clone();
+    let mut after = after.clone();
+    for root in [&mut before, &mut after] {
+        if let Some(object) = root.as_object_mut() {
+            for key in PRESERVE_VOLATILE_ROOT_FIELDS {
+                object.remove(*key);
+            }
+        }
+    }
+    matches!((preserve::baseline(&before), preserve::baseline(&after)), (Ok(a), Ok(b)) if a == b)
+}
+
+fn forms_equal_ignoring_save_token(
+    before: &[(String, String)],
+    after: &[(String, String)],
+) -> bool {
+    before
+        .iter()
+        .filter(|(key, _)| key != "__billsavetimestamp")
+        .eq(after.iter().filter(|(key, _)| key != "__billsavetimestamp"))
+}
+
 fn log_state_conflict(error: &ApiError, stage: &'static str, field: &'static str) {
     if error.status == axum::http::StatusCode::CONFLICT && error.code == "state_conflict" {
         tracing::warn!(target: "shipping", error_code = error.code, validation_stage = stage, field_name = field, "合同收货地址状态校验冲突");
     }
+}
+
+fn logged_state_conflict(
+    message: &'static str,
+    stage: &'static str,
+    field: &'static str,
+) -> ApiError {
+    let error = ApiError::conflict("state_conflict", message);
+    log_state_conflict(&error, stage, field);
+    error
 }
 
 #[derive(Deserialize)]
@@ -1747,7 +1781,7 @@ async fn readback_after_submit(
                     || target_matches_desired(&context.address, desired),
                     |source| target_matches_source(&context.address, source),
                 )
-                && preserve::unchanged(&before.page.root, &context.page.root) =>
+                && write_snapshot_unchanged(&before.page.root, &context.page.root) =>
         {
             Some(context)
         }
@@ -1831,9 +1865,11 @@ async fn save_address(
     let first_page = fetch_contract_modify_context(upstream, session, ord).await?;
     let expected_contract_version = request.expected_contract_version.trim();
     if contract_revision(&first_page)? != expected_contract_version {
-        let error = conflict("state_conflict", "合同版本已变化");
-        log_state_conflict(&error, "pre_write_contract_version", "contract_version");
-        return Err(error);
+        return Err(logged_state_conflict(
+            "合同版本已变化",
+            "pre_write_contract_version",
+            "contract_version",
+        ));
     }
     if first_page.page.uistate != "modify" {
         return Err(conflict(
@@ -1937,7 +1973,11 @@ async fn save_address(
         ));
     }
     if contract_revision(&second_page)? != expected_contract_version {
-        return Err(conflict("state_conflict", "合同版本已变化"));
+        return Err(logged_state_conflict(
+            "合同版本已变化",
+            "pre_write_second_contract_version",
+            "contract_version",
+        ));
     }
     if confirmation.is_some()
         && address_revision(ord, &second_page)? != address_revision(ord, &first_page)?
@@ -1950,7 +1990,7 @@ async fn save_address(
         target_matches_desired(&second_page.address, &desired)
     };
     if second_matches {
-        if !preserve::unchanged(&first_page.page.root, &second_page.page.root) {
+        if !write_snapshot_unchanged(&first_page.page.root, &second_page.page.root) {
             return Err(conflict("state_conflict", "复读发现非地址内容变化，未提交"));
         }
         return reply_from_context(ord, &second_page);
@@ -1995,7 +2035,9 @@ async fn save_address(
         &desired,
         formal_source,
     )?;
-    if form != initial_form || !preserve::unchanged(&first_page.page.root, &second_page.page.root) {
+    if !forms_equal_ignoring_save_token(&form, &initial_form)
+        || !write_snapshot_unchanged(&first_page.page.root, &second_page.page.root)
+    {
         return Err(conflict("state_conflict", "合同表单在复读期间变化，未提交"));
     }
 
@@ -2527,10 +2569,35 @@ mod tests {
             address_revision(116, &context_a).unwrap(),
             address_revision(116, &changed_address).unwrap()
         );
+        assert_ne!(
+            address_revision(116, &context_a).unwrap(),
+            address_revision(116, &changed_address).unwrap()
+        );
+        let form_a = vec![("__billsavetimestamp".into(), "TOKEN-A".into())];
+        let form_b = vec![("__billsavetimestamp".into(), "TOKEN-B".into())];
+        assert!(forms_equal_ignoring_save_token(&form_a, &form_b));
+        assert!(!forms_equal_ignoring_save_token(
+            &form_a,
+            &[
+                ("__billsavetimestamp".into(), "TOKEN-B".into()),
+                ("field".into(), "changed".into())
+            ]
+        ));
         assert_eq!(
             contract_revision(&context_a).unwrap(),
             contract_revision(&changed_address).unwrap()
         );
+    }
+
+    #[test]
+    fn write_snapshot_ignores_only_dynamic_save_token() {
+        let before = contract_page(vec![], "TOKEN-A", "modify");
+        let mut after = before.root.clone();
+        after["savetimestamp"] = json!("TOKEN-B");
+        assert!(write_snapshot_unchanged(&before.root, &after));
+
+        after["groups"][0]["fields"][2]["value"] = json!("changed");
+        assert!(!write_snapshot_unchanged(&before.root, &after));
     }
 
     #[test]
@@ -2561,14 +2628,16 @@ mod tests {
             .with_writer(move || sink.clone())
             .finish();
         let _guard = tracing::subscriber::set_default(subscriber);
-        let _ = conflict(
-            "state_conflict",
+        let _ = logged_state_conflict(
             "PRIVATE_VALUE / 13800000000 / PRIVATE_ADDRESS",
+            "pre_write_contract_version",
+            "contract_version",
         );
         let output = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
         assert!(output.contains("state_conflict"));
-        assert!(output.contains("validation"));
-        assert!(output.contains("contract_state"));
+        assert!(output.contains("pre_write_contract_version"));
+        assert!(output.contains("contract_version"));
+        assert!(!output.contains("\"validation_stage\":\"validation\""));
         assert!(!output.contains("PRIVATE_VALUE"));
         assert!(!output.contains("13800000000"));
         assert!(!output.contains("PRIVATE_ADDRESS"));
