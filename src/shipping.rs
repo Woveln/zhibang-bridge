@@ -69,6 +69,8 @@ const CONTRACT_REVISION_FIELDS: &[&str] = &[
     "address",
     "rebate",
 ];
+const CONTRACT_NUMERIC_REVISION_FIELDS: &[&str] =
+    &["total", "totalmoney", "amount", "tax", "discount", "rebate"];
 const PRESERVE_VOLATILE_ROOT_FIELDS: &[&str] = &["savetimestamp"];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -298,11 +300,7 @@ fn invalid(message: impl Into<String>) -> ApiError {
 }
 
 fn conflict(code: &'static str, message: impl Into<String>) -> ApiError {
-    let error = ApiError::conflict(code, message);
-    if code == "state_conflict" {
-        log_state_conflict(&error, "validation", "contract_state");
-    }
-    error
+    ApiError::conflict(code, message)
 }
 
 fn upstream_err(message: impl Into<String>) -> ApiError {
@@ -386,6 +384,39 @@ fn make_address_version(
 fn normalize_text(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn canonical_decimal(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    let (negative, digits) = match raw.as_bytes().first() {
+        Some(b'-') => (true, &raw[1..]),
+        Some(b'+') => (false, &raw[1..]),
+        _ => (false, raw),
+    };
+    let mut parts = digits.split('.');
+    let integer = parts.next()?;
+    let fraction = parts.next().unwrap_or("");
+    if parts.next().is_some()
+        || integer.is_empty()
+        || !integer.bytes().all(|b| b.is_ascii_digit())
+        || !fraction.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let integer = integer.trim_start_matches('0');
+    let integer = if integer.is_empty() { "0" } else { integer };
+    let fraction = fraction.trim_end_matches('0');
+    let zero = integer == "0" && fraction.is_empty();
+    Some(format!(
+        "{}{}{}",
+        if negative && !zero { "-" } else { "" },
+        integer,
+        if fraction.is_empty() {
+            String::new()
+        } else {
+            format!(".{fraction}")
+        }
+    ))
 }
 
 fn scalar_raw(value: &Value) -> Result<Option<String>> {
@@ -525,7 +556,13 @@ fn field_raw_text(value: Option<&Value>) -> Result<Option<String>> {
         if fieldvalue.is_some() && linked_title.is_some() && fieldvalue != linked_title {
             bail!("字段控件显示值与链接标题不一致");
         }
-        return Ok(fieldvalue.or(linked_title));
+        if value.get("fieldvalue").is_none() {
+            bail!("字段控件缺少主值");
+        }
+        if !matches!(links.map(Vec::as_slice), None | Some([])) {
+            bail!("字段控件主值缺失或带有链接内容");
+        }
+        return Ok(fieldvalue);
     }
     let Some(raw) = scalar_raw(value)? else {
         return Ok(None);
@@ -536,7 +573,21 @@ fn field_raw_text(value: Option<&Value>) -> Result<Option<String>> {
         if parsed.is_object() {
             return field_raw_text(Some(&parsed));
         }
-        return Ok(scalar_raw(&parsed["fieldvalue"])?.and_then(|v| normalize_text(&v)));
+        let object = parsed.as_object().context("字段值 __json 不是对象")?;
+        if object
+            .keys()
+            .any(|key| !matches!(key.as_str(), "fieldvalue" | "value" | "defvalue" | "links"))
+        {
+            bail!("字段值 __json 包含未知结构");
+        }
+        let fieldvalue = object
+            .get("fieldvalue")
+            .or_else(|| object.get("value"))
+            .or_else(|| object.get("defvalue"));
+        let Some(raw) = fieldvalue.map(scalar_raw).transpose()?.flatten() else {
+            return Ok(None);
+        };
+        return Ok(normalize_text(&raw));
     }
     Ok(normalize_text(&raw))
 }
@@ -1477,7 +1528,7 @@ fn contract_revision(context: &ContractContext) -> ApiResult<String> {
         let Some(dbname) = field.get("dbname").and_then(Value::as_str) else {
             continue;
         };
-        let key = dbname.to_ascii_lowercase();
+        let key = dbname.trim().to_ascii_lowercase();
         if !CONTRACT_REVISION_FIELDS.contains(&key.as_str()) || field["uitype"] == "listview" {
             continue;
         }
@@ -1488,6 +1539,15 @@ fn contract_revision(context: &ContractContext) -> ApiResult<String> {
                 upstream_err(format!("合同稳定字段 {key} 的值无法规范化：{err:#}"))
             })?
         };
+        let value = value.map(|value| {
+            if CONTRACT_NUMERIC_REVISION_FIELDS.contains(&key.as_str()) {
+                canonical_decimal(&value)
+                    .map(|number| format!("n:{number}"))
+                    .unwrap_or_else(|| format!("s:{}", value.trim()))
+            } else {
+                format!("s:{value}")
+            }
+        });
         if business.insert(key.clone(), value).is_some() {
             return Err(upstream_err(format!(
                 "合同页稳定字段 {key} 重复，无法生成合同版本"
@@ -1505,6 +1565,7 @@ fn write_snapshot_unchanged(before: &Value, after: &Value) -> bool {
     let mut before = before.clone();
     let mut after = after.clone();
     for root in [&mut before, &mut after] {
+        normalize_revision_fields(root);
         if let Some(object) = root.as_object_mut() {
             for key in PRESERVE_VOLATILE_ROOT_FIELDS {
                 object.remove(*key);
@@ -1512,6 +1573,46 @@ fn write_snapshot_unchanged(before: &Value, after: &Value) -> bool {
         }
     }
     matches!((preserve::baseline(&before), preserve::baseline(&after)), (Ok(a), Ok(b)) if a == b)
+}
+
+fn normalize_revision_fields(root: &mut Value) {
+    fn walk(fields: &mut [Value]) {
+        for field in fields {
+            let Some(object) = field.as_object_mut() else {
+                continue;
+            };
+            let key = object
+                .get("dbname")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            if CONTRACT_REVISION_FIELDS.contains(&key.as_str()) {
+                if let Some(value) = object.get("value") {
+                    let normalized = field_raw_text(Some(value)).ok().flatten().map(|value| {
+                        if CONTRACT_NUMERIC_REVISION_FIELDS.contains(&key.as_str()) {
+                            canonical_decimal(&value)
+                                .map(|number| format!("n:{number}"))
+                                .unwrap_or_else(|| format!("s:{}", value.trim()))
+                        } else {
+                            format!("s:{value}")
+                        }
+                    });
+                    object.insert("value".into(), json!(normalized));
+                }
+            }
+            if let Some(children) = object.get_mut("children").and_then(Value::as_array_mut) {
+                walk(children);
+            }
+        }
+    }
+    if let Some(groups) = root.get_mut("groups").and_then(Value::as_array_mut) {
+        for group in groups {
+            if let Some(fields) = group.get_mut("fields").and_then(Value::as_array_mut) {
+                walk(fields);
+            }
+        }
+    }
 }
 
 fn forms_equal_ignoring_save_token(
@@ -2726,6 +2827,29 @@ mod tests {
             contract_revision(&context_a).unwrap(),
             contract_revision(&changed_address).unwrap()
         );
+    }
+
+    #[test]
+    fn address_revision_is_stable_for_empty_contract_reads() {
+        let first = build_contract_context(contract_page(vec![], "TOKEN-A", "modify")).unwrap();
+        let second = build_contract_context(contract_page(vec![], "TOKEN-B", "modify")).unwrap();
+        assert!(matches!(first.address.state, TargetAddressState::Empty));
+        assert_eq!(
+            address_revision(116, &first).unwrap(),
+            address_revision(116, &second).unwrap()
+        );
+    }
+
+    #[test]
+    fn numeric_revision_fields_are_exact_and_text_fields_keep_text_semantics() {
+        assert_eq!(canonical_decimal(" 00012.3400 ").as_deref(), Some("12.34"));
+        assert_eq!(canonical_decimal("-000.000").as_deref(), Some("0"));
+        assert_eq!(
+            canonical_decimal("12345678901234567890.00000000000000001").as_deref(),
+            Some("12345678901234567890.00000000000000001")
+        );
+        assert_eq!(canonical_decimal("1.2x"), None);
+        assert_ne!("s:001.20", "s:1.2");
     }
 
     #[test]
