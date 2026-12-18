@@ -3202,6 +3202,19 @@ mod tests {
                 ),
             ]
         ));
+        // 键名来自表单结构时可能带空白，比较前需 trim，且仍忽略大小写。
+        assert!(forms_equal_ignoring_save_token(
+            &base("TS-1"),
+            &[
+                ("__billsavetimestamp".into(), "TOKEN-A".into()),
+                ("  b_f_sv_timestamp  ".into(), "TS-2".into()),
+                ("b_f_sv_title".into(), "同题".into()),
+                (
+                    "b_f_sv_contractlist".into(),
+                    "id\u{1}\u{3}num1\u{2}\u{4}64\u{1}\u{3}2".into(),
+                ),
+            ]
+        ));
         // 其余任何键的值变化（表头字段、明细/物流网格单元格）都是业务差异。
         for index in [2usize, 3] {
             for changed in ["3", ""] {
