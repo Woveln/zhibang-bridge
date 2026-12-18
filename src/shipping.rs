@@ -3488,7 +3488,8 @@ mod tests {
                     {"dbname": "editorNote", "uitype": "editorbox"},
                     {"dbname": "slectBzHl", "uitype": "textlabel", "value": "0", "defvalue": "0.5"},
                     {"dbname": "areaLabel", "uitype": "textlabel", "defvalue": "display text"},
-                    {"dbname": "@field_i__1", "uitype": "nullspace"}
+                    {"dbname": "@field_i__1", "uitype": "nullspace"},
+                    {"dbname": "btnSave", "uitype": "button", "defvalue": "保存"}
                 ]
             }),
         );
@@ -3517,8 +3518,9 @@ mod tests {
         // slectBzHl 的页面 value="0" 与实际提交值不同，不参与提交。
         assert_eq!(field("b_f_sv_slectBzHl"), Some("0.5"));
         assert_eq!(field("b_f_sv_areaLabel"), Some("display text"));
-        // nullspace 布局占位不出现在表单。
+        // nullspace 布局占位与 button 按钮控件不出现在表单。
         assert!(!form.iter().any(|(key, _)| key.contains("field_i")));
+        assert!(!form.iter().any(|(key, _)| key == "b_f_sv_btnSave"));
         // 既有字段照旧保留。
         assert_eq!(field("b_f_sv_company"), Some("7"));
         assert_eq!(field("b_f_sv_htid"), Some("HT-TEST-48"));

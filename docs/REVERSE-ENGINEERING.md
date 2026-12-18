@@ -438,12 +438,12 @@ PR #27/#28 合入后，人工设址 PUT 仍会在任何保存 POST 之前返回 
   按空串提交；`defvalue` 是布局默认值，**不能**代替 `value` 参与提交。
 - `textlabel`：提交的是渲染后的 `label.innerHTML`，其**初始化来源是 `defvalue`**；实测
   `slectBzHl` 的 PageInitParams `value` 与实际提交值不同，`value` 不参与 textlabel 提交。
-- `nullspace` 是布局占位（dbname 常以 `@` 开头，如 `@field_i__1`），不出现在
-  `Bill.getBillData`，重建时跳过不提交。
+- `nullspace` 是布局占位（dbname 常以 `@` 开头，如 `@field_i__1`），`button` 是页面按钮
+  控件；两者均不出现在 `Bill.getBillData`，重建时跳过不提交。
 - 网关实现见 `src/shipping/preserve.rs::leaf_text`：四种输入控件缺 value 按 `""` 重建；
   textlabel 取非 null `defvalue`（即 innerHTML 的初始化来源；缺/null `defvalue` 时无法从
   PageInitParams 确定渲染值，按 `reason=defvalue-absent/defvalue-null` 拒绝，不猜 `""`
-  也不用页面 value）；nullspace 跳过。显式 `value: null`、未知/缺失 uitype、对象/浮点值、
+  也不用页面 value）；nullspace/button 跳过。显式 `value: null`、未知/缺失 uitype、对象/浮点值、
   控制分隔符、畸形或带关联的 `__json` 包装仍全部在保存前拒绝；拒绝信息只携带
   dbname/uitype/reason，不含字段值。回归测试见
   `contract_form_rebuilds_browser_bill_values_for_modify_page_shape`（严格按可见模型语义的
@@ -451,8 +451,8 @@ PR #27/#28 合入后，人工设址 PUT 仍会在任何保存 POST 之前返回 
   `contract_form_keeps_strict_rejections_for_unknown_value_shapes` 与
   `shipping::preserve::browser_value_tests`。
 - 未验证边界（保持拒绝，不猜测）：textlabel 无非 null `defvalue` 时浏览器的实际提交值
-  （无法从 PageInitParams 确定 innerHTML）；`nullspace` 携带 value/children 的形态（按
-  分组/占位既有规则处理）；`button` 等其他 uitype 缺 value 的行为（无观察证据，不跳过
+  （无法从 PageInitParams 确定 innerHTML）；`nullspace`/`button` 携带 value/children 的
+  形态（按分组/占位既有规则处理）；其他 uitype 缺 value 的行为（无观察证据，不跳过
   不默认）。
 
 限定客户的本地只读候选验证了 `MainList/keyfield=id` 与一次列表 POST，12 列、`id` 首列、单页两行。浏览器加载后的模型有 14 列，正整数 `id` 为第十列。解析按列名匹配，`AllAddress` 含地区和详细地址。网页重复加载及独立候选的主键和五字段均一致。隐藏 `IsTelDefault` 的空串不推断为布尔。未保存合同选址后 `addressId=id`，`receiver.links[0].title` 为显示名，`fieldvalue` 为空。正式旧网关无此路由。

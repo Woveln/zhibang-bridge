@@ -129,8 +129,9 @@ impl<'a> Layout<'a> {
                     continue;
                 }
             }
-            // nullspace 是布局占位（dbname 常以 @ 开头），Bill.getBillData 不提交。
-            if field["uitype"].as_str() == Some("nullspace") {
+            // nullspace 是布局占位（dbname 常以 @ 开头），button 是页面按钮控件，
+            // 两者均不出现在 Bill.getBillData，重建时跳过不提交。
+            if matches!(field["uitype"].as_str(), Some("nullspace" | "button")) {
                 continue;
             }
             let key = name(field)?;
@@ -455,6 +456,7 @@ mod browser_value_tests {
     fn nullspace_layout_placeholders_are_never_submitted() {
         let fields = json!([
             {"dbname": "@field_i__1", "uitype": "nullspace"},
+            {"dbname": "btnSave", "uitype": "button", "defvalue": "保存"},
             {"dbname": "kept", "uitype": "textbox", "value": "v"}
         ]);
         let mut layout = Layout::default();
