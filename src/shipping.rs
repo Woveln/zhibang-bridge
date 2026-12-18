@@ -3430,6 +3430,29 @@ mod tests {
             assert!(err.message.contains("整单表单无法无损保留"), "{err:?}");
         }
 
+        // 边界：子字段缺 value（未知/缺失 uitype）或显式 null 仍在保存前拒绝；
+        // 普通输入控件缺 value 的浏览器取值规则由
+        // contract_form_rebuilds_browser_bill_values_for_modify_page_shape 钉住。
+        // 拒绝信息不携带字段值（不含 sentinel）。
+        let mut missing_value = group.clone();
+        missing_value["children"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("value");
+        let err = build(&root_with(missing_value)).unwrap_err();
+        assert_eq!(err.code, "upstream_error");
+        assert!(err
+            .message
+            .contains("dbname=bz uitype=<missing> reason=absent"));
+        assert!(!err.message.contains("sentinel"));
+
+        let mut null_value = group.clone();
+        null_value["children"][0]["value"] = Value::Null;
+        let err = build(&root_with(null_value)).unwrap_err();
+        assert!(err
+            .message
+            .contains("dbname=bz uitype=<missing> reason=null"));
+
         // 严格拒绝：父值分组缺 dbname；子字段与表头字段重名。
         let mut no_name = group.clone();
         no_name["value"] = json!("父级值");
@@ -3441,6 +3464,123 @@ mod tests {
         duplicate["children"][0]["dbname"] = json!("rebate");
         let err = build(&root_with(duplicate)).unwrap_err();
         assert!(err.message.contains("整单表单无法无损保留"), "{err:?}");
+    }
+
+    #[test]
+    fn contract_form_rebuilds_browser_bill_values_for_modify_page_shape() {
+        // 生产 Modify 页（Ord=132，只读观察，已在真实 DOM 直接运行 Bill.getBillData
+        // 核对；合成夹具不含真实值，严格按可见模型语义建模）表头叶控件的浏览器
+        // 取值规则：普通 textbox/hiddenbox/intbox/editorbox 缺 value 提交 ""，
+        // defvalue 不代替 value；textlabel 提交渲染后的 label.innerHTML（由
+        // defvalue 初始化），实测 slectBzHl 的 PageInitParams value="0" 与实际
+        // 提交值不同、不参与提交；nullspace 布局占位不出现在提交里。
+        let mut root = contract_page(vec![json!(["", "", "", "", "", ""])], "TS1", "modify").root;
+        let fields = root["groups"][0]["fields"].as_array_mut().unwrap();
+        fields.insert(
+            0,
+            json!({
+                "dbname": "companydiv",
+                "children": [
+                    {"dbname": "bz", "uitype": "textbox", "defvalue": "0.00"},
+                    {"dbname": "xxdj", "uitype": "textbox", "value": "1"},
+                    {"dbname": "hiddenFlag", "uitype": "hiddenbox"},
+                    {"dbname": "intDays", "uitype": "intbox", "defvalue": "30"},
+                    {"dbname": "editorNote", "uitype": "editorbox"},
+                    {"dbname": "slectBzHl", "uitype": "textlabel", "value": "0", "defvalue": "0.5"},
+                    {"dbname": "areaLabel", "uitype": "textlabel", "defvalue": "display text"},
+                    {"dbname": "@field_i__1", "uitype": "nullspace"},
+                    {"dbname": "btnSave", "uitype": "button", "defvalue": "保存"}
+                ]
+            }),
+        );
+        let page = contract_page_with_root(root, "TS1", "modify");
+        let info = parse_contract_address_info(&page.root).unwrap();
+        let desired = ShippingSnapshot {
+            recipient: Some("收件人".into()),
+            mobile: None,
+            phone: None,
+            address: None,
+            postal_code: None,
+        };
+        let form = build_shipping_form(&page, &info, &desired, None).unwrap();
+        let field = |name: &str| {
+            form.iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.as_str())
+        };
+        // 缺 value 的普通输入控件按浏览器 DOM 空值提交 ""，defvalue 不代替 value。
+        assert_eq!(field("b_f_sv_bz"), Some(""));
+        assert_eq!(field("b_f_sv_hiddenFlag"), Some(""));
+        assert_eq!(field("b_f_sv_intDays"), Some(""));
+        assert_eq!(field("b_f_sv_editorNote"), Some(""));
+        assert_eq!(field("b_f_sv_xxdj"), Some("1"));
+        // textlabel 提交渲染后的 label.innerHTML（由 defvalue 初始化）；
+        // slectBzHl 的页面 value="0" 与实际提交值不同，不参与提交。
+        assert_eq!(field("b_f_sv_slectBzHl"), Some("0.5"));
+        assert_eq!(field("b_f_sv_areaLabel"), Some("display text"));
+        // nullspace 布局占位与 button 按钮控件不出现在表单。
+        assert!(!form.iter().any(|(key, _)| key.contains("field_i")));
+        assert!(!form.iter().any(|(key, _)| key == "b_f_sv_btnSave"));
+        // 既有字段照旧保留。
+        assert_eq!(field("b_f_sv_company"), Some("7"));
+        assert_eq!(field("b_f_sv_htid"), Some("HT-TEST-48"));
+        assert_eq!(field("b_f_sv_rebate"), Some("PRIVATE_REBATE_SENTINEL"));
+        assert!(form.iter().any(|(key, _)| key == "b_f_sv_addresslist"));
+        assert!(form.iter().any(|(key, _)| key == "b_f_sv_contractlist"));
+    }
+
+    #[test]
+    fn contract_form_keeps_strict_rejections_for_unknown_value_shapes() {
+        // 没有浏览器行为证据的取值形态仍拒绝：未知/缺失 uitype 缺 value、
+        // 显式 null、对象/浮点值、无法确定渲染值的 textlabel（无/空 defvalue，
+        // 不猜 "" 也不用页面 value）、控制符 defvalue。宁可 502 也不把猜测值
+        // 写进整单。
+        let root_with = |field: Value| {
+            let mut root =
+                contract_page(vec![json!(["", "", "", "", "", ""])], "TS1", "modify").root;
+            root["groups"][0]["fields"]
+                .as_array_mut()
+                .unwrap()
+                .insert(0, field);
+            contract_page_with_root(root, "TS1", "modify")
+        };
+        let desired = ShippingSnapshot {
+            recipient: Some("收件人".into()),
+            mobile: None,
+            phone: None,
+            address: None,
+            postal_code: None,
+        };
+        let build = |page: &ContractPage| {
+            let info = parse_contract_address_info(&page.root).unwrap();
+            build_shipping_form(page, &info, &desired, None)
+        };
+        for bad in [
+            json!({"dbname": "plain", "uitype": "selectbox"}),
+            json!({"dbname": "plain"}),
+            json!({"dbname": "plain", "uitype": "textbox", "value": null}),
+            json!({"dbname": "label", "uitype": "textlabel", "value": "kept"}),
+            json!({"dbname": "label", "uitype": "textlabel"}),
+            json!({"dbname": "label", "uitype": "textlabel", "defvalue": null}),
+            json!({"dbname": "label", "uitype": "textlabel", "defvalue": ""}),
+            json!({"dbname": "label", "uitype": "textlabel", "defvalue": {"fieldvalue": "x"}}),
+            json!({"dbname": "plain", "uitype": "textbox", "value": 0.5}),
+            json!({"dbname": "label", "uitype": "textlabel", "defvalue": "a\u{1}b"}),
+        ] {
+            let err = build(&root_with(bad)).unwrap_err();
+            assert_eq!(err.code, "upstream_error", "{err:?}");
+            assert!(err.message.contains("整单表单无法无损保留"), "{err:?}");
+        }
+        // 拒绝信息只含 dbname/uitype/reason，不泄漏字段值。
+        let err = build(&root_with(json!({
+            "dbname": "rebate",
+            "uitype": "unknown",
+            "value": {"private": "SECRET"}
+        })))
+        .unwrap_err();
+        assert!(!err.message.contains("SECRET"), "{err:?}");
+        assert!(err.message.contains("uitype=unknown"), "{err:?}");
+        assert!(err.message.contains("reason=object"), "{err:?}");
     }
 
     #[test]

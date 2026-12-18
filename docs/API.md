@@ -772,7 +772,26 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
    `state_conflict`；只有测试离线模拟器可继续写入。
 3. 同一上游及 `ord` 在「来源预检 → 合同读/复读 → 提交 → 回读」期间持有独占文件锁。同机共享状态目录的第二个并发 `PUT` 直接返回 `409 state_conflict`，零出站。锁或状态目录不可用、记录损坏、保存前落盘失败同样拒绝提交。真实上游因缺少可靠锁/条件更新证据仍硬禁用，真实进程不会打开
    `view=Modify` 或提交保存。
-4. 隔离模拟器重建整单表单，仅更新地址网格的五个收件字段。两次预读分别校验表头和全部网格，缺值、歧义包装、缺格、重复或不可保存列、表格声明与数据不一致等无法无损保留的情况返回 `502 upstream_error`。两次生成的表单不同则返回 `409 state_conflict`。两种情况均不提交。
+4. 隔离模拟器重建整单表单，仅更新地址网格的五个收件字段。两次预读分别校验表头和全部网格。
+   表头叶控件取值仅接受有浏览器实测依据的形态（生产 Modify 页 `Bill.getBillData` 只读核对，
+   规则来源与未验边界见 [REVERSE-ENGINEERING.md](REVERSE-ENGINEERING.md) §3.7）：
+   - `textbox`/`hiddenbox`/`intbox`/`editorbox` 缺 `value`（absent value）→ 按空串 `""`
+     重建；`defvalue` 是布局默认值，**不代替** `value`；
+   - `textlabel` → 仅接受非空 `defvalue`（提交渲染后的 `label.innerHTML`，初始化来源是
+     `defvalue`；页面 `value` 可与实际提交值不同、不参与重建）；
+   - `button`（页面按钮）与 `nullspace`（布局占位，dbname 常以 `@` 开头）不出现在提交表单，
+     省略不提交；
+   - 带 `children` 的分组：`dbname` 是布局元数据，只递归子字段；分组自身带 `value` 时按独立
+     字段与子字段一并保留；有值控件按表单文本传输（字符串原样，整数/布尔转文本），`__json`
+     只接受明确字符串 `fieldvalue` 与可省略的空 `links`。
+   其余缺值（含缺/null/空 `defvalue` 的 `textlabel`）、显式 `null`、未知或缺失 `uitype`、
+   畸形或带关联包装，以及对象/浮点值、控制分隔符、父值无法无损还原、父值分组缺 dbname、
+   子字段与表头重名、表头字段重复、行宽与列数不符、表格声明与网格不一一对应、不可保存列等
+   无法无损保留的情况仍返回 `502 upstream_error`（fail closed，零提交，拒绝信息只含
+   dbname/uitype/原因分类、不含字段值）。两次生成的表单不同则返回 `409 state_conflict`。
+   两种情况均不提交。
+   真实正式写入口当前硬禁用，如实保留：本条规则变化不改变任何写入门禁，不代表生产写启用；
+   隔离模拟器写入仍仅限本机回环。
    写请求只发送**一次**；即使响应是登录页/会话失效也只会标记会话失效并回读对账，绝不自动重发
    保存 POST。
 5. 提交后：回读确认目标快照（客户归属一致且五个字段 `recipient/mobile/phone/address/postal_code`
