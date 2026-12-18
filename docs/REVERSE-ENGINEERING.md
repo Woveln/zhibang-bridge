@@ -504,6 +504,24 @@ JSON，含 `addresses` 组的 `addresslist`/`upDeliveryAddress` 与 `shipaddress
 - 未验证边界：`__uilayout` 对服务端地址表处理的实际作用；receiver 提交非空值时
   服务端的行为（已无必要：网关与浏览器一致提交空串）。
 
+**2026-12-19 Modify 页每读必变的动态令牌（`b_f_sv_TimeStamp`，Ord=132 只读诊断）**：网关
+两次只读复读 Modify 页（未提交任何保存）构建的整单表单 `forms_equal=false`、跨页稳定投影
+`revision_equal=true`、首差异键 `form_field="b_f_sv_TimeStamp"`；独立只读 GET 确认业务内容
+未变。结论：Modify 页除根 `savetimestamp` 外还有叶字段 `TimeStamp`（hiddenbox），两者都是
+**每次读取都重新生成的服务端动态令牌**；按浏览器真实提交语义，保存时提交当次页面的最新值
+（`__billsavetimestamp` 与 `b_f_sv_TimeStamp`），服务端用它做条件更新/重复提交判定，因此
+复读期间它们的变化不是业务冲突。网关语义（1:1 对齐浏览器、保留安全门）：复读对账只忽略
+这两个键（键名 trim + 忽略大小写），其余任何键的值或形状差异（含明细/物流网格单元格、
+表头字段）仍按业务冲突拒绝；正式路径不再对两次 Modify 读取做整树比较（每读必变的令牌与
+易变布局会必然误拒），改由「两页各自对 `expected_contract_version` 的稳定投影校验 + 表单
+对账」保证；最终提交表单仍带第二次读取（当次页面）的最新令牌，绝不删除该字段、不用旧值。
+模拟器协议不变（整树比较 + 整单基线，隔离夹具确定性）。回环 `manual_address.py` 开启
+`volatile_modify_tokens`：mock 每次 Modify 读取都重新生成根/叶令牌，验证正式写放行且提交
+最新令牌（断言 `__billsavetimestamp`/`b_f_sv_TimeStamp` 均为当次最新值）；业务字段（remark）
+在两次复读之间变化仍 409 零提交。未验证边界：服务端对 `b_f_sv_TimeStamp` 的具体校验语义
+（条件更新/重复提交判定的细节）；除 `savetimestamp` 与 `TimeStamp` 外是否还有其他每读必变
+键（实测仅见这两个；出现新的差异键时仍按业务冲突拒绝，`form_field` 诊断只输出键名）。
+
 限定客户的本地只读候选验证了 `MainList/keyfield=id` 与一次列表 POST，12 列、`id` 首列、单页两行。浏览器加载后的模型有 14 列，正整数 `id` 为第十列。解析按列名匹配，`AllAddress` 含地区和详细地址。网页重复加载及独立候选的主键和五字段均一致。隐藏 `IsTelDefault` 的空串不推断为布尔。未保存合同选址后 `addressId=id`，`receiver.links[0].title` 为显示名，`fieldvalue` 为空。正式旧网关无此路由。
 
 后续授权的专用零元单经 Web 选择地址、补齐明细必填物流说明，并在 `newApprovers_0` 选择本人后提交一次。候选由共享审批节点决定，个人审批权限不足以保证入选。网页详情通过 `receiver.links[0].title` 确认显示名，Bridge 转发 OpenAPI 详情中 `addresslist` 从空数组变一行，主键和五项、配送备注均与来源匹配，`SpStatus` 为待审批，`CurSp` 与指定人相符。账期、备注及五项计算字段亦有差异，前值类型未留存。详见 [脱敏差异表](SHIPPING-ADDRESSES.md)。Bridge 保存身份未执行此次提交。

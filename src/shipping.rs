@@ -1528,15 +1528,18 @@ fn address_revision(ord: u64, context: &ContractContext) -> ApiResult<String> {
 }
 
 fn revision_field_value(key: &str, raw: Option<String>) -> Option<String> {
-    raw.map(|value| {
-        if CONTRACT_NUMERIC_REVISION_FIELDS.contains(&key) {
+    let value = raw?;
+    if matches!(key, "person1" | "person2") && (value.trim().is_empty() || value.trim() == "0") {
+        return None;
+    }
+    if CONTRACT_NUMERIC_REVISION_FIELDS.contains(&key) {
+        return Some(
             canonical_decimal(&value)
                 .map(|number| format!("n:{number}"))
-                .unwrap_or_else(|| format!("s:{}", value.trim()))
-        } else {
-            format!("s:{value}")
-        }
-    })
+                .unwrap_or_else(|| format!("s:{}", value.trim())),
+        );
+    }
+    Some(format!("s:{value}"))
 }
 
 /// 跨页稳定合同投影：只哈希白名单业务字段。白名单字段的缺失、null、空串与空白串
@@ -1645,11 +1648,8 @@ fn write_snapshot_unchanged(before: &Value, after: &Value) -> bool {
 }
 
 fn normalize_revision_fields(root: &mut Value) {
-    fn walk(fields: &mut [Value]) {
-        for field in fields {
-            let Some(object) = field.as_object_mut() else {
-                continue;
-            };
+    fn walk(node: &mut Value) {
+        if let Some(object) = node.as_object_mut() {
             let key = object
                 .get("dbname")
                 .and_then(Value::as_str)
@@ -1658,40 +1658,51 @@ fn normalize_revision_fields(root: &mut Value) {
                 .to_ascii_lowercase();
             if CONTRACT_REVISION_FIELDS.contains(&key.as_str()) {
                 if let Some(value) = object.get("value") {
-                    let normalized = field_raw_text(Some(value)).ok().flatten().map(|value| {
-                        if CONTRACT_NUMERIC_REVISION_FIELDS.contains(&key.as_str()) {
-                            canonical_decimal(&value)
-                                .map(|number| format!("n:{number}"))
-                                .unwrap_or_else(|| format!("s:{}", value.trim()))
-                        } else {
-                            format!("s:{value}")
-                        }
-                    });
-                    object.insert("value".into(), json!(normalized));
+                    let normalized = if matches!(key.as_str(), "person1" | "person2")
+                        && preserve::is_empty_person(value)
+                    {
+                        None
+                    } else {
+                        field_raw_text(Some(value))
+                            .ok()
+                            .flatten()
+                            .and_then(|raw| revision_field_value(&key, Some(raw)))
+                            .map(|value| json!(value))
+                    };
+                    object.insert("value".into(), normalized.unwrap_or(Value::Null));
                 }
             }
-            if let Some(children) = object.get_mut("children").and_then(Value::as_array_mut) {
-                walk(children);
+            for key in ["groups", "fields", "children"] {
+                if let Some(values) = object.get_mut(key).and_then(Value::as_array_mut) {
+                    for value in values {
+                        walk(value);
+                    }
+                }
             }
         }
     }
-    if let Some(groups) = root.get_mut("groups").and_then(Value::as_array_mut) {
-        for group in groups {
-            if let Some(fields) = group.get_mut("fields").and_then(Value::as_array_mut) {
-                walk(fields);
-            }
-        }
-    }
+    walk(root);
 }
 
+/// 两次 Modify 读取之间的表单对账：忽略每次读取都会重新生成的动态令牌。
+/// `__billsavetimestamp`（页面根 savetimestamp）与 `b_f_sv_TimeStamp`（页面叶字段）
+/// 都是这类令牌——实机诊断（Ord=132，两次只读复读）：forms_equal=false、
+/// revision_equal=true、form_field="b_f_sv_TimeStamp"，独立只读 GET 确认业务未变。
+/// 按浏览器真实提交语义：保存时提交当次页面的最新 TimeStamp，服务端用它做
+/// 条件更新/重复提交判定，因此它每次读取的变化不是业务冲突；本函数只用于
+/// 复读对账，最终提交表单仍带 second_page 的最新值，绝不删除该字段。
+/// TimeStamp 键名比较 trim + 忽略大小写；其余任何键的值或形状差异仍是业务冲突。
 fn forms_equal_ignoring_save_token(
     before: &[(String, String)],
     after: &[(String, String)],
 ) -> bool {
+    fn volatile_form_key(key: &str) -> bool {
+        key == "__billsavetimestamp" || key.trim().eq_ignore_ascii_case("b_f_sv_TimeStamp")
+    }
     before
         .iter()
-        .filter(|(key, _)| key != "__billsavetimestamp")
-        .eq(after.iter().filter(|(key, _)| key != "__billsavetimestamp"))
+        .filter(|(key, _)| !volatile_form_key(key))
+        .eq(after.iter().filter(|(key, _)| !volatile_form_key(key)))
 }
 
 fn log_state_conflict(error: &ApiError, stage: &'static str, field: &'static str) {
@@ -2238,7 +2249,12 @@ async fn save_address(
         target_matches_desired(&second_page.address, &desired)
     };
     if second_matches {
-        if !write_snapshot_unchanged(&first_page.page.root, &second_page.page.root) {
+        // 正式：两次 Modify 读取的非地址业务一致性已由上方的 contract_revision（均须
+        // 等于 expected_contract_version）、uistate 与 customer_id 校验保证，不再对两
+        // 个 Modify 页做整树比较——每次读取都变的动态令牌（b_f_sv_TimeStamp 等）
+        // 与易变布局会让整树比较必然误拒（与 first_matches 幂等返回路径保持一致）。
+        // 模拟器：页面确定性，沿用整单基线比对。
+        if !formal && !write_snapshot_unchanged(&first_page.page.root, &second_page.page.root) {
             return Err(logged_state_conflict(
                 "复读发现非地址内容变化，未提交",
                 "reconcile_contract_snapshot",
@@ -2288,9 +2304,46 @@ async fn save_address(
         &desired,
         formal_source,
     )?;
-    if !forms_equal_ignoring_save_token(&form, &initial_form)
-        || !write_snapshot_unchanged(&first_page.page.root, &second_page.page.root)
+    // 两次 Modify 读取的复读对账。正式：提交表单就是本次写入的全部业务内容，
+    // 两式除动态令牌（__billsavetimestamp、b_f_sv_TimeStamp）外任何值或形状差异
+    // （含明细/物流等网格单元格）都是真实业务变化，必须拒绝；不再对两个 Modify
+    // 页做整树比较，否则每次读取都变的动态令牌与易变布局会必然误拒（实机诊断：
+    // forms_equal=false、revision_equal=true、form_field="b_f_sv_TimeStamp"）。
+    // revision_equal 是冗余防线兼诊断输出：两页投影上方已各自对过
+    // expected_contract_version。模拟器页面确定性，沿用整单基线比对。
+    let forms_equal = forms_equal_ignoring_save_token(&form, &initial_form);
+    let revision_equal = matches!(
+        (contract_revision(&first_page), contract_revision(&second_page)),
+        (Ok(first), Ok(second)) if first == second
+    );
+    if !forms_equal
+        || (formal && !revision_equal)
+        || (!formal && !write_snapshot_unchanged(&first_page.page.root, &second_page.page.root))
     {
+        // 诊断只报首差异键名，不携带字段值：先找同键异值或缺键，再找另一侧多出的键。
+        let form_field = (!forms_equal).then(|| {
+            form.iter()
+                .find(|(key, value)| {
+                    initial_form
+                        .iter()
+                        .find(|(other, _)| other == key)
+                        .is_none_or(|(_, other_value)| other_value != value)
+                })
+                .or_else(|| {
+                    initial_form
+                        .iter()
+                        .find(|(key, _)| !form.iter().any(|(other, _)| other == key))
+                })
+                .map(|(key, _)| key.as_str())
+                .unwrap_or("<shape>")
+        });
+        tracing::warn!(
+            target: "shipping",
+            forms_equal,
+            revision_equal,
+            form_field,
+            "合同表单复读校验未通过"
+        );
         return Err(logged_state_conflict(
             "合同表单在复读期间变化，未提交",
             "reconcile_form_snapshot",
@@ -2805,6 +2858,7 @@ mod tests {
             json!({"dbname":"Intro", "uitype":"htmlfield", "value":"总备注"}),
             json!({"dbname":"Intro2", "uitype":"htmlfield", "value":""}),
             json!({"dbname":"Person1", "uitype":"htmlfield", "value":"经办人"}),
+            json!({"dbname":"Person2", "uitype":"textbox", "value":""}),
             // CKAccModel 是页面 UI 模式（Details=0、Modify=1），不得纳入稳定版本。
             json!({"dbname":"CKAccModel", "uitype":"selectbox", "value":"0"}),
             // 仅 Details 页存在的只读状态字段。
@@ -2832,6 +2886,7 @@ mod tests {
             json!({"dbname":"intro", "uitype":"textarea", "value":"总备注"}),
             json!({"dbname":"intro2", "uitype":"textarea", "value":"  "}),
             json!({"dbname":"person1", "uitype":"linkbox", "value":"经办人"}),
+            json!({"dbname":"person2", "uitype":"linkbox", "value":"0"}),
             json!({"dbname":"CKAccModel", "uitype":"selectbox", "value":"1"}),
         ]
     }
@@ -2880,6 +2935,7 @@ mod tests {
             ("invoicemode", json!("3")),
             ("intro", json!("总备注改")),
             ("person1", json!("另一人")),
+            ("person2", json!("另一关联人员")),
             ("htid", json!("HT-2026-002")),
             ("fkdays", json!("45")),
         ] {
@@ -3085,6 +3141,19 @@ mod tests {
         );
         assert_eq!(canonical_decimal("1.2x"), None);
         assert_ne!("s:001.20", "s:1.2");
+        assert_eq!(revision_field_value("person2", Some("0".into())), None);
+        assert_eq!(
+            revision_field_value("person2", Some("人员甲".into())),
+            Some("s:人员甲".into())
+        );
+        assert_eq!(
+            revision_field_value("title", Some("0".into())),
+            Some("s:0".into())
+        );
+        assert_eq!(
+            revision_field_value("money1", Some("0".into())),
+            Some("n:0".into())
+        );
     }
 
     #[test]
@@ -3096,6 +3165,114 @@ mod tests {
 
         after["groups"][0]["fields"][2]["value"] = json!("changed");
         assert!(!write_snapshot_unchanged(&before.root, &after));
+    }
+
+    /// 实机诊断（Ord=132，两次只读复读）：forms_equal=false、
+    /// revision_equal=true、form_field="b_f_sv_TimeStamp"，独立只读 GET 确认业务
+    /// 未变。TimeStamp 是每次读取都重新生成的服务端令牌（与根 savetimestamp 同类），
+    /// 浏览器保存时提交当次页面最新值；复读对账只忽略该键，其余任何差异仍是冲突。
+    #[test]
+    fn forms_equal_ignores_dynamic_timestamp_token_but_keeps_business_diffs() {
+        let base = |token: &str| {
+            vec![
+                ("__billsavetimestamp".into(), "TOKEN-A".into()),
+                ("b_f_sv_TimeStamp".into(), token.into()),
+                ("b_f_sv_title".into(), "同题".into()),
+                (
+                    "b_f_sv_contractlist".into(),
+                    "id\u{1}\u{3}num1\u{2}\u{4}64\u{1}\u{3}2".into(),
+                ),
+            ]
+        };
+        // 两个动态令牌各自变化：业务一致，必须放行。
+        assert!(forms_equal_ignoring_save_token(
+            &base("TS-1"),
+            &base("TS-2")
+        ));
+        // TimeStamp 键名大小写不敏感（dbname 大小写不影响过滤）。
+        assert!(forms_equal_ignoring_save_token(
+            &base("TS-1"),
+            &[
+                ("__billsavetimestamp".into(), "TOKEN-A".into()),
+                ("b_f_sv_TIMESTAMP".into(), "TS-2".into()),
+                ("b_f_sv_title".into(), "同题".into()),
+                (
+                    "b_f_sv_contractlist".into(),
+                    "id\u{1}\u{3}num1\u{2}\u{4}64\u{1}\u{3}2".into(),
+                ),
+            ]
+        ));
+        // 键名来自表单结构时可能带空白，比较前需 trim，且仍忽略大小写。
+        assert!(forms_equal_ignoring_save_token(
+            &base("TS-1"),
+            &[
+                ("__billsavetimestamp".into(), "TOKEN-A".into()),
+                ("  b_f_sv_timestamp  ".into(), "TS-2".into()),
+                ("b_f_sv_title".into(), "同题".into()),
+                (
+                    "b_f_sv_contractlist".into(),
+                    "id\u{1}\u{3}num1\u{2}\u{4}64\u{1}\u{3}2".into(),
+                ),
+            ]
+        ));
+        // 其余任何键的值变化（表头字段、明细/物流网格单元格）都是业务差异。
+        for index in [2usize, 3] {
+            for changed in ["3", ""] {
+                let mut after = base("TS-1");
+                after[index].1 = changed.into();
+                assert!(
+                    !forms_equal_ignoring_save_token(&base("TS-1"), &after),
+                    "index={index} changed={changed}"
+                );
+            }
+        }
+        // 键集差异（一侧多出或缺失键）同样拒绝。
+        let mut extra = base("TS-1");
+        extra.push(("b_f_sv_newfield".into(), "v".into()));
+        assert!(!forms_equal_ignoring_save_token(&base("TS-1"), &extra));
+        let missing: Vec<(String, String)> = base("TS-1")
+            .into_iter()
+            .filter(|(key, _)| key != "b_f_sv_title")
+            .collect();
+        assert!(!forms_equal_ignoring_save_token(&base("TS-1"), &missing));
+    }
+
+    #[test]
+    fn write_snapshot_normalizes_empty_person_link_sentinel() {
+        let mut before = contract_page(vec![], "TOKEN-A", "modify").root;
+        let mut after = before.clone();
+        before["groups"][0]["fields"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"dbname":"Person2", "uitype":"linkbox", "value":""}));
+        after["groups"][0]["fields"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"dbname":"Person2", "uitype":"linkbox", "value":"0"}));
+        assert!(write_snapshot_unchanged(&before, &after));
+
+        after["groups"][0]["fields"]
+            .as_array_mut()
+            .unwrap()
+            .last_mut()
+            .unwrap()["value"] = json!("person-id-7");
+        assert!(!write_snapshot_unchanged(&before, &after));
+    }
+
+    #[test]
+    fn write_snapshot_does_not_collide_person_value_with_internal_marker() {
+        let mut blank = contract_page(vec![], "TOKEN-A", "modify").root;
+        blank["groups"][0]["fields"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"dbname":"person1", "uitype":"linkbox"}));
+        let mut marker = blank.clone();
+        marker["groups"][0]["fields"]
+            .as_array_mut()
+            .unwrap()
+            .last_mut()
+            .unwrap()["value"] = json!("s:");
+        assert!(!write_snapshot_unchanged(&blank, &marker));
     }
 
     #[test]
@@ -4009,13 +4186,13 @@ mod tests {
         let options = json!(r#"__json:{"fieldvalue":"","source":{"options":[{"v":"1"}]}}"#);
         let initial_version = test_revision(multi_row_root());
         for (path, bad) in [
-            ("/groups/0/fields/5/value", options.clone()),
-            ("/layers/0/children/1/rows/1/2", options),
+            ("/groups/0/fields/4/value", options.clone()),
+            ("/layers/0/children/1/rows/1/2", json!({"manual":true})),
             (
-                "/groups/0/fields/6/value",
-                json!(r#"__json:{"fieldvalue":{"manual":true}}"#),
+                "/groups/0/fields/5/value",
+                json!(r#"__json:{"fieldvalue":{"manual":true},"source":{"options":[]}}"#),
             ),
-            ("/groups/0/fields/6/value", json!({"manual":true})),
+            ("/groups/0/fields/4/value", json!({"manual":true})),
             ("/layers/0/children/1/rows/1", json!(["65"])),
             ("/layers/0/children/2/rows/1", json!(["ok", "extra"])),
             ("/layers/0/children/2/rows/1/0", json!("x\u{1}\u{3}y")),
@@ -5103,6 +5280,177 @@ mod tests {
         );
         let state = shared.lock().unwrap();
         assert_eq!(state.save_count, 1);
+    }
+
+    /// 实机诊断复现（Ord=132，/manual replace_existing=true 场景）：两次 Modify
+    /// 只读复读之间仅每次读取都重新生成的动态令牌变化（叶字段 TimeStamp 与根
+    /// savetimestamp），稳定业务投影一致——正式写必须放行提交，且提交表单带
+    /// second_page 的最新 TimeStamp（服务端条件更新令牌，不删除、不用旧值）。
+    /// 真实业务变化（明细/物流网格单元格变化，不在合同版本白名单内）仍必须
+    /// 在提交前拒绝，零提交。
+    #[tokio::test]
+    async fn formal_reconcile_tolerates_per_fetch_timestamp_but_rejects_grid_change() {
+        for mode in ["timestamp", "business"] {
+            // 现场形态：已有地址 1（101/66），目标改地址 2（102/88）。
+            let mut first = formal_modify_root();
+            replace_address_rows(
+                &mut first,
+                &[
+                    "101".to_string(),
+                    "张三".to_string(),
+                    "13800000000".to_string(),
+                    String::new(),
+                    "示例路 1 号".to_string(),
+                    "310000".to_string(),
+                    String::new(),
+                    "66".to_string(),
+                ],
+            );
+            // 实测 Modify 页带每次读取都会变的 TimeStamp 叶字段。
+            first["groups"][0]["fields"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"dbname": "TimeStamp", "uitype": "hiddenbox", "value": "TS-FIRST"}));
+            let first_context = build_contract_context(
+                contracts::parse_contract_page(&synthetic_page(first.clone())).unwrap(),
+            )
+            .unwrap();
+            let mut second = first.clone();
+            // 复读时令牌更新：TimeStamp 与 savetimestamp 都换新，其余业务不变
+            // （business 模式额外改明细 num1 单元格：网格单元格不在合同版本白名单）。
+            let timestamp_field = second["groups"][0]["fields"]
+                .as_array_mut()
+                .unwrap()
+                .last_mut()
+                .unwrap();
+            timestamp_field["value"] = json!("TS-SECOND");
+            second["savetimestamp"] = json!("MODIFY-TS-SECOND");
+            if mode == "business" {
+                second["layers"][0]["children"][1]["rows"][0][1] = json!("3");
+            }
+            let mut state = MockState::new(vec![first, second]);
+            state.details_responses = vec![formal_details_root(
+                "跨页合同",
+                formal_details_target_cells("88"),
+            )];
+            // 正式确认不依赖正文恰为「保存成功」：HTTP 200 + 独立回读。
+            state.save.apply = false;
+            state.save.body = String::new();
+            let list = &mut state.list_responses[0];
+            list["headers"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"dbname":"areaId", "title":"地区"}));
+            for row in list["rows"].as_array_mut().unwrap() {
+                row.as_array_mut().unwrap().push(json!("88"));
+            }
+            let mut request = request_for(7, "102", &sample_snapshot_other());
+            request.expected_contract_version = contract_revision(&first_context).unwrap();
+            request.expected_address_version =
+                reference_version(&request.expected_address_version, "88", None);
+            let (base, shared) = shipping_mock(state).await;
+            let (cfg, session, upstream) = formal_runtime(&base);
+            // 与实机一致的 /manual 路径：确认替换已占用地址行。
+            let result = save_address(
+                &cfg,
+                &upstream,
+                &session,
+                48,
+                request,
+                Some((address_revision(48, &first_context).unwrap(), true)),
+            )
+            .await;
+            if mode == "business" {
+                let err = expect_error(result, 409, "state_conflict");
+                assert!(err.message.contains("合同表单在复读期间变化"), "{err:?}");
+                let state = shared.lock().unwrap();
+                assert_eq!(state.save_count, 0, "业务变化必须零提交");
+                assert!(journal::Slot::pending(&cfg, 48).is_none());
+                continue;
+            }
+            let reply = result.expect("令牌变化不是业务变化，必须放行提交");
+            assert_eq!(reply.shipping_address, Some(sample_snapshot_other()));
+            assert_eq!(reply.customer_id, 7);
+            assert!(
+                journal::Slot::pending(&cfg, 48).is_none(),
+                "回读确认后待核记录必须清除"
+            );
+            let state = shared.lock().unwrap();
+            assert_eq!(state.save_count, 1);
+            let body = state.last_save_form.as_deref().unwrap();
+            // 提交带 second_page 的最新动态令牌；地址引用三列与实机一致。
+            assert!(!body.contains("TS-FIRST"));
+            assert!(
+                mock_form_field(body, "b_f_sv_TimeStamp").as_deref() == Some("TS-SECOND"),
+                "提交必须带复读后的最新 TimeStamp"
+            );
+            assert!(
+                mock_form_field(body, "__billsavetimestamp").as_deref() == Some("MODIFY-TS-SECOND")
+            );
+            assert_eq!(parse_posted_address_cells(body).unwrap(), ["102", "", "88"]);
+            // 其余合同字段（含明细/物流网格与表头）仍整单保留。
+            assert!(mock_form_field(body, "b_f_sv_title").as_deref() == Some("跨页合同"));
+            assert!(mock_form_field(body, "b_f_sv_contractlist").is_some());
+        }
+    }
+
+    /// 正式幂等路径（PUT 无确认流）：复读发现地址已被并发写为目标时，非地址业务
+    /// 一致性由已各自对过 expected_contract_version 的稳定投影保证，不再对两个
+    /// Modify 页做整树比较——否则每次读取都变的动态令牌（TimeStamp、
+    /// savetimestamp）会让幂等命中误拒 409。命中必须零提交。
+    #[tokio::test]
+    async fn formal_second_read_idempotent_hit_tolerates_dynamic_tokens() {
+        let mut first = formal_modify_root();
+        first["groups"][0]["fields"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"dbname": "TimeStamp", "uitype": "hiddenbox", "value": "TS-FIRST"}));
+        let mut second = first.clone();
+        replace_address_rows(
+            &mut second,
+            &[
+                "102".to_string(),
+                "李四".to_string(),
+                "13900000000".to_string(),
+                "010-0".to_string(),
+                "示例路 2 号".to_string(),
+                "100000".to_string(),
+                String::new(),
+                "88".to_string(),
+            ],
+        );
+        let timestamp_field = second["groups"][0]["fields"]
+            .as_array_mut()
+            .unwrap()
+            .last_mut()
+            .unwrap();
+        timestamp_field["value"] = json!("TS-SECOND");
+        second["savetimestamp"] = json!("MODIFY-TS-SECOND");
+        let first_context = build_contract_context(
+            contracts::parse_contract_page(&synthetic_page(first.clone())).unwrap(),
+        )
+        .unwrap();
+        let mut state = MockState::new(vec![first, second]);
+        let list = &mut state.list_responses[0];
+        list["headers"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"dbname":"areaId", "title":"地区"}));
+        for row in list["rows"].as_array_mut().unwrap() {
+            row.as_array_mut().unwrap().push(json!("88"));
+        }
+        let mut request = request_for(7, "102", &sample_snapshot_other());
+        request.expected_contract_version = contract_revision(&first_context).unwrap();
+        request.expected_address_version =
+            reference_version(&request.expected_address_version, "88", None);
+        let (base, shared) = shipping_mock(state).await;
+        let (cfg, session, upstream) = formal_runtime(&base);
+        let reply = set_verified_address(&cfg, &upstream, &session, 48, request)
+            .await
+            .expect("并发已写目标地址且业务一致，应幂等返回");
+        assert_eq!(reply.shipping_address, Some(sample_snapshot_other()));
+        let state = shared.lock().unwrap();
+        assert_eq!(state.save_count, 0, "幂等命中必须零提交");
     }
 
     /// 正式待核记录：GET 命中目标地址时核销并允许幂等重试；未命中时保持阻断。

@@ -48,20 +48,52 @@ fn text(field: &Value, value: Option<&Value>) -> Result<String> {
         Some(Value::Bool(b)) => b.to_string(),
         _ => return Err(reject(field, value_reason(value))),
     };
-    let result = if let Some(encoded) = raw.strip_prefix("__json:") {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Cell {
-            fieldvalue: String,
-            #[serde(default)]
-            links: Vec<Value>,
-        }
-        let cell: Cell =
+    decode_text(field, raw)
+}
+
+fn grid_text(field: &Value, value: Option<&Value>) -> Result<String> {
+    if value.is_none_or(Value::is_null) && field["uitype"].is_null() {
+        return Ok(String::new());
+    }
+    let raw = match value {
+        None | Some(Value::Null) => return Ok(String::new()),
+        Some(Value::String(value)) => value.clone(),
+        Some(Value::Number(number)) => number.to_string(),
+        Some(Value::Bool(value)) => value.to_string(),
+        _ => return Err(reject(field, value_reason(value))),
+    };
+    if let Some(encoded) = raw.strip_prefix("__json:") {
+        let wrapped: Value =
             serde_json::from_str(encoded).map_err(|_| reject(field, "invalid-wrapper"))?;
-        if !(cell.links.is_empty() && !cell.fieldvalue.starts_with("__json:")) {
-            return Err(reject(field, "linked-wrapper"));
+        let Some(object) = wrapped.as_object() else {
+            return Err(reject(field, "invalid-wrapper"));
+        };
+        if object
+            .keys()
+            .any(|key| !matches!(key.as_str(), "fieldvalue" | "source"))
+        {
+            return Err(reject(field, "unknown-wrapper-key"));
         }
-        cell.fieldvalue
+        let Some(source) = object.get("source").and_then(Value::as_object) else {
+            return Err(reject(field, "missing-wrapper-source"));
+        };
+        if source.get("options").and_then(Value::as_array).is_none() {
+            return Err(reject(field, "missing-wrapper-options"));
+        }
+        if object.get("fieldvalue").is_some_and(|value| {
+            !matches!(value, Value::String(_) | Value::Number(_) | Value::Bool(_))
+        }) {
+            return Err(reject(field, "invalid-wrapper-fieldvalue"));
+        }
+    }
+    decode_text(field, raw)
+}
+
+fn decode_text(field: &Value, raw: String) -> Result<String> {
+    let result = if let Some(encoded) = raw.strip_prefix("__json:") {
+        let cell: Value =
+            serde_json::from_str(encoded).map_err(|_| reject(field, "invalid-wrapper"))?;
+        contracts::json_field_value(&cell)
     } else {
         raw
     };
@@ -104,6 +136,16 @@ fn leaf_text(field: &Value) -> Result<String> {
             uitype,
             Some("textbox" | "hiddenbox" | "intbox" | "editorbox")
         )
+    {
+        return Ok(String::new());
+    }
+    if matches!(
+        field["dbname"]
+            .as_str()
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("person1" | "person2")
+    ) && matches!(field.get("value"), Some(Value::String(value)) if value.trim() == "0")
     {
         return Ok(String::new());
     }
@@ -181,9 +223,43 @@ impl<'a> Layout<'a> {
     }
 }
 
+pub(super) fn is_empty_person(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::String(text) => text.trim().is_empty() || text.trim() == "0",
+        _ => false,
+    }
+}
+
 // 只排除保存时间戳和唯一地址表的行。保留字段是否存在及 JSON 类型，
 // 不用表单字符串比较，避免将数值 0、字符串 "0" 等视为相同。
 pub(super) fn baseline(root: &Value) -> Result<Value> {
+    fn normalize_person_sentinel(node: &mut Value) {
+        match node {
+            Value::Object(object) => {
+                let key = object
+                    .get("dbname")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_lowercase();
+                if matches!(key.as_str(), "person1" | "person2")
+                    && object.get("value").is_some_and(is_empty_person)
+                {
+                    object.remove("value");
+                }
+                for value in object.values_mut() {
+                    normalize_person_sentinel(value);
+                }
+            }
+            Value::Array(values) => {
+                for value in values {
+                    normalize_person_sentinel(value);
+                }
+            }
+            _ => {}
+        }
+    }
     fn clear_rows(node: &mut Value) -> usize {
         match node {
             Value::Object(obj) => {
@@ -201,6 +277,7 @@ pub(super) fn baseline(root: &Value) -> Result<Value> {
         }
     }
     let mut page = root.clone();
+    normalize_person_sentinel(&mut page);
     ensure!(clear_rows(&mut page) == 1, "地址表不唯一");
     page.as_object_mut()
         .context("页面根节点损坏")?
@@ -250,7 +327,16 @@ pub(super) fn form(
         let mut names = HashSet::new();
         ensure!(!grid.headers.is_empty(), "空表头");
         for header in grid.headers {
-            ensure!(names.insert(name(header)?.to_ascii_lowercase()), "列重复");
+            let key = header["dbname"].as_str().context("缺少 dbname")?;
+            // 这两种 UI 列占据行宽，但不参与保存；仍检查它们的重复键。
+            let readonly_ui = matches!(
+                (key, header["uitype"].as_str()),
+                ("@indexcol", Some("lvwindexcol")) | ("@allselectcol", Some("lvwallselectcol"))
+            ) && header.get("cansave") != Some(&Value::Bool(true));
+            if !readonly_ui {
+                name(header)?;
+            }
+            ensure!(names.insert(key.to_ascii_lowercase()), "列重复");
         }
         let columns = contracts::save_columns(grid);
         ensure!(!columns.is_empty(), "没有可保存列");
@@ -277,7 +363,11 @@ pub(super) fn form(
                 {
                     values.push(String::new());
                 } else {
-                    values.push(text(header, cells.get(*index))?);
+                    values.push(if id == contracts::CONTRACT_LIST {
+                        grid_text(header, cells.get(*index))?
+                    } else {
+                        text(header, cells.get(*index))?
+                    });
                 }
             }
             rows.push(values);
@@ -383,6 +473,211 @@ pub(super) fn form(
 mod browser_value_tests {
     use super::*;
     use serde_json::json;
+
+    fn page_with_ui_headers() -> Value {
+        // 按合同明细实际 UI 表头形态构造，全部业务值为合成数据。
+        json!({
+            "groups": [{"fields": [
+                {"dbname": "addresslist", "uitype": "listview", "value": ""},
+                {"dbname": "contractlist", "uitype": "listview", "value": ""},
+                {"dbname": "remark", "value": "keep"}
+            ]}],
+            "grids": [
+                {"id": "addresslist", "headers": [
+                    {"dbname": "receiver", "cansave": true},
+                    {"dbname": "mobile", "cansave": true},
+                    {"dbname": "phone", "cansave": true},
+                    {"dbname": "AllAddress", "cansave": true},
+                    {"dbname": "zip", "cansave": true}
+                ], "rows": []},
+                {"id": "contractlist", "headers": [
+                    {"dbname": "@indexcol", "uitype": "lvwindexcol", "cansave": false},
+                    {"dbname": "id", "cansave": true},
+                    {"dbname": "@allselectcol", "uitype": "lvwallselectcol"},
+                    {"dbname": "num1", "cansave": true}
+                ], "rows": [[1, "64", false, "2"]]}
+            ]
+        })
+    }
+
+    fn form_for_page(root: &Value) -> Result<Vec<(String, String)>> {
+        let info = parse_contract_address_info(root)?;
+        let desired = ShippingSnapshot {
+            recipient: Some("收件人".into()),
+            mobile: None,
+            phone: None,
+            address: None,
+            postal_code: None,
+        };
+        form(root, &info, &desired, None)
+    }
+
+    #[test]
+    fn form_skips_known_readonly_ui_headers_and_preserves_save_column_positions() {
+        let form = form_for_page(&page_with_ui_headers()).unwrap();
+        assert_eq!(
+            form,
+            vec![
+                ("b_f_sv_remark".into(), "keep".into()),
+                (
+                    "b_f_sv_addresslist".into(),
+                    "receiver\u{1}\u{3}mobile\u{1}\u{3}phone\u{1}\u{3}AllAddress\u{1}\u{3}zip\u{2}\u{4}收件人\u{1}\u{3}\u{1}\u{3}\u{1}\u{3}\u{1}\u{3}".into()
+                ),
+                (
+                    "b_f_sv_contractlist".into(),
+                    "id\u{1}\u{3}num1\u{2}\u{4}64\u{1}\u{3}2".into()
+                )
+            ]
+        );
+    }
+
+    #[test]
+    fn form_rejects_unknown_mismatched_and_saveable_ui_headers() {
+        for header in [
+            json!({"dbname": "@unknown", "uitype": "lvwindexcol", "cansave": false}),
+            json!({"dbname": "@indexcol", "uitype": "lvwallselectcol", "cansave": false}),
+            json!({"dbname": "@allselectcol", "uitype": "lvwindexcol", "cansave": false}),
+            json!({"dbname": "@indexcol", "cansave": false}),
+            json!({"dbname": "@allselectcol", "uitype": "unknown", "cansave": false}),
+            json!({"dbname": "@indexcol", "uitype": "lvwindexcol", "cansave": true}),
+            json!({"dbname": "@allselectcol", "uitype": "lvwallselectcol", "cansave": true}),
+        ] {
+            let mut root = page_with_ui_headers();
+            root["grids"][1]["headers"][0] = header.clone();
+            assert_eq!(
+                form_for_page(&root).unwrap_err().to_string(),
+                "无效字段名",
+                "{header}"
+            );
+        }
+    }
+
+    #[test]
+    fn form_with_ui_headers_still_rejects_row_width_mismatch() {
+        let mut root = page_with_ui_headers();
+        root["grids"][1]["rows"][0].as_array_mut().unwrap().pop();
+        assert_eq!(
+            form_for_page(&root).unwrap_err().to_string(),
+            "行宽与列数不符"
+        );
+    }
+
+    #[test]
+    fn form_with_ui_headers_still_rejects_duplicate_keys() {
+        for (index, header) in [
+            (2, json!({"dbname": "@indexcol", "uitype": "lvwindexcol"})),
+            (3, json!({"dbname": "ID", "cansave": true})),
+        ] {
+            let mut root = page_with_ui_headers();
+            root["grids"][1]["headers"][index] = header;
+            assert_eq!(form_for_page(&root).unwrap_err().to_string(), "列重复");
+        }
+    }
+
+    #[test]
+    fn form_with_ui_headers_still_requires_save_columns() {
+        let mut root = page_with_ui_headers();
+        for header in root["grids"][1]["headers"].as_array_mut().unwrap() {
+            header["cansave"] = json!(false);
+        }
+        assert_eq!(
+            form_for_page(&root).unwrap_err().to_string(),
+            "没有可保存列"
+        );
+    }
+
+    #[test]
+    fn baseline_normalizes_person_blank_forms_without_sentinel_collisions() {
+        let mut missing = page_with_ui_headers();
+        missing["groups"][0]["fields"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"dbname":"person1"}));
+        for value in [
+            json!(null),
+            json!(""),
+            json!(" \t"),
+            json!("0"),
+            json!(" 0 "),
+        ] {
+            let mut page = missing.clone();
+            page["groups"][0]["fields"][3]["value"] = value;
+            assert_eq!(baseline(&page).unwrap(), baseline(&missing).unwrap());
+        }
+        let mut ordinary = missing.clone();
+        ordinary["groups"][0]["fields"][3]["value"] = json!("s:");
+        assert_ne!(baseline(&ordinary).unwrap(), baseline(&missing).unwrap());
+        let mut numeric_zero = missing.clone();
+        numeric_zero["groups"][0]["fields"][3]["value"] = json!(0);
+        assert_ne!(
+            baseline(&numeric_zero).unwrap(),
+            baseline(&missing).unwrap()
+        );
+    }
+
+    #[test]
+    fn baseline_keeps_person_empty_rules_scoped_to_person_fields() {
+        let mut missing = page_with_ui_headers();
+        missing["groups"][0]["fields"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"dbname":"other"}));
+        let mut blank = missing.clone();
+        blank["groups"][0]["fields"][3]["value"] = json!(" ");
+        assert_ne!(baseline(&blank).unwrap(), baseline(&missing).unwrap());
+    }
+
+    #[test]
+    fn text_uses_contract_cell_serialization_for_null_float_and_wrappers() {
+        for (field, value, expected) in [
+            (
+                json!({"dbname":"unit"}),
+                json!("__json:{\"fieldvalue\":\"BOX\",\"source\":{\"options\":[{\"v\":\"BOX\"}]}}"),
+                "BOX",
+            ),
+            (
+                json!({"dbname":"unit"}),
+                json!("__json:{\"fieldvalue\":\"\",\"source\":{\"options\":[{\"v\":\"BOX\"}]}}"),
+                "BOX",
+            ),
+        ] {
+            assert_eq!(text(&field, Some(&value)).unwrap(), expected);
+        }
+        assert_eq!(
+            grid_text(&json!({"dbname":"quantity"}), Some(&json!(2.125))).unwrap(),
+            "2.125"
+        );
+        assert_eq!(
+            grid_text(&json!({"dbname":"optional"}), Some(&Value::Null)).unwrap(),
+            ""
+        );
+    }
+
+    #[test]
+    fn contract_grid_preserves_null_float_and_wrapped_saved_cells() {
+        let mut root = page_with_ui_headers();
+        root["grids"][1]["headers"] = json!([
+            {"dbname":"@indexcol", "uitype":"lvwindexcol"},
+            {"dbname":"id", "cansave":true},
+            {"dbname":"structCode", "cansave":true},
+            {"dbname":"num1", "cansave":true},
+            {"dbname":"unit", "cansave":true}
+        ]);
+        root["grids"][1]["rows"] = json!([[
+            0,
+            "64",
+            null,
+            2.125,
+            "__json:{\"fieldvalue\":\"BOX\",\"source\":{\"options\":[{\"v\":\"BOX\"}]}}"
+        ]]);
+        let form = form_for_page(&root).unwrap();
+        let encoded = &form
+            .iter()
+            .find(|(key, _)| key == "b_f_sv_contractlist")
+            .unwrap()
+            .1;
+        assert_eq!(encoded, "id\u{1}\u{3}structCode\u{1}\u{3}num1\u{1}\u{3}unit\u{2}\u{4}64\u{1}\u{3}\u{1}\u{3}2.125\u{1}\u{3}BOX");
+    }
 
     /// 生产 Modify 页（Ord=132）只读实测的 Bill.getBillData 取值规则
     /// （已在真实 DOM 直接运行核对，未写入）。

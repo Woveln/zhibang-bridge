@@ -38,6 +38,9 @@ def save(handler, body):
         contract = state.contracts[ident]
         assert keys == columns and '__commit_version' not in form
         assert field('__billsavetimestamp') == contract['savetimestamp']
+        # 生产实测（Ord=132）：每次 Modify 读取都重新生成叶字段 TimeStamp；
+        # 与真实浏览器一致，提交必须带第二次读取（当次页面）的最新令牌。
+        assert field('b_f_sv_TimeStamp') == contract['modify_stamp']
         assert field('b_f_sv_remark') == contract['remark']
         assert lb.parse_form_table(field('b_f_sv_contractlist'))[1] == contract['contract_rows']
         source, = [row for row in state.addresses[contract['customer_id']]
@@ -45,7 +48,7 @@ def save(handler, body):
         state.counters['contract_save'] += 1
         state.save_counts[ident] = state.save_count_for(ident) + 1
         contract['address_rows'] = [list(source)]
-        state.next_timestamp(contract)
+        state.next_modify_tokens(contract)
         mode, state.save_mode = state.save_mode, None
     if mode == 'timeout_apply':
         time.sleep(1.5)
@@ -97,6 +100,15 @@ def verify(runtime, frozen):
     assert current['shipping_address'] is None
     request = choose(current, second)
     assert client.request('PUT', path + '/manual', request, auth=False)[0] == 401
+    # 每读必变的动态令牌（根 savetimestamp 与叶字段 TimeStamp）不是业务变化，
+    # 但真实业务字段变化仍是冲突：两次写前复读之间 remark 变化（第一次读不变、
+    # 第二次读变化）必须 409 零提交（reconcile_form_snapshot 表单对账拦下）。
+    original_remark = state.contracts[48]['remark']
+    state.contracts[48]['change_remark_after_read'] = 2
+    status, body = put(request)
+    assert status == 409 and body['error']['code'] == 'state_conflict', body
+    assert state.save_count_for(48) == 0
+    state.contracts[48]['remark'] = original_remark
     status, result = put(request)
     assert status == 200 and result == read(), (status, result)
     assert result['shipping_address']['recipient'] == '李四'
@@ -159,6 +171,10 @@ def main():
             patch.object(lb.LoopbackHandler, '_handle_contract_save', save):
         runtime = ManualRuntime(os.path.abspath(sys.argv[1]), directory)
         try:
+            # 生产实测（Ord=132，2026-12-19 只读诊断）：Modify 页每次读取都重新
+            # 生成根 savetimestamp 与叶字段 TimeStamp；开启后本回环与真实 ERP
+            # 一样每读换令牌，验证正式改址容忍令牌变化且提交最新值。
+            runtime.state.volatile_modify_tokens = True
             for addresses in runtime.state.addresses.values():
                 for row in addresses:
                     row.append('88')

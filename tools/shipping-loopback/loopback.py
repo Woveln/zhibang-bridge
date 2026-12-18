@@ -258,6 +258,10 @@ class LoopbackState:
         self.next_ord = 49
         self.next_line_id = 65
         self.save_mode = None
+        # 生产实测（Ord=132，2026-12-19 只读诊断）：Modify 页每次读取都重新生成根
+        # savetimestamp 与叶字段 TimeStamp。默认关闭以保持既有回环语义；正式改址
+        # 回环（manual_address.py）开启，验证网关容忍每读必变令牌且提交最新值。
+        self.volatile_modify_tokens = False
         self.counters = {
             "web_login": 0,
             "api_login": 0,
@@ -322,6 +326,16 @@ class LoopbackState:
         contract["timestamp_seq"] += 1
         contract["savetimestamp"] = "TS-%s-%s" % (contract["ord"], contract["timestamp_seq"])
         return contract["savetimestamp"]
+
+    def next_modify_tokens(self, contract):
+        """每次 Modify 读取都重新生成的一对动态令牌（对齐生产 Ord=132 只读实测）。
+
+        根 savetimestamp 与叶字段 TimeStamp 同源递增但取值不同；浏览器保存提交
+        当次页面的最新值，网关正式路径同样提交第二次读取的令牌。
+        """
+        root_token = self.next_timestamp(contract)
+        contract["modify_stamp"] = "MTS-%s-%s" % (contract["ord"], contract["timestamp_seq"])
+        return root_token, contract["modify_stamp"]
 
     def save_count_for(self, ord_value):
         return self.save_counts.get(ord_value, 0)
@@ -612,6 +626,16 @@ class LoopbackHandler(BaseHTTPRequestHandler):
             if contract is None:
                 self._send_json(404, {"Msg": "contract not found"})
                 return
+            # 构造「两次写前复读之间发生真实业务变化」的回环场景：第 N 次 Modify
+            # 读取时改变备注（业务字段、不在跨页稳定版本白名单，只能被表单对账
+            # 拦下）。只在 Modify 读取上递减，Details 读取不消耗。
+            pending = contract.get('change_remark_after_read')
+            if pending is not None and query.get('view', [''])[0] == 'Modify':
+                if pending <= 1:
+                    del contract['change_remark_after_read']
+                    contract['remark'] = '复读业务变化'
+                else:
+                    contract['change_remark_after_read'] = pending - 1
             root = contract_page_root(contract)
             for field in root['groups'][0]['fields']:
                 if field['dbname'] in contract.get('web_override', {}):
@@ -619,6 +643,22 @@ class LoopbackHandler(BaseHTTPRequestHandler):
             if contract.pop('change_after_read', False):
                 contract['address_rows'] = [['0', *self.state.addresses[7][1][1:6], '', '0']]
                 self.state.next_timestamp(contract)
+            if self.state.volatile_modify_tokens and query.get('view', [''])[0] == 'Modify':
+                # 生产实测（Ord=132，2026-12-19 只读诊断）：Modify 页每次读取都重新
+                # 生成根 savetimestamp 与叶字段 TimeStamp（hiddenbox）；浏览器保存
+                # 提交当次页面的最新值。Details 页（无 view=Modify）未见该行为，
+                # 保持确定性，不猜测。
+                root_token, leaf_token = self.state.next_modify_tokens(contract)
+                root['savetimestamp'] = root_token
+                for field in root['groups'][0]['fields']:
+                    if field.get('dbname', '').strip().casefold() == 'timestamp':
+                        field['value'] = leaf_token
+                        break
+                else:
+                    root['groups'][0]['fields'].append({
+                        'dbname': 'TimeStamp', 'title': '保存令牌',
+                        'uitype': 'hiddenbox', 'value': leaf_token,
+                    })
         html = "<html><script>window.PageInitParams[0]=%s;</script></html>" % json.dumps(
             root, ensure_ascii=False
         )
