@@ -266,7 +266,19 @@ pub(super) fn form(
             ensure!(cells.len() == grid.headers.len(), "行宽与列数不符");
             let mut values = Vec::with_capacity(columns.len());
             for index in &positions {
-                values.push(text(&grid.headers[*index], cells.get(*index))?);
+                let header = &grid.headers[*index];
+                // Persisted formal address rows may contain a receiver linkbox with
+                // display-only links. The browser submits its hidden fieldvalue,
+                // which is empty after selecting an address. The formal source below
+                // supplies the authoritative address reference and snapshot checks.
+                if id == ADDRESS_LIST_ID
+                    && formal_source.is_some()
+                    && header["dbname"] == "receiver"
+                {
+                    values.push(String::new());
+                } else {
+                    values.push(text(header, cells.get(*index))?);
+                }
             }
             rows.push(values);
         }
