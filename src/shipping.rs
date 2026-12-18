@@ -3201,6 +3201,197 @@ mod tests {
         assert!(err.message.contains("不可保存"), "{err:?}");
     }
 
+    /// 2026-12-18 真实浏览器证据（ego-browser，生产 Modify 页只读运行 Bill.getBillData
+    /// 核对，未写入）：浏览器提交的 `b_f_sv_addresslist` 按 cansave 列序列化，空白行
+    /// 实测长度 35，恰等于 `addressId<FS>receiver<FS>Areaid<RS>0<FS><FS>0`——8 列表头
+    /// 本身 76 字符，任何包含 mobile/phone/AllAddress/zip/DeliveryRemark 的形态都
+    /// 远超 35；空白行 mobile 是空串而 Areaid 是 "0"，也排除了其他三列组合。选址后
+    /// 页面模型 `lvw_JsonData_addresslist` 仍是完整 8 列（addressId 数字、receiver
+    /// 是空 fieldvalue + title 链接、Areaid 保持 "0"），但那只是页面网格模型，
+    /// 不进入提交序列化。本测试钉住网关与浏览器一致的 cansave 三列整表编码。
+    #[test]
+    fn real_shape_contract_form_serializes_three_cansave_columns_like_browser() {
+        let root = json!({
+            "uistate": "modify",
+            "uistatetext": "修改",
+            "savetimestamp": "TS-REAL",
+            "groups": [
+                {"fields": [
+                    {"dbname": "Company", "title": "关联主客户", "value": "5890"},
+                    {"dbname": "SpStatus", "title": "审批状态", "value": "无需审批"}
+                ]},
+                {"fields": [
+                    {"dbname": "addresslist", "uitype": "listview", "value": ""},
+                    {"dbname": "contractlist", "uitype": "listview", "value": ""}
+                ]}
+            ],
+            "layers": [{"children": [
+                {
+                    "id": "addresslist",
+                    "headers": [
+                        {"dbname": "addressId", "title": "addressId", "display": "hidden", "cansave": true},
+                        {"dbname": "receiver", "title": "收件人姓名", "display": "editable", "cansave": true, "uitype": "linkbox"},
+                        {"dbname": "mobile", "title": "收件人手机", "display": "editable"},
+                        {"dbname": "phone", "title": "收件人电话", "display": "editable"},
+                        {"dbname": "AllAddress", "title": "收件人地址", "display": "editable"},
+                        {"dbname": "zip", "title": "邮编", "display": "editable"},
+                        {"dbname": "DeliveryRemark", "title": "备注", "display": "editable"},
+                        {"dbname": "Areaid", "title": "Areaid", "display": "hidden", "cansave": true}
+                    ],
+                    "rows": [[
+                        0,
+                        "__json:{\"fieldvalue\":\"\",\"links\":[]}",
+                        "",
+                        "",
+                        " ",
+                        "",
+                        "",
+                        "0"
+                    ]]
+                },
+                {
+                    "id": "contractlist",
+                    "headers": [{"dbname": "id", "cansave": true}],
+                    "rows": [["64"]]
+                }
+            ]}]
+        });
+        let page = contracts::parse_contract_page(&synthetic_page(root)).unwrap();
+        let context = build_contract_context(page).unwrap();
+        // 真实页引用写入前置校验：仅 addressId/receiver/Areaid 可保存。
+        writable_address_columns(&context.address.columns, true).unwrap();
+        let source = ShippingSource {
+            raw_id: "102".into(),
+            snapshot: sample_snapshot_other(),
+            area_id: Some("88".into()),
+            remark: None,
+        };
+        let form = build_shipping_form(
+            &context.page,
+            &context.address,
+            &source.snapshot,
+            Some(&source),
+        )
+        .unwrap();
+        let field = |name: &str| {
+            form.iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.as_str())
+        };
+        // 整表序列化与浏览器一致：cansave 三列列头 + 引用行，字段分隔 01 03、
+        // 行分隔 02 04；快照列不进入提交序列化。
+        assert_eq!(
+            field("b_f_sv_addresslist"),
+            Some(concat!(
+                "addressId",
+                "\u{1}\u{3}",
+                "receiver",
+                "\u{1}\u{3}",
+                "Areaid",
+                "\u{2}\u{4}",
+                "102",
+                "\u{1}\u{3}",
+                "李四",
+                "\u{1}\u{3}",
+                "88"
+            ))
+        );
+        // 整单 POST 的控制参数齐备；真实请求的 __uilayout 没有可稳定复现的取值，
+        // 且同端点的生产明细写入已证明不带 __uilayout 也能保存，不盲造。
+        assert_eq!(field("b_f_sv_contractlist"), Some("id\u{2}\u{4}64"));
+        assert_eq!(field("__cmdtag"), Some("__cmd_change"));
+        assert_eq!(field("__tempbillord"), Some("0"));
+        assert_eq!(field("__billsavetimestamp"), Some("TS-REAL"));
+        assert_eq!(field("__msgid"), Some("SysBillSave"));
+        assert_eq!(field("__ajaxsign"), Some("1"));
+        assert!(!form.iter().any(|(key, _)| key == "__uilayout"));
+    }
+
+    /// 2026-12-18 选址后真实页面模型（实测 `lvw_JsonData_addresslist`）：网格仍是
+    /// 完整 8 列——addressId 是数字、receiver 是空 fieldvalue + title 链接的
+    /// linkbox、mobile/phone/AllAddress 已回填、zip/DeliveryRemark 空串、
+    /// Areaid 保持 "0"。读取路径必须解析出完整五项快照并按主键识别引用；
+    /// Areaid 的 "0" 不是地区引用，不能当成已绑定地区。
+    #[test]
+    fn real_shape_selected_address_row_keeps_all_eight_page_columns() {
+        let root = json!({
+            "uistate": "view",
+            "uistatetext": "查看",
+            "savetimestamp": "TS-REAL",
+            "groups": [
+                {"fields": [
+                    {"dbname": "Company", "title": "关联主客户", "value": "5890"}
+                ]},
+                {"fields": [
+                    {"dbname": "addresslist", "uitype": "listview", "value": ""},
+                    {"dbname": "contractlist", "uitype": "listview", "value": ""}
+                ]}
+            ],
+            "layers": [{"children": [
+                {
+                    "id": "addresslist",
+                    "headers": [
+                        {"dbname": "addressId", "title": "addressId", "display": "hidden", "cansave": true},
+                        {"dbname": "receiver", "title": "收件人姓名", "uitype": "linkbox", "cansave": true},
+                        {"dbname": "mobile", "title": "收件人手机"},
+                        {"dbname": "phone", "title": "收件人电话"},
+                        {"dbname": "AllAddress", "title": "收件人地址"},
+                        {"dbname": "zip", "title": "邮编"},
+                        {"dbname": "DeliveryRemark", "title": "备注"},
+                        {"dbname": "Areaid", "title": "Areaid", "display": "hidden", "cansave": true}
+                    ],
+                    "rows": [[
+                        1198,
+                        "__json:{\"fieldvalue\":\"\",\"links\":[{\"title\":\"李四\",\"url\":\"\"}]}",
+                        "13900000000",
+                        "010-0",
+                        "示例路 2 号",
+                        "",
+                        "",
+                        "0"
+                    ]]
+                },
+                {
+                    "id": "contractlist",
+                    "headers": [{"dbname": "id", "cansave": true}],
+                    "rows": [["64"]]
+                }
+            ]}]
+        });
+        let info = parse_contract_address_info(&root).unwrap();
+        assert_eq!(info.rows.len(), 1);
+        assert_eq!(info.rows[0].address_key.as_deref(), Some("1198"));
+        // Areaid 保持 "0"：选址回填不产生地区引用。
+        assert_eq!(info.rows[0].area_key, None);
+        assert_eq!(info.rows[0].remark, None);
+        // 实测选址行 zip 为空串：快照 postal_code 为 None，其余四项齐备。
+        assert_eq!(
+            info.rows[0].snapshot,
+            ShippingSnapshot {
+                recipient: Some("李四".into()),
+                mobile: Some("13900000000".into()),
+                phone: Some("010-0".into()),
+                address: Some("示例路 2 号".into()),
+                postal_code: None,
+            }
+        );
+        assert!(matches!(
+            &info.state,
+            TargetAddressState::Occupied {
+                unknown_extra: false,
+                ..
+            }
+        ));
+        // 收件人显示名取 linkbox links[0].title，fieldvalue 为空。
+        assert_eq!(
+            contract_recipient(&json!(
+                "__json:{\"fieldvalue\":\"\",\"links\":[{\"title\":\"李四\",\"url\":\"\"}]}"
+            ))
+            .unwrap(),
+            Some("李四".into())
+        );
+    }
+
     #[test]
     fn contract_address_state_treats_remark_and_partial_as_occupied_not_empty() {
         let empty = contract_page(vec![json!(["", "", "", "", "", ""])], "TS1", "modify");

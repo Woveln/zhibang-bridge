@@ -784,6 +784,11 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
    - 带 `children` 的分组：`dbname` 是布局元数据，只递归子字段；分组自身带 `value` 时按独立
      字段与子字段一并保留；有值控件按表单文本传输（字符串原样，整数/布尔转文本），`__json`
      只接受明确字符串 `fieldvalue` 与可省略的空 `links`。
+   - 地址表 `b_f_sv_addresslist` 的整表编码对齐浏览器实测（2026-12-18 生产 Modify 页
+     只读运行 `Bill.getBillData`）：按 cansave 列序列化，真实页即 `addressId/receiver/Areaid`
+     三列、字段分隔 `01 03`、行分隔 `02 04`、空白行 0 哨兵；选址后页面网格模型虽是完整
+     8 列但不进入提交序列化。真实保存请求带 `__uilayout`，网关不发送（无可稳定复现的
+     取值，且服务端可省略，见 [REVERSE-ENGINEERING.md](REVERSE-ENGINEERING.md) §3.7）。
    其余缺值（含缺/null/空 `defvalue` 的 `textlabel`）、显式 `null`、未知或缺失 `uitype`、
    畸形或带关联包装，以及对象/浮点值、控制分隔符、父值无法无损还原、父值分组缺 dbname、
    子字段与表头重名、表头字段重复、行宽与列数不符、表格声明与网格不一一对应、不可保存列等
