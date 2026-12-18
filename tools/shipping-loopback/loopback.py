@@ -345,6 +345,15 @@ def contract_page_root(contract):
             },
             {"dbname": "CurSp", "value": contract.get('approver', '')},
         ])
+    # 跨页稳定业务字段白名单（生产 Ord=132 实证）：合同版本摘要跟踪这些字段。
+    fields.extend([
+        {"dbname": "Htid", "title": "合同编号", "value": contract['number']},
+        {"dbname": "Title", "title": "合同名称",
+         "value": contract.get('title', contract['details'].get('Title', ''))},
+        {"dbname": "Money1", "title": "合同金额", "value": str(contract.get("total", "0"))},
+        {"dbname": "FkDays", "title": "付款天数", "value": contract.get('fkdays', '0')},
+        {"dbname": "Intro2", "title": "备注2", "value": contract.get('intro2', '')},
+    ])
     fields.extend([
         {
             "dbname": "total",
@@ -1956,7 +1965,7 @@ def run_self_test(bridge_bin):
             frozen = frozen_reply['contract_version']
             with state.lock:
                 contract = state.contracts[target]
-                contract['remark'] = '稳定字段变化'
+                contract['intro2'] = '稳定字段变化'
             assert client.get(path)[1]['contract_version'] != frozen
             expect_error(*client.request(
                 'PUT', path,
@@ -2003,7 +2012,7 @@ def run_self_test(bridge_bin):
             status, stable_before = client.get(path)
             assert_ok_status(status, stable_before, 200, '同址换版前版本读取')
             with state.lock:
-                state.contracts[target]['web_override'] = {'remark': '复读变化'}
+                state.contracts[target]['web_override'] = {'Intro2': '复读变化'}
             payload = dict(set_payload(7, addr2), expected_contract_version=stable_before['contract_version'])
             expect_error(*client.request('PUT', path, payload), 409, 'state_conflict')
             assert state.save_count_for(target) == 0

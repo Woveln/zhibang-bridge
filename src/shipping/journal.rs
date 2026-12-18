@@ -192,9 +192,11 @@ impl Slot {
         Ok(())
     }
 
-    pub(super) fn reconcile(cfg: &Config, ord: u64, record: &Record) {
-        if let Ok(slot) = Self::lock(cfg, ord) {
-            let _ = slot.confirm(record);
-        }
+    // 必须在同一把锁下比较并删除。迟到 GET 即使目标摘要相同也不能核销新一代。
+    // 返回是否确实核销，供调用方记录日志。
+    pub(super) fn reconcile(cfg: &Config, ord: u64, record: &Record) -> bool {
+        Self::lock(cfg, ord)
+            .and_then(|slot| slot.confirm(record))
+            .is_ok()
     }
 }

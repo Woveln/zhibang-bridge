@@ -142,7 +142,9 @@ pub(super) fn digest(
     version: &str,
 ) -> Result<[u8; 32]> {
     ensure!(!version.trim().is_empty(), "缺少提交版本");
+    // 模拟器专属域标签：与正式写待核摘要（目标地址绑定）域分离，互不混淆。
     let bytes = serde_json::to_vec(&(
+        "simulator-shipping-pending-v1",
         context.customer_id,
         baseline(&context.page.root)?,
         target,

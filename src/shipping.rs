@@ -45,32 +45,39 @@ const PAGE_SIZE: u32 = 500;
 const MAX_PAGES: u32 = 50;
 const PAGE_PARAMS_MARKER: &str = "PageInitParams[0]=";
 const SHA256_B64_LEN: usize = 43;
+/// 跨页稳定业务字段白名单：`ContractDetails.ashx?ord=` 与 `contract.ashx?view=Modify`
+/// 两页真实共有、且取值经生产只读抽查（Ord=132，v2.0.13）逐字段核对一致的合同业务字段。
+/// 两页各自的 `uitype` 不同（company htmlfield/linkbox、title htmlfield/textbox、
+/// invoicemode selectbox/radioboxs 等），仅按 canonical 取值比较，不比较控件形态。
+/// 仅 Details 页出现的只读状态字段（spstatus/cursp/complete1name/mzt1/mzt2/planprestatus）、
+/// UI 模式字段（CKAccModel：Details=0、Modify=1）以及 savetimestamp 等动态字段一律不纳入，
+/// 否则 GET（Details 页）与 PUT 写前校验（Modify 页）的摘要必然不同，正式写入会被误判 409。
 const CONTRACT_REVISION_FIELDS: &[&str] = &[
     "company",
-    "spstatus",
-    "cursp",
-    "complete1name",
-    "mzt1",
-    "mzt2",
-    "planprestatus",
-    "remark",
-    "contractdate",
-    "begindate",
-    "enddate",
-    "paytype",
-    "currency",
-    "total",
-    "totalmoney",
-    "amount",
-    "tax",
-    "discount",
-    "invoicetype",
-    "invoice",
-    "address",
-    "rebate",
+    "htid",
+    "title",
+    "money1",
+    "extras",
+    "fkdays",
+    "chance",
+    "invoicemode",
+    "invoiceplan",
+    "paybackmode",
+    "intro",
+    "intro1",
+    "intro2",
+    "intro3",
+    "intro4",
+    "intro5",
+    "intro6",
+    "person1",
+    "person2",
 ];
-const CONTRACT_NUMERIC_REVISION_FIELDS: &[&str] =
-    &["total", "totalmoney", "amount", "tax", "discount", "rebate"];
+/// 金额/天数类字段按数值语义规范化（"12.00" 与 "12" 一致）；无法解析时退回文本语义。
+const CONTRACT_NUMERIC_REVISION_FIELDS: &[&str] = &["money1", "extras", "fkdays"];
+/// 正式写待核销摘要的域标签。摘要只绑定本次目标地址，不包含页面布局；
+/// 账本里仅落盘 32 字节摘要，不含任何 PII 明文。
+const FORMAL_PENDING_DOMAIN: &str = "formal-shipping-pending-v1";
 const PRESERVE_VOLATILE_ROOT_FIELDS: &[&str] = &["savetimestamp"];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1520,10 +1527,25 @@ fn address_revision(ord: u64, context: &ContractContext) -> ApiResult<String> {
     Ok(hash_b64(data.to_string().as_bytes()))
 }
 
-/// Hash only named business fields; page tokens, layout, and presentation metadata are volatile.
+fn revision_field_value(key: &str, raw: Option<String>) -> Option<String> {
+    raw.map(|value| {
+        if CONTRACT_NUMERIC_REVISION_FIELDS.contains(&key) {
+            canonical_decimal(&value)
+                .map(|number| format!("n:{number}"))
+                .unwrap_or_else(|| format!("s:{}", value.trim()))
+        } else {
+            format!("s:{value}")
+        }
+    })
+}
+
+/// 跨页稳定合同投影：只哈希白名单业务字段。白名单字段的缺失、null、空串与空白串
+/// 归一为同一「空」值，避免同页字段一边省略一边为 null 而误判冲突；字段重复或
+/// 包装畸形则拒绝。字段名比较 trim + lowercase，不比较 uitype/布局。
 fn contract_revision(context: &ContractContext) -> ApiResult<String> {
     let fields = header_leaf_fields(&context.page.root);
     let mut business = BTreeMap::new();
+    let mut present = 0usize;
     for field in fields {
         let Some(dbname) = field.get("dbname").and_then(Value::as_str) else {
             continue;
@@ -1532,33 +1554,80 @@ fn contract_revision(context: &ContractContext) -> ApiResult<String> {
         if !CONTRACT_REVISION_FIELDS.contains(&key.as_str()) || field["uitype"] == "listview" {
             continue;
         }
-        let value = if key == "company" {
+        // company 只取真正的 customer_id 规范化主值，绝不从 links title 兜底。
+        let raw = if key == "company" {
             Some(context.customer_id.to_string())
         } else {
             field_raw_text(field.get("value")).map_err(|err| {
                 upstream_err(format!("合同稳定字段 {key} 的值无法规范化：{err:#}"))
             })?
         };
-        let value = value.map(|value| {
-            if CONTRACT_NUMERIC_REVISION_FIELDS.contains(&key.as_str()) {
-                canonical_decimal(&value)
-                    .map(|number| format!("n:{number}"))
-                    .unwrap_or_else(|| format!("s:{}", value.trim()))
-            } else {
-                format!("s:{value}")
-            }
-        });
-        if business.insert(key.clone(), value).is_some() {
+        present += 1;
+        if business
+            .insert(key.clone(), revision_field_value(&key, raw))
+            .is_some()
+        {
             return Err(upstream_err(format!(
                 "合同页稳定字段 {key} 重复，无法生成合同版本"
             )));
         }
     }
-    if business.is_empty() {
-        return Err(upstream_err("合同页缺少稳定业务字段，无法生成合同版本"));
+    if present < 2 {
+        return Err(upstream_err(
+            "合同页缺少跨页稳定业务字段（白名单命中不足），无法生成合同版本",
+        ));
+    }
+    // 白名单字段缺失与空值同构：补齐缺省条目，字段存在性不再参与摘要。
+    for key in CONTRACT_REVISION_FIELDS {
+        business.entry((*key).to_string()).or_insert(None);
     }
     let stable = json!(["contract-version-v1", context.customer_id, business]);
     Ok(hash_b64(stable.to_string().as_bytes()))
+}
+
+/// 正式写待核摘要：域分隔地绑定合同、客户、来源行主键、地区、五项快照与备注。
+fn formal_pending_digest(
+    ord: u64,
+    customer_id: u64,
+    raw_id: Option<&str>,
+    area_id: Option<&str>,
+    snapshot: &ShippingSnapshot,
+    remark: Option<&str>,
+) -> [u8; 32] {
+    let payload = json!([
+        FORMAL_PENDING_DOMAIN,
+        ord,
+        customer_id,
+        raw_id,
+        area_id,
+        snapshot,
+        remark,
+    ]);
+    Sha256::digest(payload.to_string().as_bytes()).into()
+}
+
+/// 从当前合同上下文重算正式待核摘要。只有唯一已占用、无未知内容的地址行
+/// 才能安全重算；其余形态（空、未知、多行、含额外列）一律返回 None 保持阻断。
+fn formal_pending_digest_from_context(ord: u64, context: &ContractContext) -> Option<[u8; 32]> {
+    let TargetAddressState::Occupied {
+        snapshot,
+        remark,
+        unknown_extra: false,
+    } = &context.address.state
+    else {
+        return None;
+    };
+    let row = context.address.rows.iter().find(|row| {
+        row.has_known || row.remark.is_some() || row.has_reference() || row.unknown_nonempty
+    })?;
+    Some(formal_pending_digest(
+        ord,
+        context.customer_id,
+        row.address_key.as_deref(),
+        row.area_key.as_deref(),
+        snapshot,
+        remark.as_deref(),
+    ))
 }
 
 fn write_snapshot_unchanged(before: &Value, after: &Value) -> bool {
@@ -1704,14 +1773,25 @@ pub async fn get_contract_shipping_address(
     let pending = journal::Slot::pending(cfg, ord);
     let context = fetch_contract_context(upstream, session, ord).await?;
     let shipping_address = snapshot_from_state(&context.address.state)?;
-    if let (Some(expected), Some(actual)) = (pending, &shipping_address) {
-        // 只有模拟器能核对本次提交专属的版本。
-        if cfg.shipping_simulator()
-            && target_matches_desired(&context.address, actual)
-            && preserve::digest(&context, actual, &context.page.savetimestamp).ok()
-                == Some(expected.digest)
-        {
-            journal::Slot::reconcile(cfg, ord, &expected);
+    if let Some(expected) = pending {
+        // 模拟器：用整单基线 + 提交版本时间戳摘要核销（与正式待核域分离）。
+        // 正式：在锁下用当前唯一已占用地址行重算目标地址摘要，命中才核销待核记录。
+        let reconciled = if cfg.shipping_simulator() {
+            shipping_address.as_ref().is_some_and(|actual| {
+                target_matches_desired(&context.address, actual)
+                    && preserve::digest(&context, actual, &context.page.savetimestamp).ok()
+                        == Some(expected.digest)
+            })
+        } else {
+            formal_pending_digest_from_context(ord, &context) == Some(expected.digest)
+        };
+        if reconciled && journal::Slot::reconcile(cfg, ord, &expected) {
+            tracing::info!(
+                target: "shipping",
+                ord,
+                simulator = cfg.shipping_simulator(),
+                "只读对账核销收货地址待核记录"
+            );
         }
     }
     tracing::info!(
@@ -1923,18 +2003,28 @@ async fn readback_after_submit(
     committed_version: &str,
 ) -> Option<ContractContext> {
     match fetch_contract_context(upstream, session, ord).await {
-        Ok(context)
-            if context.customer_id == before.customer_id
-                && (source.is_some() || context.page.savetimestamp == committed_version)
-                && source.map_or_else(
-                    || target_matches_desired(&context.address, desired),
-                    |source| target_matches_source(&context.address, source),
-                )
-                && write_snapshot_unchanged(&before.page.root, &context.page.root) =>
-        {
-            Some(context)
+        Ok(context) => {
+            // 正式：before 是 Modify 页、回读是 ContractDetails 页，整树深比较必然不等；
+            // 改用同一跨页稳定合同投影（contract_revision 相等）确认非地址业务字段未变化，
+            // 再结合 customer_id 与目标地址来源引用匹配确认，不凭页面布局差异误判回读不一致。
+            // 模拟器：两页形态一致，沿用整单基线与提交版本时间戳比对。
+            let confirmed = context.customer_id == before.customer_id
+                && match source {
+                    Some(source) => {
+                        matches!(
+                            (contract_revision(&context), contract_revision(before)),
+                            (Ok(current), Ok(previous)) if current == previous
+                        ) && target_matches_source(&context.address, source)
+                    }
+                    None => {
+                        context.page.savetimestamp == committed_version
+                            && target_matches_desired(&context.address, desired)
+                            && write_snapshot_unchanged(&before.page.root, &context.page.root)
+                    }
+                };
+            confirmed.then_some(context)
         }
-        _ => None,
+        Err(_) => None,
     }
 }
 
@@ -2226,10 +2316,20 @@ async fn save_address(
         ]);
         committed
     };
-    let record = slot.prepare(
+    let record = slot.prepare(if let Some(source) = formal_source {
+        // 正式待核摘要绑定本次目标地址（域分隔，无 PII 明文），可被只读 GET 重算核销。
+        formal_pending_digest(
+            ord,
+            customer_id,
+            Some(source.raw_id.as_str()),
+            source.area_id.as_deref(),
+            &source.snapshot,
+            source.remark.as_deref(),
+        )
+    } else {
         preserve::digest(&second_page, &desired, &committed_version)
-            .map_err(|_| upstream_err("无法记录整单核对依据，未提交"))?,
-    )?;
+            .map_err(|_| upstream_err("无法记录整单核对依据，未提交"))?
+    })?;
     let confirm = || {
         slot.confirm(&record).map_err(|_| {
             ApiError::upstream_uncertain("已提交并回读匹配，但核销持久化记录失败")
@@ -2253,19 +2353,24 @@ async fn save_address(
                 confirm()?;
                 return Err(conflict(code, "保存条件已变化，未写入"));
             }
-            let outcome = classify_shipping_save(&response.body);
-            if let Some(context) = readback_after_submit(
-                upstream,
-                session,
-                ord,
-                &second_page,
-                formal_source,
-                &desired,
-                &committed_version,
-            )
-            .await
-            .filter(|_| !formal || (response.status == 200 && response.body.trim() == "保存成功"))
-            {
+            // 正式：HTTP 200 后立即独立回读；不再要求正文恰为「保存成功」。
+            // 非 200 不重发、不回读，保留待核记录等待只读 GET 对账。
+            // 模拟器：任何响应后都先尝试回读（沿用原语义）。
+            let readback = if formal && response.status != 200 {
+                None
+            } else {
+                readback_after_submit(
+                    upstream,
+                    session,
+                    ord,
+                    &second_page,
+                    formal_source,
+                    &desired,
+                    &committed_version,
+                )
+                .await
+            };
+            if let Some(context) = readback {
                 tracing::info!(
                     target: "shipping",
                     ord,
@@ -2277,6 +2382,7 @@ async fn save_address(
                 confirm()?;
                 return reply_from_context(ord, &context);
             }
+            let outcome = classify_shipping_save(&response.body);
             match outcome {
                 ShippingSaveOutcome::Saved => Err(ApiError::readback_mismatch(
                     "智邦保存响应成功，但未能确认目标地址和合同其他内容均符合预期",
@@ -2304,38 +2410,43 @@ async fn save_address(
         }
         Err(err) => {
             let timeout = error_is_timeout(&err);
-            if let Some(context) = readback_after_submit(
-                upstream,
-                session,
-                ord,
-                &second_page,
-                formal_source,
-                &desired,
-                &committed_version,
-            )
-            .await
-            .filter(|_| !formal)
-            {
-                tracing::info!(
-                    target: "shipping",
+            // 正式：网络错误/超时不重发也不回读，保留待核记录等待只读 GET 对账；
+            // 模拟器：提交异常后仍可只读回读确认目标快照。
+            if !formal {
+                if let Some(context) = readback_after_submit(
+                    upstream,
+                    session,
                     ord,
-                    customer_id,
-                    submitted = true,
-                    timeout,
-                    readback_confirmed = true,
-                    "提交异常后回读确认目标快照"
-                );
-                confirm()?;
-                return reply_from_context(ord, &context);
+                    &second_page,
+                    formal_source,
+                    &desired,
+                    &committed_version,
+                )
+                .await
+                {
+                    tracing::info!(
+                        target: "shipping",
+                        ord,
+                        customer_id,
+                        submitted = true,
+                        timeout,
+                        readback_confirmed = true,
+                        "提交异常后回读确认目标快照"
+                    );
+                    confirm()?;
+                    return reply_from_context(ord, &context);
+                }
             }
             if timeout {
-                Err(ApiError::upstream_timeout(
-                    "提交合同收货地址超时，回读未确认目标快照；结果未知",
+                Err(
+                    ApiError::upstream_timeout("提交合同收货地址超时，结果未知；已保留待核记录")
+                        .with_hint(
+                            "禁止重复提交；请稍后 GET /v1/contracts/{ord}/shipping-address 对账",
+                        ),
                 )
-                .with_hint("禁止重复提交；请稍后 GET /v1/contracts/{ord}/shipping-address 对账"))
             } else {
                 Err(ApiError::upstream_uncertain(
-                    "提交合同收货地址时连接异常，回读未确认目标快照；结果未知",
+                    "提交合同收货地址时连接异常，结果未知；已保留待核记录",
                 )
                 .with_hint("禁止重复提交；请稍后 GET /v1/contracts/{ord}/shipping-address 对账"))
             }
@@ -2632,6 +2743,10 @@ mod tests {
             "savetimestamp": timestamp,
             "groups": [{"fields": [
                 {"dbname": "company", "title": "关联客户", "value": "7"},
+                {"dbname": "htid", "title": "合同编号", "value": "HT-TEST-48"},
+                {"dbname": "title", "title": "合同名称", "value": "测试合同"},
+                {"dbname": "money1", "title": "合同金额", "value": "12500"},
+                {"dbname": "intro2", "title": "备注", "value": "保留的表头备注"},
                 {"dbname": "SpStatus", "title": "审批状态", "value": "未审核"},
                 {"dbname": "rebate", "value": "PRIVATE_REBATE_SENTINEL"},
                 {"dbname": "addresslist", "uitype": "listview", "value": ""},
@@ -2672,26 +2787,80 @@ mod tests {
         contracts::parse_contract_page(&synthetic_page(root)).unwrap()
     }
 
+    /// 生产实证（Ord=132）的跨页形态：Details 页带 6 个状态字段、CKAccModel=0、
+    /// htmlfield/selectbox 形态；Modify 页 CKAccModel=1、linkbox/textbox/radioboxs 形态。
+    /// 除白名单业务字段取值一致外，两页结构完全不同。
+    fn cross_page_details_fields() -> Vec<Value> {
+        vec![
+            json!({"dbname":"Company", "uitype":"htmlfield", "value":"7"}),
+            json!({"dbname":"Htid", "uitype":"htmlfield", "value":"HT-2026-001"}),
+            json!({"dbname":"Title", "uitype":"htmlfield", "value":"跨页合同"}),
+            json!({"dbname":"Money1", "uitype":"htmlfield", "value":"12500.00"}),
+            json!({"dbname":"Extras", "uitype":"htmlfield", "value":"0.50"}),
+            json!({"dbname":"FkDays", "uitype":"htmlfield", "value":"30"}),
+            json!({"dbname":"Chance", "uitype":"htmlfield", "value":""}),
+            json!({"dbname":"Invoicemode", "uitype":"selectbox", "value":"2"}),
+            json!({"dbname":"Invoiceplan", "uitype":"selectbox", "value":null}),
+            json!({"dbname":"Paybackmode", "uitype":"selectbox", "value":"1"}),
+            json!({"dbname":"Intro", "uitype":"htmlfield", "value":"总备注"}),
+            json!({"dbname":"Intro2", "uitype":"htmlfield", "value":""}),
+            json!({"dbname":"Person1", "uitype":"htmlfield", "value":"经办人"}),
+            // CKAccModel 是页面 UI 模式（Details=0、Modify=1），不得纳入稳定版本。
+            json!({"dbname":"CKAccModel", "uitype":"selectbox", "value":"0"}),
+            // 仅 Details 页存在的只读状态字段。
+            json!({"dbname":"SpStatus", "title":"审批状态", "value":"未审核"}),
+            json!({"dbname":"CurSp", "value":""}),
+            json!({"dbname":"Complete1Name", "title":"合同状态", "value":"生效执行中"}),
+            json!({"dbname":"mZt1", "value":"状态一"}),
+            json!({"dbname":"mZt2", "value":"状态二"}),
+            json!({"dbname":"PlanPreStatus", "value":"计划状态"}),
+        ]
+    }
+
+    fn cross_page_modify_fields() -> Vec<Value> {
+        vec![
+            json!({"dbname":"company", "uitype":"linkbox", "value":"__json:{\"fieldvalue\":\"7\",\"links\":[]}"}),
+            json!({"dbname":"htid", "uitype":"textbox", "value":"HT-2026-001"}),
+            json!({"dbname":"title", "uitype":"textbox", "value":"跨页合同"}),
+            json!({"dbname":"money1", "uitype":"textbox", "value":"12500"}),
+            json!({"dbname":"extras", "uitype":"textbox", "value":"0.5"}),
+            json!({"dbname":"fkdays", "uitype":"textbox", "value":"30"}),
+            // Chance 在 Modify 页整体省略：字段缺失与 Details 页的空串归一为同一「空」值。
+            json!({"dbname":"invoicemode", "uitype":"radioboxs", "value":"2"}),
+            json!({"dbname":"invoiceplan", "uitype":"radioboxs", "value":""}),
+            json!({"dbname":"paybackmode", "uitype":"radioboxs", "value":"1"}),
+            json!({"dbname":"intro", "uitype":"textarea", "value":"总备注"}),
+            json!({"dbname":"intro2", "uitype":"textarea", "value":"  "}),
+            json!({"dbname":"person1", "uitype":"linkbox", "value":"经办人"}),
+            json!({"dbname":"CKAccModel", "uitype":"selectbox", "value":"1"}),
+        ]
+    }
+
+    fn cross_page_root(fields: Vec<Value>, extra: Vec<Value>) -> Value {
+        let mut fields = fields;
+        fields.extend(extra);
+        // 仅提供 groups；地址/明细网格由 contract_page_with_root 的基底夹具提供。
+        json!({
+            "groups": [
+                {"title": "分组甲", "fields": fields},
+                {"title": "分组乙", "fields": [
+                    {"dbname":"addresslist", "uitype":"listview", "value":"volatile"},
+                    {"dbname":"contractlist", "uitype":"listview", "value":"another payload"}
+                ]}
+            ]
+        })
+    }
+
     #[test]
     fn contract_revision_normalizes_equivalent_detail_and_modify_field_encodings() {
-        let details = json!({
-            "groups": [{"fields": [
-                {"dbname":"company", "uitype":"company", "value":"7"},
-                {"dbname":"SpStatus", "uitype":"text", "value":"审批通过"},
-                {"dbname":"remark", "uitype":"textarea", "value":null},
-                {"dbname":"total", "uitype":"number", "value":12},
-                {"dbname":"addresslist", "uitype":"listview", "value":"volatile"}
-            ]}]
-        });
-        let modify = json!({
-            "groups": [{"fields": [
-                {"dbname":"total", "uitype":"currency", "value":"12"},
-                {"dbname":"remark", "uitype":"text", "value":""},
-                {"dbname":"SpStatus", "uitype":"select", "value":{"fieldvalue":"审批通过", "links":[]}},
-                {"dbname":"company", "uitype":"linkbox", "value":"7"},
-                {"dbname":"addresslist", "uitype":"listview", "value":"different volatile payload"}
-            ]}]
-        });
+        let details = cross_page_root(cross_page_details_fields(), vec![]);
+        let modify = cross_page_root(
+            cross_page_modify_fields(),
+            vec![
+                json!({"dbname":"SpStatus", "uitype":"select", "value":{"fieldvalue":"未审核", "links":[]}}),
+                json!({"dbname":"rebate", "value":"PRIVATE_REBATE_SENTINEL"}),
+            ],
+        );
         let details =
             build_contract_context(contract_page_with_root(details, "DETAIL-TOKEN", "view"))
                 .unwrap();
@@ -2700,24 +2869,62 @@ mod tests {
                 .unwrap();
         assert_eq!(
             contract_revision(&details).unwrap(),
-            contract_revision(&modify).unwrap()
+            contract_revision(&modify).unwrap(),
+            "跨页白名单投影必须完全一致（含状态字段/CKAccModel/包装/分组差异）"
         );
 
-        let changed = json!({
-            "groups": [{"fields": [
-                {"dbname":"total", "uitype":"currency", "value":"13"},
-                {"dbname":"remark", "value":""},
-                {"dbname":"SpStatus", "value":"审批通过"},
-                {"dbname":"company", "value":"7"}
-            ]}]
-        });
-        let changed =
-            build_contract_context(contract_page_with_root(changed, "NEXT-TOKEN", "modify"))
-                .unwrap();
+        // 任一白名单业务字段真实变化都必须改变版本。
+        for (dbname, value) in [
+            ("title", json!("跨页合同改")),
+            ("money1", json!("13500")),
+            ("invoicemode", json!("3")),
+            ("intro", json!("总备注改")),
+            ("person1", json!("另一人")),
+            ("htid", json!("HT-2026-002")),
+            ("fkdays", json!("45")),
+        ] {
+            let mut changed_fields = cross_page_modify_fields();
+            for field in &mut changed_fields {
+                if field["dbname"].as_str() == Some(dbname) {
+                    field["value"] = value.clone();
+                }
+            }
+            let changed = cross_page_root(changed_fields, vec![]);
+            let changed =
+                build_contract_context(contract_page_with_root(changed, "NEXT-TOKEN", "modify"))
+                    .unwrap();
+            assert_ne!(
+                contract_revision(&details).unwrap(),
+                contract_revision(&changed).unwrap(),
+                "{dbname} 变化必须改变合同版本"
+            );
+        }
+
+        // company 归属变化（真实 customer_id 主值）必须改变版本。
+        let mut moved = cross_page_details_fields();
+        moved[0]["value"] = json!("8");
+        let moved = build_contract_context(contract_page_with_root(
+            cross_page_root(moved, vec![]),
+            "MOVED-TOKEN",
+            "view",
+        ))
+        .unwrap();
         assert_ne!(
             contract_revision(&details).unwrap(),
-            contract_revision(&changed).unwrap()
+            contract_revision(&moved).unwrap()
         );
+
+        // 白名单命中不足（只有 company）必须显式报错，不能输出空版本。
+        let sparse = json!({
+            "groups": [{"fields": [
+                {"dbname":"company", "value":"7"},
+                {"dbname":"SpStatus", "value":"未审核"},
+                {"dbname":"remark", "value":"其余字段均不在白名单"}
+            ]}]
+        });
+        let sparse =
+            build_contract_context(contract_page_with_root(sparse, "TOKEN", "modify")).unwrap();
+        assert!(contract_revision(&sparse).is_err());
     }
 
     #[test]
@@ -2725,14 +2932,42 @@ mod tests {
         let duplicate = json!({
             "groups": [{"fields": [
                 {"dbname":"company", "value":"7"},
-                {"dbname":"SpStatus", "value":"审批通过"},
-                {"dbname":"total", "value":"12"},
-                {"dbname":"TOTAL", "value":"12.00"}
+                {"dbname":"htid", "value":"HT-2026-001"},
+                {"dbname":"title", "value":"跨页合同"},
+                {"dbname":"TITLE", "value":"跨页合同改"}
             ]}]
         });
         let context =
             build_contract_context(contract_page_with_root(duplicate, "TOKEN", "modify")).unwrap();
         assert!(contract_revision(&context).is_err());
+    }
+
+    #[test]
+    fn contract_revision_rejects_malformed_wrapping_and_link_conflicts() {
+        // 畸形 __json、对象包装未知属性、非标量值与带链接的显示值都必须拒绝，
+        // 绝不能从 links title 兜底取值。
+        for bad in [
+            json!("__json:{broken"),
+            json!({"fieldvalue":"值", "unknown":1}),
+            json!({"manual": true}),
+            json!(["数组值"]),
+            json!({"fieldvalue":"7", "links":[{"title":"客户名", "url":"x"}]}),
+            json!({"fieldvalue":"", "value":"备用值"}),
+        ] {
+            let root = json!({
+                "groups": [{"fields": [
+                    {"dbname":"company", "value":"7"},
+                    {"dbname":"htid", "value":"HT-2026-001"},
+                    {"dbname":"title", "value": bad}
+                ]}]
+            });
+            let context =
+                build_contract_context(contract_page_with_root(root, "TOKEN", "modify")).unwrap();
+            assert!(
+                contract_revision(&context).is_err(),
+                "畸形包装必须拒绝：{bad}"
+            );
+        }
     }
 
     #[test]
@@ -3208,6 +3443,10 @@ mod tests {
             "ord": 48,
             "groups": [{"fields": [
                 {"dbname": "Company", "title": "关联主客户", "value": company.to_string()},
+                {"dbname": "Htid", "title": "合同编号", "value": "HT-TEST-48"},
+                {"dbname": "Title", "title": "合同名称", "value": "测试合同"},
+                {"dbname": "Money1", "title": "合同金额", "value": "12500"},
+                {"dbname": "Intro2", "title": "备注", "value": "保留的表头备注"},
                 {"dbname": "SpStatus", "title": "审批状态", "value": approval},
                 {"dbname": "remark", "title": "备注", "value": "保留的表头备注"},
                 {"dbname": "addresslist", "uitype": "listview"},
@@ -3240,6 +3479,8 @@ mod tests {
     fn multi_row_root() -> Value {
         let mut root = empty_contract_root();
         let fields = root["groups"][0]["fields"].as_array_mut().unwrap();
+        // Intro5 使该夹具的跨页投影区别于空合同，避免与 run_set 的默认版本哨兵碰撞。
+        fields.push(json!({"dbname":"Intro5","value":"多行夹具"}));
         fields.push(json!({"dbname":"rebate","value":" 001.20 "}));
         fields.push(json!({"dbname":"extra","uitype":"listview"}));
         let grids = root["layers"][0]["children"].as_array_mut().unwrap();
@@ -3260,10 +3501,10 @@ mod tests {
             ("/groups/0/fields/5/value", options.clone()),
             ("/layers/0/children/1/rows/1/2", options),
             (
-                "/groups/0/fields/2/value",
+                "/groups/0/fields/6/value",
                 json!(r#"__json:{"fieldvalue":{"manual":true}}"#),
             ),
-            ("/groups/0/fields/2/value", json!({"manual":true})),
+            ("/groups/0/fields/6/value", json!({"manual":true})),
             ("/layers/0/children/1/rows/1", json!(["65"])),
             ("/layers/0/children/2/rows/1", json!(["ok", "extra"])),
             ("/layers/0/children/2/rows/1/0", json!("x\u{1}\u{3}y")),
@@ -3369,8 +3610,11 @@ mod tests {
     async fn matching_address_does_not_hide_other_saved_changes() {
         let mut before = empty_contract_root();
         let fields = before["groups"][0]["fields"].as_array_mut().unwrap();
+        // FkDays/Intro3 在白名单内（改值必须被拒）；Price2 不在白名单，用于验证
+        // 非规范化字段的 JSON 类型漂移仍不得被回读掩盖。
         fields.push(json!({"dbname":"FkDays","value":0}));
-        fields.push(json!({"dbname":"Intro2","value":"样例"}));
+        fields.push(json!({"dbname":"Intro3","value":"样例"}));
+        fields.push(json!({"dbname":"Price2","value":0}));
         let grid = &mut before["layers"][0]["children"][1];
         for id in [4093, 4103, 4091, 4955, 4962] {
             grid["headers"]
@@ -3380,12 +3624,12 @@ mod tests {
             grid["rows"][0].as_array_mut().unwrap().push(json!(""));
         }
         for (path, value) in [
-            ("/groups/0/fields/1/value", json!("待审批")),
-            ("/groups/0/fields/5/value", json!("0")),
-            ("/groups/0/fields/5/value", json!(false)),
-            ("/groups/0/fields/5", json!({"dbname":"FkDays"})),
+            ("/groups/0/fields/5/value", json!("待审批")),
+            ("/groups/0/fields/11/value", json!("0")),
+            ("/groups/0/fields/11/value", json!(false)),
+            ("/groups/0/fields/11", json!({"dbname":"Price2"})),
             ("/layers/0/children/1/rows/0/2", Value::Null),
-            ("/groups/0/fields/6/value", json!("<p>样例</p>")),
+            ("/groups/0/fields/10/value", json!("<p>样例</p>")),
             ("/layers/0/children/1/rows/0/2", json!("0")),
             ("/layers/0/children/1/rows/0/3", json!(0)),
             ("/layers/0/children/1/rows/0/4", json!("0")),
@@ -3436,7 +3680,7 @@ mod tests {
         for apply in [true, false] {
             let mut after = empty_contract_root();
             if apply {
-                after["groups"][0]["fields"][1]["value"] = json!("待审批");
+                after["groups"][0]["fields"][5]["value"] = json!("待审批");
             }
             let mut state =
                 MockState::new(vec![empty_contract_root(), empty_contract_root(), after]);
@@ -3654,7 +3898,8 @@ mod tests {
         assert_eq!(state.save_count, 1);
         let body = state.last_save_form.as_deref().unwrap();
         let expected = [
-            ("b_f_sv_Company","7"),("b_f_sv_SpStatus","未审核"),("b_f_sv_remark","保留的表头备注"),("b_f_sv_rebate"," 001.20 "),
+            ("b_f_sv_Company","7"),("b_f_sv_Htid","HT-TEST-48"),("b_f_sv_Title","测试合同"),("b_f_sv_Money1","12500"),("b_f_sv_Intro2","保留的表头备注"),
+            ("b_f_sv_SpStatus","未审核"),("b_f_sv_remark","保留的表头备注"),("b_f_sv_Intro5","多行夹具"),("b_f_sv_rebate"," 001.20 "),
             ("b_f_sv_contractlist","id|num1|sysIcusIInheritIdIidI4102;64|2|正常;65|03|赠送"),
             ("b_f_sv_extra","note; A & B ;+%"),
             ("b_f_sv_addresslist","addressId|receiver|mobile|phone|AllAddress|zip|DeliveryRemark|Areaid;0|李四|13900000000|010-0|示例路 2 号|100000||0"),
@@ -3722,6 +3967,10 @@ mod tests {
         list_responses_by_customer: BTreeMap<u64, Vec<Value>>,
         list_calls_by_customer: BTreeMap<u64, usize>,
         contract_responses: Vec<Value>,
+        // ContractDetails 路径专属夹具：非空时按独立计数取页，模拟与 Modify 页
+        // 结构不同的真实详情页（状态字段、包装、分组差异）；空时沿用原有同根行为。
+        details_responses: Vec<Value>,
+        details_get_count: usize,
         save: MockSave,
         saved_snapshot: Option<Vec<String>>,
         save_count: usize,
@@ -3744,6 +3993,8 @@ mod tests {
                 list_responses_by_customer: BTreeMap::new(),
                 list_calls_by_customer: BTreeMap::new(),
                 contract_responses,
+                details_responses: Vec::new(),
+                details_get_count: 0,
                 save: MockSave {
                     status: 200,
                     body: "保存成功".into(),
@@ -3925,21 +4176,36 @@ mod tests {
                 let index = state
                     .contract_get_count
                     .min(state.contract_responses.len().saturating_sub(1));
-                let mut root = state
-                    .contract_responses
-                    .get(index)
-                    .cloned()
-                    .unwrap_or_else(empty_contract_root);
-                if state.save.apply {
+                // Details 专属夹具：非空时原样返回（模拟已写入后的真实详情页形态），
+                // 不叠加 save.apply 的行替换；空时与 Modify 同根并沿用原有 apply 语义。
+                let from_details_fixture =
+                    uri.path() == CONTRACT_DETAILS_PATH && !state.details_responses.is_empty();
+                let mut root = if from_details_fixture {
+                    let details_index = state
+                        .details_get_count
+                        .min(state.details_responses.len().saturating_sub(1));
+                    state.details_get_count += 1;
+                    state.details_responses[details_index].clone()
+                } else {
+                    state
+                        .contract_responses
+                        .get(index)
+                        .cloned()
+                        .unwrap_or_else(empty_contract_root)
+                };
+                if state.save.apply && !from_details_fixture {
                     if let Some(cells) = state.saved_snapshot.clone() {
                         replace_address_rows(&mut root, &cells);
-                        root["savetimestamp"] = json!(state
+                        // 正式提交表单没有 __commit_version，只有模拟器才有提交版本时间戳。
+                        if let Some(version) = state
                             .last_save_form
                             .as_deref()
                             .unwrap()
                             .split('&')
                             .find_map(|pair| pair.strip_prefix("__commit_version="))
-                            .unwrap());
+                        {
+                            root["savetimestamp"] = json!(version);
+                        }
                     }
                 }
                 state.contract_get_count += 1;
@@ -4037,6 +4303,10 @@ mod tests {
             let stable_root = root.clone();
             let mut state = MockState::new(vec![root.clone(), root, after]);
             state.save.apply = false;
+            // 正式确认不依赖正文恰为「保存成功」：HTTP 200 + 独立回读即可。
+            if mode == "ok" {
+                state.save.body = String::new();
+            }
             if mode == "timeout" {
                 state.save.delay_ms = 350;
             }
@@ -4070,14 +4340,27 @@ mod tests {
                 );
             } else {
                 assert!(result.is_err());
+                // 只读 GET 对账：正式待核在目标地址命中时核销，未命中时保持阻断。
                 get_contract_shipping_address(&cfg, &upstream, Some(&session), 48)
                     .await
                     .unwrap();
                 let (_, restarted, client) = formal_runtime(&base);
-                assert!(journal::Slot::pending(&cfg, 48).is_some());
-                assert!(set_verified_address(&cfg, &client, &restarted, 48, request)
-                    .await
-                    .is_err());
+                if mode == "timeout" {
+                    // 提交超时但写入已落地：GET 重算目标地址摘要核销待核，重试幂等零提交。
+                    assert!(journal::Slot::pending(&cfg, 48).is_none());
+                    let retry = set_verified_address(&cfg, &client, &restarted, 48, request).await;
+                    assert_eq!(
+                        retry.unwrap().shipping_address,
+                        Some(sample_snapshot_other())
+                    );
+                } else {
+                    assert!(journal::Slot::pending(&cfg, 48).is_some());
+                    expect_error(
+                        set_verified_address(&cfg, &client, &restarted, 48, request).await,
+                        409,
+                        "state_conflict",
+                    );
+                }
             }
             let state = shared.lock().unwrap();
             assert_eq!(state.save_count, 1);
@@ -4087,6 +4370,317 @@ mod tests {
                 parse_posted_address_cells(body).unwrap(),
                 ["102", "李四", "88"]
             );
+        }
+    }
+
+    /// 真实 Modify 页形态（Ord=132 实证）：CKAccModel=1、textbox/radioboxs/linkbox 控件，
+    /// 仅 addressId/receiver/Areaid 三列 cansave，空白行带 0 哨兵与空 linkbox。
+    fn formal_modify_root() -> Value {
+        json!({
+            "uistate": "modify",
+            "uistatetext": "修改",
+            "savetimestamp": "MODIFY-TS",
+            "ord": 48,
+            "groups": [{"fields": [
+                {"dbname":"company", "uitype":"linkbox", "value":"__json:{\"fieldvalue\":\"7\",\"links\":[]}"},
+                {"dbname":"htid", "uitype":"textbox", "value":"HT-2026-001"},
+                {"dbname":"title", "uitype":"textbox", "value":"跨页合同"},
+                {"dbname":"money1", "uitype":"textbox", "value":"12500"},
+                {"dbname":"fkdays", "uitype":"textbox", "value":"30"},
+                {"dbname":"invoicemode", "uitype":"radioboxs", "value":"2"},
+                {"dbname":"intro", "uitype":"textarea", "value":"总备注"},
+                {"dbname":"person1", "uitype":"linkbox", "value":"经办人"},
+                {"dbname":"CKAccModel", "uitype":"selectbox", "value":"1"},
+                {"dbname":"addresslist", "uitype":"listview", "value":""},
+                {"dbname":"contractlist", "uitype":"listview", "value":""}
+            ]}],
+            "layers": [{"children": [
+                {
+                    "id": "addresslist",
+                    "headers": [
+                        {"dbname":"addressId", "display":"hidden", "cansave": true},
+                        {"dbname":"receiver", "title":"收件人姓名", "uitype":"linkbox", "cansave": true},
+                        {"dbname":"mobile", "title":"收件人手机"},
+                        {"dbname":"phone", "title":"收件人电话"},
+                        {"dbname":"AllAddress", "title":"收件人地址"},
+                        {"dbname":"zip", "title":"邮编"},
+                        {"dbname":"DeliveryRemark", "title":"备注"},
+                        {"dbname":"Areaid", "display":"hidden", "cansave": true}
+                    ],
+                    "rows": [[
+                        "0",
+                        "__json:{\"fieldvalue\":\"\",\"links\":[]}",
+                        "",
+                        "",
+                        " ",
+                        "",
+                        "",
+                        "0"
+                    ]]
+                },
+                {
+                    "id": "contractlist",
+                    "headers": [{"dbname":"id", "cansave": true}, {"dbname":"num1", "cansave": true}],
+                    "rows": [["64", "2"]]
+                }
+            ]}]
+        })
+    }
+
+    /// 真实 Details 页形态（Ord=132 实证）：6 个只读状态字段、CKAccModel=0、
+    /// htmlfield/selectbox 控件；address 行可带 linkbox receiver 与 __json 包装。
+    fn formal_details_root(title: &str, address_cells: Vec<Value>) -> Value {
+        json!({
+            "uistate": "view",
+            "uistatetext": "查看",
+            "savetimestamp": "DETAILS-TS",
+            "ord": 48,
+            "groups": [{"fields": [
+                {"dbname":"Company", "title":"关联主客户", "uitype":"htmlfield", "value":"7"},
+                {"dbname":"Htid", "uitype":"htmlfield", "value":"HT-2026-001"},
+                {"dbname":"Title", "uitype":"htmlfield", "value": title},
+                {"dbname":"Money1", "uitype":"htmlfield", "value":"12500.00"},
+                {"dbname":"FkDays", "uitype":"htmlfield", "value":"30"},
+                {"dbname":"Invoicemode", "uitype":"selectbox", "value":"2"},
+                {"dbname":"Intro", "uitype":"htmlfield", "value":"总备注"},
+                {"dbname":"Person1", "uitype":"htmlfield", "value":"经办人"},
+                {"dbname":"CKAccModel", "uitype":"selectbox", "value":"0"},
+                {"dbname":"SpStatus", "title":"审批状态", "value":"未审核"},
+                {"dbname":"CurSp", "value":""},
+                {"dbname":"Complete1Name", "title":"合同状态", "value":"生效执行中"},
+                {"dbname":"mZt1", "value":"状态一"},
+                {"dbname":"mZt2", "value":"状态二"},
+                {"dbname":"PlanPreStatus", "value":"计划状态"},
+                {"dbname":"addresslist", "uitype":"listview", "value":""},
+                {"dbname":"contractlist", "uitype":"listview", "value":""}
+            ]}],
+            "layers": [{"children": [
+                {
+                    "id": "addresslist",
+                    "headers": [
+                        {"dbname":"addressId", "display":"hidden"},
+                        {"dbname":"receiver", "title":"收件人姓名", "uitype":"linkbox"},
+                        {"dbname":"mobile", "title":"收件人手机"},
+                        {"dbname":"phone", "title":"收件人电话"},
+                        {"dbname":"AllAddress", "title":"收件人地址"},
+                        {"dbname":"zip", "title":"邮编"},
+                        {"dbname":"DeliveryRemark", "title":"备注"},
+                        {"dbname":"Areaid", "display":"hidden"}
+                    ],
+                    "rows": [address_cells]
+                },
+                {
+                    "id": "contractlist",
+                    "headers": [{"dbname":"id"}],
+                    "rows": [["64"]]
+                }
+            ]}]
+        })
+    }
+
+    fn formal_details_blank_cells() -> Vec<Value> {
+        vec![
+            json!("0"),
+            json!("__json:{\"fieldvalue\":\"\",\"links\":[]}"),
+            json!(""),
+            json!(""),
+            json!(" "),
+            json!(""),
+            json!(""),
+            json!("0"),
+        ]
+    }
+
+    /// Details 页已写入目标地址：addressId=102、Areaid=88、receiver linkbox 带显示名。
+    fn formal_details_target_cells(area_id: &str) -> Vec<Value> {
+        vec![
+            json!("102"),
+            json!("__json:{\"fieldvalue\":\"李四\",\"links\":[{\"title\":\"李四\",\"url\":\"\"}]}"),
+            json!("__json:{\"fieldvalue\":\"13900000000\",\"links\":[]}"),
+            json!("010-0"),
+            json!("示例路 2 号"),
+            json!("100000"),
+            json!(""),
+            json!(area_id),
+        ]
+    }
+
+    /// 正式链路整体复现生产 409 场景：GET（Details 页）与 PUT 写前校验（Modify 页）
+    /// 结构不同，但跨页白名单投影必须一致；提交后回读也用同一投影确认。
+    #[tokio::test]
+    async fn formal_cross_page_get_put_and_readback_confirms_and_clears_pending() {
+        let modify = formal_modify_root();
+        let details_blank = formal_details_root("跨页合同", formal_details_blank_cells());
+        let details_after = formal_details_root("跨页合同", formal_details_target_cells("88"));
+        // GET（Details）与写前校验（Modify）的合同版本必须一致——这正是生产 409 的根因检验。
+        assert_eq!(
+            test_revision(details_blank.clone()),
+            test_revision(modify.clone())
+        );
+        let mut state = MockState::new(vec![modify.clone(), modify]);
+        state.details_responses = vec![details_blank.clone(), details_after];
+        // HTTP 200 但正文不是「保存成功」：确认只依赖独立回读。
+        state.save.body = String::new();
+        state.save.apply = false;
+        let list = &mut state.list_responses[0];
+        list["headers"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"dbname":"areaId", "title":"地区"}));
+        for row in list["rows"].as_array_mut().unwrap() {
+            row.as_array_mut().unwrap().push(json!("88"));
+        }
+        let (base, shared) = shipping_mock(state).await;
+        let (cfg, session, upstream) = formal_runtime(&base);
+        let read = get_contract_shipping_address(&cfg, &upstream, Some(&session), 48)
+            .await
+            .unwrap();
+        assert_eq!(read.shipping_address, None);
+        assert_eq!(read.customer_id, 7);
+        let mut request = request_for(7, "102", &sample_snapshot_other());
+        request.expected_contract_version = read.contract_version.clone();
+        request.expected_address_version =
+            reference_version(&request.expected_address_version, "88", None);
+        let reply = set_verified_address(&cfg, &upstream, &session, 48, request)
+            .await
+            .expect("跨页写前校验与回读都应通过");
+        assert_eq!(reply.shipping_address, Some(sample_snapshot_other()));
+        assert_eq!(reply.customer_id, 7);
+        assert!(
+            journal::Slot::pending(&cfg, 48).is_none(),
+            "回读确认后待核记录必须清除"
+        );
+        {
+            let state = shared.lock().unwrap();
+            assert_eq!(state.save_count, 1);
+            assert_eq!(state.details_get_count, 2, "客户端 GET + 提交后回读各一次");
+            let body = state.last_save_form.as_deref().unwrap();
+            assert!(!body.contains("__commit_version"));
+            assert_eq!(
+                parse_posted_address_cells(body).unwrap(),
+                ["102", "李四", "88"]
+            );
+        }
+    }
+
+    /// 回读时白名单业务字段已变化：投影不一致必须拒绝，且不得误清待核记录。
+    #[tokio::test]
+    async fn formal_cross_page_readback_rejects_business_change_and_keeps_pending() {
+        let modify = formal_modify_root();
+        let details_changed =
+            formal_details_root("并发改题后的合同", formal_details_target_cells("88"));
+        let mut state = MockState::new(vec![modify.clone(), modify.clone()]);
+        state.details_responses = vec![details_changed];
+        state.save.apply = false;
+        let list = &mut state.list_responses[0];
+        list["headers"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"dbname":"areaId", "title":"地区"}));
+        for row in list["rows"].as_array_mut().unwrap() {
+            row.as_array_mut().unwrap().push(json!("88"));
+        }
+        let mut request = request_for(7, "102", &sample_snapshot_other());
+        request.expected_contract_version = test_revision(modify.clone());
+        request.expected_address_version =
+            reference_version(&request.expected_address_version, "88", None);
+        let (base, shared) = shipping_mock(state).await;
+        let (cfg, session, upstream) = formal_runtime(&base);
+        let result = set_verified_address(&cfg, &upstream, &session, 48, request).await;
+        let err = expect_error(result, 502, "readback_mismatch");
+        assert!(
+            err.hint.as_deref().unwrap_or_default().contains("对账"),
+            "{err:?}"
+        );
+        assert!(
+            journal::Slot::pending(&cfg, 48).is_some(),
+            "回读不满足时不得误清待核记录"
+        );
+        let state = shared.lock().unwrap();
+        assert_eq!(state.save_count, 1);
+    }
+
+    /// 正式待核记录：GET 命中目标地址时核销并允许幂等重试；未命中时保持阻断。
+    #[tokio::test]
+    async fn formal_pending_reconciles_on_get_hit_and_blocks_on_miss() {
+        for hit in [true, false] {
+            let modify = formal_modify_root();
+            let mut modify_after = formal_modify_root();
+            replace_address_rows(
+                &mut modify_after,
+                &[
+                    "102".to_string(),
+                    "李四".to_string(),
+                    "13900000000".to_string(),
+                    "010-0".to_string(),
+                    "示例路 2 号".to_string(),
+                    "100000".to_string(),
+                    String::new(),
+                    "88".to_string(),
+                ],
+            );
+            // 超时路径不内联回读：写入是否落地只能由后续只读 GET 对账判定。
+            let details = formal_details_root(
+                "跨页合同",
+                formal_details_target_cells(if hit { "88" } else { "99" }),
+            );
+            let mut state = MockState::new(vec![modify.clone(), modify.clone(), modify_after]);
+            state.details_responses = vec![details];
+            state.save.apply = false;
+            state.save.delay_ms = 350;
+            let list = &mut state.list_responses[0];
+            list["headers"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"dbname":"areaId", "title":"地区"}));
+            for row in list["rows"].as_array_mut().unwrap() {
+                row.as_array_mut().unwrap().push(json!("88"));
+            }
+            let mut request = request_for(7, "102", &sample_snapshot_other());
+            request.expected_contract_version = test_revision(modify.clone());
+            request.expected_address_version =
+                reference_version(&request.expected_address_version, "88", None);
+            let (base, shared) = shipping_mock(state).await;
+            let (cfg, session, upstream) = formal_runtime(&base);
+            let result = set_verified_address(&cfg, &upstream, &session, 48, request.clone()).await;
+            let err = expect_error(result, 504, "upstream_timeout");
+            assert!(
+                err.hint
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("禁止重复提交"),
+                "{err:?}"
+            );
+            assert!(journal::Slot::pending(&cfg, 48).is_some());
+            // 只读 GET：命中目标地址则核销，未命中则保持阻断。
+            let read = get_contract_shipping_address(&cfg, &upstream, Some(&session), 48)
+                .await
+                .unwrap();
+            assert_eq!(read.shipping_address, Some(sample_snapshot_other()));
+            let (_, restarted, client) = formal_runtime(&base);
+            if hit {
+                assert!(
+                    journal::Slot::pending(&cfg, 48).is_none(),
+                    "命中必须核销待核"
+                );
+                let retry = set_verified_address(&cfg, &client, &restarted, 48, request).await;
+                assert_eq!(
+                    retry.expect("核销后重试应幂等成功").shipping_address,
+                    Some(sample_snapshot_other())
+                );
+            } else {
+                assert!(
+                    journal::Slot::pending(&cfg, 48).is_some(),
+                    "未命中必须保持阻断"
+                );
+                expect_error(
+                    set_verified_address(&cfg, &client, &restarted, 48, request).await,
+                    409,
+                    "state_conflict",
+                );
+            }
+            let state = shared.lock().unwrap();
+            assert_eq!(state.save_count, 1, "{hit}: 全程只允许一次提交");
         }
     }
 
@@ -4970,7 +5564,7 @@ mod tests {
     async fn ambiguous_inputs_never_save() {
         let company = json!({"dbname":"Company","value":"7"});
         let mut approval = empty_contract_root();
-        approval["groups"][0]["fields"][1]["value"] =
+        approval["groups"][0]["fields"][5]["value"] =
             json!(r#"__json:{"fieldvalue":"","source":{"options":[{"v":1,"n":"未审核"}]}}"#);
         let mut nested = empty_cells();
         nested[1] = r#"__json:{"fieldvalue":{"manual":1}}"#.into();
