@@ -1659,9 +1659,9 @@ fn normalize_revision_fields(root: &mut Value) {
             if CONTRACT_REVISION_FIELDS.contains(&key.as_str()) {
                 if let Some(value) = object.get("value") {
                     let normalized = if matches!(key.as_str(), "person1" | "person2")
-                        && matches!(value, Value::String(raw) if raw.trim().is_empty() || raw.trim() == "0")
+                        && preserve::is_empty_person(value)
                     {
-                        Some(json!("s:"))
+                        None
                     } else {
                         field_raw_text(Some(value))
                             .ok()
@@ -3137,6 +3137,22 @@ mod tests {
     }
 
     #[test]
+    fn write_snapshot_does_not_collide_person_value_with_internal_marker() {
+        let mut blank = contract_page(vec![], "TOKEN-A", "modify").root;
+        blank["groups"][0]["fields"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"dbname":"person1", "uitype":"linkbox"}));
+        let mut marker = blank.clone();
+        marker["groups"][0]["fields"]
+            .as_array_mut()
+            .unwrap()
+            .last_mut()
+            .unwrap()["value"] = json!("s:");
+        assert!(!write_snapshot_unchanged(&blank, &marker));
+    }
+
+    #[test]
     fn state_conflict_log_contains_only_safe_diagnostic_fields() {
         use std::io::Write;
         use std::sync::{Arc, Mutex};
@@ -4047,13 +4063,13 @@ mod tests {
         let options = json!(r#"__json:{"fieldvalue":"","source":{"options":[{"v":"1"}]}}"#);
         let initial_version = test_revision(multi_row_root());
         for (path, bad) in [
-            ("/groups/0/fields/5/value", options.clone()),
-            ("/layers/0/children/1/rows/1/2", options),
+            ("/groups/0/fields/4/value", options.clone()),
+            ("/layers/0/children/1/rows/1/2", json!({"manual":true})),
             (
-                "/groups/0/fields/6/value",
-                json!(r#"__json:{"fieldvalue":{"manual":true}}"#),
+                "/groups/0/fields/5/value",
+                json!(r#"__json:{"fieldvalue":{"manual":true},"source":{"options":[]}}"#),
             ),
-            ("/groups/0/fields/6/value", json!({"manual":true})),
+            ("/groups/0/fields/4/value", json!({"manual":true})),
             ("/layers/0/children/1/rows/1", json!(["65"])),
             ("/layers/0/children/2/rows/1", json!(["ok", "extra"])),
             ("/layers/0/children/2/rows/1/0", json!("x\u{1}\u{3}y")),
