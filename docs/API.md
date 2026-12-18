@@ -580,7 +580,7 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
 | `ZB_SHIPPING_ADDRESSES_ENABLED` | 关 | 普通构建可启用客户列表，需配置 Web 读取身份及 `ZB_ACCESS_TOKEN` 或 `ZB_SHIPPING_LIST_TOKEN_FILE` |
 | `ZB_SHIPPING_LIST_TOKEN_FILE` | — | 受限普通文件（Unix 权限 0400/0600），读入单行非空 Bearer；仅授权客户地址 GET，不启用其他接口鉴权。设置 `ZB_ACCESS_TOKEN` 时列表采用全局令牌 |
 | ZB_SHIPPING_CONTRACT_ENABLED | 关 | 合同地址 GET 同时要求列表开关、全局 ZB_ACCESS_TOKEN、ZB_SAVE_USER 和 ZB_SAVE_PASSWORD。全局鉴权影响所有调用方，启用前同步客户端配置 |
-| ZB_SHIPPING_ADDRESS_WRITE_ENABLED | 关 | 仅隔离模拟器可写。正式写入恒关闭：未确认正式提交无法安全核销（见「未确认提交与只读对账」），设置开关也不会开启正式写入 |
+| ZB_SHIPPING_ADDRESS_WRITE_ENABLED | 关 | 仅隔离模拟器可写。正式写入恒关闭（主 PUT 与 /manual 手动改址均不例外）：未确认正式提交无法安全核销，设置本开关为 1 也不能开启正式写入，详见「未确认提交与只读对账」 |
 
 - `features.shipping_addresses.observation_enabled` 表示独立核对开关。`trusted_creation_enabled` 和 `approval_submission_enabled` 目前均为 `false`。下游在建单前核对能力，缺失或为假时不得自动新增并接续设址。原始转发接口不会代调用方执行该预检。
 - `GET /healthz` 的 `features.shipping_addresses.{contract_version,simulator,read_enabled,write_enabled}`
