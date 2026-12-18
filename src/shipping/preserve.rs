@@ -287,14 +287,22 @@ pub(super) fn form(
                 let raw_id = source.raw_id.as_str();
                 ensure!(!raw_id.is_empty(), "来源地址主键为空");
                 let area_id = source.area_id.as_deref().context("来源地址缺少地区主键")?;
-                let recipient = source
+                // 来源收件人姓名仍是必要条件：写后回读按地址引用确认时，服务端按
+                // addressId 派生的快照必须与来源快照逐字段相等（含收件人），
+                // formal_pending_digest 也绑定它；但姓名不进入提交序列化。
+                source
                     .snapshot
                     .recipient
                     .as_deref()
                     .context("来源地址缺少收件人姓名")?;
+                // 真实浏览器形态（2026-12-18 ego-browser 实测，选址保存后只读运行
+                // Bill.getBillData）：receiver 单元格提交的是 linkbox 隐藏 input 的
+                // fieldvalue，选址后为空串——显示名只存在于 links[0].title 与显示
+                // input，不参与提交；服务端按 addressId 派生收件人。正式路径提交
+                // 空串 receiver 与真实地址 Areaid，不得把显示名写进表单。
                 for (dbname, value) in [
                     ("addressId", raw_id),
-                    ("receiver", recipient),
+                    ("receiver", ""),
                     ("Areaid", area_id),
                     (
                         "mobile",

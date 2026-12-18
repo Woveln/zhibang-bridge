@@ -786,8 +786,10 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
      只接受明确字符串 `fieldvalue` 与可省略的空 `links`。
    - 地址表 `b_f_sv_addresslist` 的整表编码对齐浏览器实测（2026-12-18 生产 Modify 页
      只读运行 `Bill.getBillData`）：按 cansave 列序列化，真实页即 `addressId/receiver/Areaid`
-     三列、字段分隔 `01 03`、行分隔 `02 04`、空白行 0 哨兵；选址后页面网格模型虽是完整
-     8 列但不进入提交序列化。真实保存请求带 `__uilayout`，网关不发送（无可稳定复现的
+     三列、字段分隔 `01 03`、行分隔 `02 04`、空白行 0 哨兵；`receiver` 单元格提交**空串**
+     （linkbox 隐藏 input fieldvalue，收件人显示名不进入表单，服务端按 `addressId` 派生），
+     `Areaid` 提交来源地址的真实地区键；选址后页面网格模型虽是完整 8 列但不进入提交
+     序列化。真实保存请求带 `__uilayout`，网关不发送（无可稳定复现的
      取值，且服务端可省略，见 [REVERSE-ENGINEERING.md](REVERSE-ENGINEERING.md) §3.7）。
    其余缺值（含缺/null/空 `defvalue` 的 `textlabel`）、显式 `null`、未知或缺失 `uitype`、
    畸形或带关联包装，以及对象/浮点值、控制分隔符、父值无法无损还原、父值分组缺 dbname、

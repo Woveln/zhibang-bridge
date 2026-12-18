@@ -475,10 +475,18 @@ JSON，含 `addresses` 组的 `addresslist`/`upDeliveryAddress` 与 `shipaddress
 - 选址后页面模型 `lvw_JsonData_addresslist` 仍是完整 8 列：`addressId` 是数字、
   `receiver` 是对象（`fieldvalue` 为空、`links[0].title` 为收件人显示名、DOM 隐藏 input
   value 为空而显示 input 是收件人）、mobile/phone/AllAddress 已回填、zip/DeliveryRemark
-  空串、**Areaid 保持 "0"**——8 列只是页面网格模型，不进入提交序列化；`Areaid="0"`
-  不是地区引用，读取时不能当成已绑定地区。
+  空串——8 列只是页面网格模型，不进入提交序列化。未保存的选址行 Areaid 保持 "0"，
+  不是地区引用；保存重开后（服务端按 addressId 派生）Areaid 是真实数字地区键。
 - `Bill.getBillDataItem` 的 `listview` 分支走 `Bill.SV.addListViewFieldData`；表头
   linkbox（如 `company`）提交隐藏 input 的 fieldvalue（实测 4 字符客户主键，非显示名）。
+- **第四轮实测（同日，选址保存并重开后只读运行 `Bill.getBillData`）**：`addresslist`
+  第一行三值为数字 `addressId`、**空串 `receiver`**、真实数字 `Areaid`——receiver 提交的
+  是 linkbox 隐藏 input 的 fieldvalue（选址后为空），收件人显示名只存在于
+  `links[0].title` 与显示 input，不进入表单；服务端按 addressId 派生收件人并回填
+  links。**网关修复**：`preserve::form` 正式分支此前把 receiver 写成来源收件人姓名，
+  与真实浏览器不一致，已改为提交空串（`("receiver", "")`），保留目标 `addressId` 与
+  真实 `Areaid`；来源收件人姓名仍是前置必要条件（写后回读按地址引用确认需要它与
+  服务端派生快照相等），但不再进入提交序列化。
 - 保存成功后重新打开 Modify 页可见已持久化的完整地址行（收件人 linkbox 显示名、
   手机/电话/详细地址），与 2026-12-17 结论一致：服务端按 addressId 派生完整快照，
   提交的 receiver/Areaid 单元格值不决定持久化结果。
@@ -488,13 +496,13 @@ JSON，含 `addresses` 组的 `addresslist`/`upDeliveryAddress` 与 `shipaddress
   同构信息、没有可稳定复现的取值；且同端点的生产明细写入（`contracts.rs::build_save_form`）
   不带 `__uilayout` 已多次成功，证明服务端不要求该字段。网关继续省略，不盲造。
 - 网关回归测试见 `real_shape_contract_form_serializes_three_cansave_columns_like_browser`
-  （钉住三列序列化、整单控制参数、不带 `__uilayout`）与
+  （钉住三列序列化、空串 receiver、真实 Areaid、整单控制参数、不带 `__uilayout`）与
   `real_shape_selected_address_row_keeps_all_eight_page_columns`（选址后 8 列页面模型的
-  读取解析：数字主键、linkbox 收件人、Areaid="0" 不是地区引用）。
-- 未验证边界：选址后 receiver 单元格的实际提交值（fieldvalue 空串还是显示名；本轮抓包
-  截断未取到）；提交行 receiver 传非空值时服务端的行为（现有网关正式路径填收件人姓名，
-  与浏览器可能的空串都未被证伪，服务端按 addressId 派生时两者应等价）；
-  `__uilayout` 对服务端地址表处理的实际作用。
+  读取解析：数字主键、linkbox 收件人、未保存行 Areaid="0" 不是地区引用、保存重开后
+  真实地区键计入 area_key）；正式回环契约见 `tools/shipping-loopback/manual_address.py`
+  （三列 POST 的 receiver 为空串，服务端按 addressId 派生快照）。
+- 未验证边界：`__uilayout` 对服务端地址表处理的实际作用；receiver 提交非空值时
+  服务端的行为（已无必要：网关与浏览器一致提交空串）。
 
 限定客户的本地只读候选验证了 `MainList/keyfield=id` 与一次列表 POST，12 列、`id` 首列、单页两行。浏览器加载后的模型有 14 列，正整数 `id` 为第十列。解析按列名匹配，`AllAddress` 含地区和详细地址。网页重复加载及独立候选的主键和五字段均一致。隐藏 `IsTelDefault` 的空串不推断为布尔。未保存合同选址后 `addressId=id`，`receiver.links[0].title` 为显示名，`fieldvalue` 为空。正式旧网关无此路由。
 

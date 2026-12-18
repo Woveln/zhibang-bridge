@@ -3206,9 +3206,12 @@ mod tests {
     /// 实测长度 35，恰等于 `addressId<FS>receiver<FS>Areaid<RS>0<FS><FS>0`——8 列表头
     /// 本身 76 字符，任何包含 mobile/phone/AllAddress/zip/DeliveryRemark 的形态都
     /// 远超 35；空白行 mobile 是空串而 Areaid 是 "0"，也排除了其他三列组合。选址后
-    /// 页面模型 `lvw_JsonData_addresslist` 仍是完整 8 列（addressId 数字、receiver
-    /// 是空 fieldvalue + title 链接、Areaid 保持 "0"），但那只是页面网格模型，
-    /// 不进入提交序列化。本测试钉住网关与浏览器一致的 cansave 三列整表编码。
+    /// 页面模型 `lvw_JsonData_addresslist` 仍是完整 8 列，但那只是页面网格模型，
+    /// 不进入提交序列化。第二轮实测（选址保存后重新打开）：Bill.getBillData 第一行
+    /// 三值为数字 addressId、空串 receiver、真实数字 Areaid——receiver 提交的是
+    /// linkbox 隐藏 input 的 fieldvalue（选址后为空），显示名只在 links[0].title，
+    /// 服务端按 addressId 派生收件人。本测试钉住网关与浏览器一致的 cansave 三列
+    /// 整表编码：addressId 引用、空串 receiver、真实 Areaid。
     #[test]
     fn real_shape_contract_form_serializes_three_cansave_columns_like_browser() {
         let root = json!({
@@ -3279,7 +3282,8 @@ mod tests {
                 .map(|(_, value)| value.as_str())
         };
         // 整表序列化与浏览器一致：cansave 三列列头 + 引用行，字段分隔 01 03、
-        // 行分隔 02 04；快照列不进入提交序列化。
+        // 行分隔 02 04；快照列不进入提交序列化。receiver 单元格提交空串
+        // （真实浏览器隐藏 input fieldvalue 为空，显示名不提交）。
         assert_eq!(
             field("b_f_sv_addresslist"),
             Some(concat!(
@@ -3291,7 +3295,7 @@ mod tests {
                 "\u{2}\u{4}",
                 "102",
                 "\u{1}\u{3}",
-                "李四",
+                "",
                 "\u{1}\u{3}",
                 "88"
             ))
@@ -3309,9 +3313,10 @@ mod tests {
 
     /// 2026-12-18 选址后真实页面模型（实测 `lvw_JsonData_addresslist`）：网格仍是
     /// 完整 8 列——addressId 是数字、receiver 是空 fieldvalue + title 链接的
-    /// linkbox、mobile/phone/AllAddress 已回填、zip/DeliveryRemark 空串、
-    /// Areaid 保持 "0"。读取路径必须解析出完整五项快照并按主键识别引用；
-    /// Areaid 的 "0" 不是地区引用，不能当成已绑定地区。
+    /// linkbox、mobile/phone/AllAddress 已回填、zip/DeliveryRemark 空串；未保存的
+    /// 选址行 Areaid 保持 "0"，保存重开后（服务端按 addressId 派生）Areaid 是真实
+    /// 数字地区键。读取路径必须解析出完整五项快照并按主键识别引用；Areaid 的 "0"
+    /// 不是地区引用，不能当成已绑定地区，真实地区键才计入 area_key。
     #[test]
     fn real_shape_selected_address_row_keeps_all_eight_page_columns() {
         let root = json!({
@@ -3389,6 +3394,26 @@ mod tests {
             ))
             .unwrap(),
             Some("李四".into())
+        );
+        // 保存重开后的持久化行（第二轮实测形态）：Areaid 是真实数字地区键，
+        // 读取时计入 area_key，回读可按地址引用（主键 + 地区键）确认。
+        let persisted = {
+            let mut root = root.clone();
+            root["layers"][0]["children"][0]["rows"][0][7] = json!("33010");
+            root
+        };
+        let info = parse_contract_address_info(&persisted).unwrap();
+        assert_eq!(info.rows[0].address_key.as_deref(), Some("1198"));
+        assert_eq!(info.rows[0].area_key.as_deref(), Some("33010"));
+        assert_eq!(
+            info.rows[0].snapshot,
+            ShippingSnapshot {
+                recipient: Some("李四".into()),
+                mobile: Some("13900000000".into()),
+                phone: Some("010-0".into()),
+                address: Some("示例路 2 号".into()),
+                postal_code: None,
+            }
         );
     }
 
@@ -4852,10 +4877,7 @@ mod tests {
             assert_eq!(state.save_count, 1);
             let body = state.last_save_form.as_deref().unwrap();
             assert!(!body.contains("__commit_version"));
-            assert_eq!(
-                parse_posted_address_cells(body).unwrap(),
-                ["102", "李四", "88"]
-            );
+            assert_eq!(parse_posted_address_cells(body).unwrap(), ["102", "", "88"]);
         }
     }
 
@@ -5042,10 +5064,7 @@ mod tests {
             assert_eq!(state.details_get_count, 2, "客户端 GET + 提交后回读各一次");
             let body = state.last_save_form.as_deref().unwrap();
             assert!(!body.contains("__commit_version"));
-            assert_eq!(
-                parse_posted_address_cells(body).unwrap(),
-                ["102", "李四", "88"]
-            );
+            assert_eq!(parse_posted_address_cells(body).unwrap(), ["102", "", "88"]);
         }
     }
 
