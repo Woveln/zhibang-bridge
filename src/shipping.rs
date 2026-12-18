@@ -3468,11 +3468,12 @@ mod tests {
 
     #[test]
     fn contract_form_rebuilds_browser_bill_values_for_modify_page_shape() {
-        // 生产 Modify 页（Ord=132，2026-12-18 只读观察，合成夹具不含真实值）
-        // 表头叶控件的浏览器 Bill.getBillData 取值规则：普通 textbox/hiddenbox/
-        // intbox/editorbox 缺 value 提交 ""，defvalue 不代替 value；textlabel
-        // 提交渲染 defvalue/innerHTML（实测 slectBzHl 页面 value="0"、产出 "0.5"）；
-        // nullspace 布局占位不出现在提交里。
+        // 生产 Modify 页（Ord=132，只读观察，已在真实 DOM 直接运行 Bill.getBillData
+        // 核对；合成夹具不含真实值，严格按可见模型语义建模）表头叶控件的浏览器
+        // 取值规则：普通 textbox/hiddenbox/intbox/editorbox 缺 value 提交 ""，
+        // defvalue 不代替 value；textlabel 提交渲染后的 label.innerHTML（由
+        // defvalue 初始化），实测 slectBzHl 的 PageInitParams value="0" 与实际
+        // 提交值不同、不参与提交；nullspace 布局占位不出现在提交里。
         let mut root = contract_page(vec![json!(["", "", "", "", "", ""])], "TS1", "modify").root;
         let fields = root["groups"][0]["fields"].as_array_mut().unwrap();
         fields.insert(
@@ -3512,7 +3513,8 @@ mod tests {
         assert_eq!(field("b_f_sv_intDays"), Some(""));
         assert_eq!(field("b_f_sv_editorNote"), Some(""));
         assert_eq!(field("b_f_sv_xxdj"), Some("1"));
-        // textlabel 提交渲染 defvalue；slectBzHl 页面 value="0" 不参与提交。
+        // textlabel 提交渲染后的 label.innerHTML（由 defvalue 初始化）；
+        // slectBzHl 的页面 value="0" 与实际提交值不同，不参与提交。
         assert_eq!(field("b_f_sv_slectBzHl"), Some("0.5"));
         assert_eq!(field("b_f_sv_areaLabel"), Some("display text"));
         // nullspace 布局占位不出现在表单。
@@ -3528,8 +3530,9 @@ mod tests {
     #[test]
     fn contract_form_keeps_strict_rejections_for_unknown_value_shapes() {
         // 没有浏览器行为证据的取值形态仍拒绝：未知/缺失 uitype 缺 value、
-        // 显式 null、对象/浮点值、缺 value 且无 defvalue（或 null defvalue）
-        // 的 textlabel、控制符 defvalue。宁可 502 也不把猜测值写进整单。
+        // 显式 null、对象/浮点值、无法确定渲染值的 textlabel（无/空 defvalue，
+        // 不猜 "" 也不用页面 value）、控制符 defvalue。宁可 502 也不把猜测值
+        // 写进整单。
         let root_with = |field: Value| {
             let mut root =
                 contract_page(vec![json!(["", "", "", "", "", ""])], "TS1", "modify").root;
@@ -3554,6 +3557,7 @@ mod tests {
             json!({"dbname": "plain", "uitype": "selectbox"}),
             json!({"dbname": "plain"}),
             json!({"dbname": "plain", "uitype": "textbox", "value": null}),
+            json!({"dbname": "label", "uitype": "textlabel", "value": "kept"}),
             json!({"dbname": "label", "uitype": "textlabel"}),
             json!({"dbname": "label", "uitype": "textlabel", "defvalue": null}),
             json!({"dbname": "label", "uitype": "textlabel", "defvalue": {"fieldvalue": "x"}}),

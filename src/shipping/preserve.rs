@@ -71,18 +71,24 @@ fn text(field: &Value, value: Option<&Value>) -> Result<String> {
     Ok(result)
 }
 
-/// 浏览器 `Bill.getBillData` 对叶控件的取值规则（2026-12-18 生产 Modify 页只读实测，
-/// Ord=132，未写入）：普通 `textbox`/`hiddenbox`/`intbox`/`editorbox` 缺 `value` 时
-/// DOM 控件 `value=""`、按空串提交，`defvalue` 是布局默认值、不能代替 `value`；
-/// `textlabel` 的展示与提交值取标签 innerHTML（`defvalue`），实测可与页面 `value`
-/// 不同（slectBzHl）；`nullspace` 是布局占位、不出现在提交里（见 `Layout::fields`）。
-/// 其余形态（显式 null、未知 uitype、缺 value 且无 defvalue 的 textlabel 等）
-/// 没有浏览器行为证据，保持拒绝，宁可 502 也不写猜测值。
+/// 浏览器 `Bill.getBillData` 对叶控件的取值规则（生产 Modify 页只读实测，Ord=132，
+/// 未写入；已在真实 Modify DOM 直接运行 `Bill.getBillData` 核对）：普通
+/// `textbox`/`hiddenbox`/`intbox`/`editorbox` 缺 `value` 时 DOM 控件 `value=""`、
+/// 按空串提交，`defvalue` 是布局默认值、不能代替 `value`；`textlabel` 提交的是
+/// 渲染后的 `label.innerHTML`，其初始化来源是 `defvalue`（实测 slectBzHl 的
+/// PageInitParams `value` 与实际提交值不同，`value` 不参与提交）；`nullspace`
+/// 是布局占位、不出现在提交里（见 `Layout::fields`）。其余形态（显式 null、
+/// 未知 uitype、无非 null `defvalue` 的 textlabel 等）没有浏览器行为证据，
+/// 保持拒绝，宁可 502 也不写猜测值。
 fn leaf_text(field: &Value) -> Result<String> {
     let uitype = field["uitype"].as_str();
     if uitype == Some("textlabel") {
-        if let Some(defvalue) = field.get("defvalue").filter(|value| !value.is_null()) {
-            return text(field, Some(defvalue));
+        // innerHTML 由 defvalue 初始化；没有非 null defvalue 就无法从
+        // PageInitParams 确定渲染值，fail closed，不在 "" 与 value 之间猜。
+        match field.get("defvalue") {
+            None => return Err(reject(field, "defvalue-absent")),
+            Some(Value::Null) => return Err(reject(field, "defvalue-null")),
+            Some(defvalue) => return text(field, Some(defvalue)),
         }
     }
     if field.get("value").is_none()
@@ -349,7 +355,8 @@ mod browser_value_tests {
     use super::*;
     use serde_json::json;
 
-    /// 2026-12-18 生产 Modify 页（Ord=132）只读实测的 Bill.getBillData 取值规则。
+    /// 生产 Modify 页（Ord=132）只读实测的 Bill.getBillData 取值规则
+    /// （已在真实 DOM 直接运行核对，未写入）。
     #[test]
     fn browser_value_rules_for_leaf_controls() {
         // 普通输入控件缺 value：浏览器按 DOM 空值提交 ""，defvalue 不代替 value。
@@ -357,8 +364,9 @@ mod browser_value_tests {
             let field = json!({"dbname": "example", "uitype": kind, "defvalue": "metadata"});
             assert_eq!(leaf_text(&field).unwrap(), "", "{kind}");
         }
-        // textlabel：提交渲染 defvalue/innerHTML；与页面 value 不同时以 defvalue 为准
-        // （实测 slectBzHl：页面 value="0"，Bill.getBillData 产出 "0.5"）。
+        // textlabel 提交渲染后的 label.innerHTML，初始化来源是 defvalue；
+        // 实测 slectBzHl 的 PageInitParams value="0" 与实际提交值不同、
+        // 不参与提交（提交 "0.5"）。
         assert_eq!(
             leaf_text(&json!({"dbname": "slectBzHl", "uitype": "textlabel", "value": "0", "defvalue": "0.5"}))
                 .unwrap(),
@@ -371,16 +379,19 @@ mod browser_value_tests {
             .unwrap(),
             "display text"
         );
-        // 无 defvalue（或 null defvalue）的 textlabel：回落页面 value。
-        assert_eq!(
-            leaf_text(&json!({"dbname": "label", "uitype": "textlabel", "value": "kept"})).unwrap(),
-            "kept"
-        );
-        assert_eq!(
-            leaf_text(&json!({"dbname": "label", "uitype": "textlabel", "value": "kept", "defvalue": null}))
-                .unwrap(),
-            "kept"
-        );
+        // 没有 defvalue 的 textlabel 无法确定 innerHTML：拒绝，不猜 ""、不用 value。
+        let no_defvalue =
+            leaf_text(&json!({"dbname": "label", "uitype": "textlabel", "value": "kept"}))
+                .unwrap_err();
+        assert!(format!("{no_defvalue}").contains("reason=defvalue-absent"));
+        let null_defvalue = leaf_text(&json!({
+            "dbname": "label",
+            "uitype": "textlabel",
+            "value": "kept",
+            "defvalue": null
+        }))
+        .unwrap_err();
+        assert!(format!("{null_defvalue}").contains("reason=defvalue-null"));
     }
 
     #[test]
@@ -394,10 +405,17 @@ mod browser_value_tests {
             ),
             (json!({"dbname": "bz", "uitype": "unknown"}), "absent"),
             (json!({"dbname": "bz"}), "absent"),
-            (json!({"dbname": "label", "uitype": "textlabel"}), "absent"),
+            (
+                json!({"dbname": "label", "uitype": "textlabel", "value": "kept"}),
+                "defvalue-absent",
+            ),
+            (
+                json!({"dbname": "label", "uitype": "textlabel"}),
+                "defvalue-absent",
+            ),
             (
                 json!({"dbname": "label", "uitype": "textlabel", "defvalue": null}),
-                "absent",
+                "defvalue-null",
             ),
             (
                 json!({"dbname": "label", "uitype": "textlabel", "defvalue": {"fieldvalue": "x"}}),
