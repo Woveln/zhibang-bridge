@@ -692,6 +692,14 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
   保存提交当次页面最新值，网关提交第二次读取的值，不用旧值、不删除字段）。
 - 合同不存在返回 404。配置缺失返回 500 config_error。ContractDetails.ashx 可能加锁，需在授权窗口确认释放行为。
 
+#### POST /v1/contracts/{ord}/shipping-address-submissions
+
+Modify 表单路线的新合同收货地址修改入口；默认关闭，要求 `ZB_SHIPPING_ADDRESS_MODIFY_ENABLED=1` 及全部正式收货地址读取/写入、全局 Bearer token、合同写入账号开关。模拟器模式不启用。详细请求/回执、严格令牌白名单、账本状态机、部署限制与真实 E2E 证据边界见 [docs/DESIGN-CONTRACT-ADDRESS-MODIFY.md](DESIGN-CONTRACT-ADDRESS-MODIFY.md)。
+
+请求 JSON 只接受 `request_id`（UUIDv4）、`customer_id`、`expected_contract_version`、`expected_address_revision`、`replace_existing` 和 `selection.address_id/expected_address_version`；未知或重复键拒绝。地址快照只能由网关从客户地址列表冻结，不接受任意整单字段。
+
+保存只发一次；不自动重试。结果未知时禁止重发，先 GET 合同地址对账；账本可通过 `GET /v1/contracts/{ord}/shipping-address-submissions/{request_id}` 查询。新入口使用与旧地址写入、合同明细写入相同的合同锁与待核保护链，旧路由保持兼容。
+
 #### PUT /v1/contracts/{ord}/shipping-address/manual
 
 普通构建按经办人选址保存。`GET /v1/contracts/capabilities` 要求 `shipping.list/read/manual_write` 均为 true。`write_guard=none`，最后一次读取到提交之间的并发保护依赖智邦。健康检查 `features.shipping_addresses.manual_write_enabled` 表示配置可用。

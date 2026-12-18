@@ -332,6 +332,9 @@ GET /SYSN/view/sales/contract/contract.ashx?view=Add
 
 ### 3.7 客户收货地址与合同收货地址（2026-12-16 只读抽查 + 未验边界）
 
+2026-12-18 的单次真实 ego-browser 合同地址修改 E2E 与实施边界（不重放）见 [docs/DESIGN-CONTRACT-ADDRESS-MODIFY.md](DESIGN-CONTRACT-ADDRESS-MODIFY.md)。该证据确认了 Modify 整单保存路线及 addresslist 八列、三可保存列、linkbox 与根/叶动态令牌形状；没有证据证明存在可用的专用窄写接口。
+
+
 实现与验收边界见 [SHIPPING-ADDRESSES.md](SHIPPING-ADDRESSES.md)，对外契约见 [API.md](API.md)。
 离线契约版本 `shipping-addresses/v1` 的隔离回环入口见 API.md/`tools/shipping-loopback/loopback.py`；
 它只连接本机合成假上游，不代表生产页面结构或真实可写性。

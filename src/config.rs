@@ -43,6 +43,9 @@ pub struct Config {
     /// 正式合同收货地址读取开关；与客户地址列表分开关，默认关闭。
     pub shipping_contract_enabled: bool,
     pub shipping_manual_enabled: bool,
+    /// 新合同地址修改提交入口开关（Modify 表单路线），默认关闭，与旧 manual
+    /// 开关独立；还须满足全部正式地址读取/写入/鉴权门禁。
+    pub shipping_modify_enabled: bool,
     /// 只读 OpenAPI 对账，与 Web 列表和写入能力独立。
     pub shipping_observation_enabled: bool,
     pub detail_submissions_enabled: bool,
@@ -193,6 +196,7 @@ impl Config {
             logistics_ttl: seconds("ZB_LOGISTICS_TTL_SECONDS", 300),
             shipping_addresses_enabled: flag("ZB_SHIPPING_ADDRESSES_ENABLED"),
             shipping_manual_enabled: flag("ZB_SHIPPING_MANUAL_ENABLED"),
+            shipping_modify_enabled: flag("ZB_SHIPPING_ADDRESS_MODIFY_ENABLED"),
             shipping_contract_enabled: flag("ZB_SHIPPING_CONTRACT_ENABLED"),
             shipping_observation_enabled: flag("ZB_SHIPPING_OBSERVATION_ENABLED"),
             detail_submissions_enabled: flag("ZB_DETAIL_SUBMISSIONS_ENABLED"),
@@ -284,6 +288,13 @@ impl Config {
             && self.shipping_contract_read_enabled()
     }
 
+    /// 新合同地址修改提交入口。正式构建须显式打开独立开关及全部既有读取/写入/
+    /// 鉴权门禁；`--shipping-simulator` 模式不启用，避免把正式 Modify 语义混进
+    /// 模拟器协议。
+    pub fn address_modify_available(&self) -> bool {
+        !self.shipping_simulator && self.shipping_modify_enabled && self.shipping_write_available()
+    }
+
     pub fn shipping_simulator(&self) -> bool {
         self.shipping_simulator
     }
@@ -326,6 +337,7 @@ impl Config {
             logistics_ttl: Duration::from_secs(300),
             shipping_addresses_enabled: false,
             shipping_manual_enabled: false,
+            shipping_modify_enabled: false,
             shipping_contract_enabled: false,
             shipping_observation_enabled: false,
             detail_submissions_enabled: false,
@@ -487,6 +499,8 @@ mod tests {
         cfg.save_password = Some("test".into());
         assert!(cfg.shipping_contract_read_enabled());
         assert!(cfg.shipping_write_available());
+        cfg.shipping_modify_enabled = true;
+        assert!(cfg.address_modify_available());
 
         // Simulator mode takes its dedicated isolated branch, while formal mode
         // remains disabled unless all of the above production gates are present.
@@ -495,6 +509,7 @@ mod tests {
         assert!(cfg.shipping_customer_list_read_enabled());
         assert!(cfg.shipping_contract_read_enabled());
         assert!(cfg.shipping_write_available());
+        assert!(!cfg.address_modify_available());
         assert!(!cfg.manual_shipping_available());
     }
 

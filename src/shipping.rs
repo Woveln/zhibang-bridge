@@ -1488,7 +1488,7 @@ async fn fetch_contract_modify_context(
         ord,
         &path,
         "合同修改页",
-        "合同修改页会加锁，仅测试专用离线模拟器可用；禁止对真实上游使用",
+        "合同修改页会加锁，调用方必须持有共享合同写锁并完成 address_modify_enabled 部署授权；真实写入仅依赖单次实测证据与显式门禁",
     )
     .await
 }
@@ -1875,6 +1875,7 @@ fn verify_contract_has_snapshot_grids(root: &Value) -> ApiResult<()> {
     Ok(())
 }
 
+pub(crate) mod address_modify;
 pub(crate) mod completion;
 pub(crate) mod journal;
 pub(crate) mod observation;

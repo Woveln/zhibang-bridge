@@ -1087,6 +1087,7 @@ class LoopbackRuntime:
                 # Default loopback exercises the production-safe closed gate;
                 # the simulator start path opts in explicitly below.
                 "ZB_SHIPPING_ADDRESS_WRITE_ENABLED": "0",
+                "ZB_SHIPPING_ADDRESS_MODIFY_ENABLED": "0",
                 "RUST_LOG": "warn",
             }
         )
