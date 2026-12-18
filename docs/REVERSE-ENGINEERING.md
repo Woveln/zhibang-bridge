@@ -428,6 +428,30 @@ v2.0.15 人工设址 PUT 在任何保存 POST 之前即返回 502（`整单表�
   回归测试见 `contract_form_retains_named_groups_and_their_children`（PR #27）与
   `contract_form_named_groups_keep_strict_rejections_beyond_parent_values`（严格拒绝边界）。
 
+**2026-12-18 Modify 页叶控件缺 value 与浏览器取值规则（第二轮 502 根因，Ord=132 只读）**：
+PR #27/#28 合入后，人工设址 PUT 仍会在任何保存 POST 之前返回 502
+（`整单表单无法无损保留：字段值无法无损还原`）。对 Modify 页 `PageInitParams` 的只读观察
+（未再次写入、未触发保存）确认表头叶控件存在缺 `value` 的形态，并用浏览器控制台核对
+`Bill.getBillData` 的实际取值规则：
+
+- 普通输入控件（`textbox`/`hiddenbox`/`intbox`/`editorbox`）缺 `value`：DOM 控件 `value=""`，
+  按空串提交；`defvalue` 是布局默认值，**不能**代替 `value` 参与提交。
+- `textlabel` 缺 `value`：提交其渲染后的 `defvalue`/label innerHTML；实测 `slectBzHl` 的页面
+  `value` 与 `Bill.getBillData` 产出不同，展示与提交值均取标签 innerHTML/`defvalue`（即
+  textlabel 的提交值以非 null `defvalue` 为准，不是页面 `value`）。
+- `nullspace` 是布局占位（dbname 常以 `@` 开头，如 `@field_i__1`），不出现在
+  `Bill.getBillData`，重建时跳过不提交。
+- 网关实现见 `src/shipping/preserve.rs::leaf_text`：四种输入控件缺 value 按 `""` 重建；
+  textlabel 取非 null `defvalue`，无 defvalue 时回落页面 value，再缺失拒绝；nullspace 跳过。
+  显式 `value: null`、未知/缺失 uitype、对象/浮点值、控制分隔符、畸形或带关联的 `__json`
+  包装仍全部在保存前拒绝；拒绝信息只携带 dbname/uitype/reason，不含字段值。回归测试见
+  `contract_form_rebuilds_browser_bill_values_for_modify_page_shape`（真实形态合成夹具，无
+  PII）、`contract_form_keeps_strict_rejections_for_unknown_value_shapes` 与
+  `shipping::preserve::browser_value_tests`。
+- 未验证边界（保持拒绝或既有行为，不猜测）：textlabel 无 defvalue 时浏览器的实际提交值
+  （网关回落页面 value，沿用旧语义）；`nullspace` 携带 value/children 的形态（按分组/占位
+  既有规则处理）；`button` 等其他 uitype 缺 value 的行为（无观察证据，不跳过不默认）。
+
 限定客户的本地只读候选验证了 `MainList/keyfield=id` 与一次列表 POST，12 列、`id` 首列、单页两行。浏览器加载后的模型有 14 列，正整数 `id` 为第十列。解析按列名匹配，`AllAddress` 含地区和详细地址。网页重复加载及独立候选的主键和五字段均一致。隐藏 `IsTelDefault` 的空串不推断为布尔。未保存合同选址后 `addressId=id`，`receiver.links[0].title` 为显示名，`fieldvalue` 为空。正式旧网关无此路由。
 
 后续授权的专用零元单经 Web 选择地址、补齐明细必填物流说明，并在 `newApprovers_0` 选择本人后提交一次。候选由共享审批节点决定，个人审批权限不足以保证入选。网页详情通过 `receiver.links[0].title` 确认显示名，Bridge 转发 OpenAPI 详情中 `addresslist` 从空数组变一行，主键和五项、配送备注均与来源匹配，`SpStatus` 为待审批，`CurSp` 与指定人相符。账期、备注及五项计算字段亦有差异，前值类型未留存。详见 [脱敏差异表](SHIPPING-ADDRESSES.md)。Bridge 保存身份未执行此次提交。

@@ -14,12 +14,39 @@ fn name(field: &Value) -> Result<&str> {
     Ok(key)
 }
 
-fn text(value: &Value) -> Result<String> {
+/// 拒绝原因只描述 JSON 形态；仅在真正进入拒绝路径时取值，不含字段内容。
+fn value_reason(value: Option<&Value>) -> &'static str {
+    match value {
+        None => "absent",
+        Some(Value::Null) => "null",
+        Some(Value::Number(number)) if !(number.is_i64() || number.is_u64()) => "float",
+        Some(Value::Object(_)) => "object",
+        Some(Value::Array(_)) => "array",
+        Some(_) => "unsupported",
+    }
+}
+
+/// 拒绝信息只携带 dbname/uitype/reason，不携带字段值，避免上游内容进入日志。
+fn reject(field: &Value, reason: &str) -> anyhow::Error {
+    anyhow!(
+        "字段值无法无损还原：dbname={} uitype={} reason={reason}",
+        field
+            .get("dbname")
+            .and_then(Value::as_str)
+            .unwrap_or("<missing>"),
+        field
+            .get("uitype")
+            .and_then(Value::as_str)
+            .unwrap_or("<missing>")
+    )
+}
+
+fn text(field: &Value, value: Option<&Value>) -> Result<String> {
     let raw = match value {
-        Value::String(s) => s.clone(),
-        Value::Number(n) if n.is_i64() || n.is_u64() => n.to_string(),
-        Value::Bool(b) => b.to_string(),
-        _ => bail!("缺失或无法无损还原的值"),
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Number(n)) if n.is_i64() || n.is_u64() => n.to_string(),
+        Some(Value::Bool(b)) => b.to_string(),
+        _ => return Err(reject(field, value_reason(value))),
     };
     let result = if let Some(encoded) = raw.strip_prefix("__json:") {
         #[derive(Deserialize)]
@@ -29,20 +56,44 @@ fn text(value: &Value) -> Result<String> {
             #[serde(default)]
             links: Vec<Value>,
         }
-        let cell: Cell = serde_json::from_str(encoded).map_err(|_| anyhow!("无法确认包装值"))?;
-        ensure!(
-            cell.links.is_empty() && !cell.fieldvalue.starts_with("__json:"),
-            "无法保留关联值"
-        );
+        let cell: Cell =
+            serde_json::from_str(encoded).map_err(|_| reject(field, "invalid-wrapper"))?;
+        if !(cell.links.is_empty() && !cell.fieldvalue.starts_with("__json:")) {
+            return Err(reject(field, "linked-wrapper"));
+        }
         cell.fieldvalue
     } else {
         raw
     };
-    ensure!(
-        !result.contains(['\x01', '\x02', '\x03', '\x04', '\0']),
-        "字段含表格控制符"
-    );
+    if result.contains(['\x01', '\x02', '\x03', '\x04', '\0']) {
+        return Err(reject(field, "control-char"));
+    }
     Ok(result)
+}
+
+/// 浏览器 `Bill.getBillData` 对叶控件的取值规则（2026-12-18 生产 Modify 页只读实测，
+/// Ord=132，未写入）：普通 `textbox`/`hiddenbox`/`intbox`/`editorbox` 缺 `value` 时
+/// DOM 控件 `value=""`、按空串提交，`defvalue` 是布局默认值、不能代替 `value`；
+/// `textlabel` 的展示与提交值取标签 innerHTML（`defvalue`），实测可与页面 `value`
+/// 不同（slectBzHl）；`nullspace` 是布局占位、不出现在提交里（见 `Layout::fields`）。
+/// 其余形态（显式 null、未知 uitype、缺 value 且无 defvalue 的 textlabel 等）
+/// 没有浏览器行为证据，保持拒绝，宁可 502 也不写猜测值。
+fn leaf_text(field: &Value) -> Result<String> {
+    let uitype = field["uitype"].as_str();
+    if uitype == Some("textlabel") {
+        if let Some(defvalue) = field.get("defvalue").filter(|value| !value.is_null()) {
+            return text(field, Some(defvalue));
+        }
+    }
+    if field.get("value").is_none()
+        && matches!(
+            uitype,
+            Some("textbox" | "hiddenbox" | "intbox" | "editorbox")
+        )
+    {
+        return Ok(String::new());
+    }
+    text(field, field.get("value"))
 }
 
 #[derive(Default)]
@@ -66,11 +117,15 @@ impl<'a> Layout<'a> {
                         let key = name(field)?;
                         ensure!(self.keys.insert(key.to_ascii_lowercase()), "表头字段重复");
                         self.fields
-                            .push((format!("b_f_sv_{key}"), text(&field["value"])?));
+                            .push((format!("b_f_sv_{key}"), leaf_text(field)?));
                     }
                     self.fields(children)?;
                     continue;
                 }
+            }
+            // nullspace 是布局占位（dbname 常以 @ 开头），Bill.getBillData 不提交。
+            if field["uitype"].as_str() == Some("nullspace") {
+                continue;
             }
             let key = name(field)?;
             ensure!(self.keys.insert(key.to_ascii_lowercase()), "表头字段重复");
@@ -79,7 +134,7 @@ impl<'a> Layout<'a> {
                 self.tables.push(key);
             } else {
                 self.fields
-                    .push((format!("b_f_sv_{key}"), text(&field["value"])?));
+                    .push((format!("b_f_sv_{key}"), leaf_text(field)?));
             }
         }
         Ok(())
@@ -196,7 +251,7 @@ pub(super) fn form(
             ensure!(cells.len() == grid.headers.len(), "行宽与列数不符");
             let mut values = Vec::with_capacity(columns.len());
             for index in &positions {
-                values.push(text(&cells[*index])?);
+                values.push(text(&grid.headers[*index], cells.get(*index))?);
             }
             rows.push(values);
         }
@@ -287,4 +342,108 @@ pub(super) fn form(
     }
     ensure!(layout.grids.is_empty(), "存在未声明表格");
     Ok(layout.fields)
+}
+
+#[cfg(test)]
+mod browser_value_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// 2026-12-18 生产 Modify 页（Ord=132）只读实测的 Bill.getBillData 取值规则。
+    #[test]
+    fn browser_value_rules_for_leaf_controls() {
+        // 普通输入控件缺 value：浏览器按 DOM 空值提交 ""，defvalue 不代替 value。
+        for kind in ["textbox", "hiddenbox", "intbox", "editorbox"] {
+            let field = json!({"dbname": "example", "uitype": kind, "defvalue": "metadata"});
+            assert_eq!(leaf_text(&field).unwrap(), "", "{kind}");
+        }
+        // textlabel：提交渲染 defvalue/innerHTML；与页面 value 不同时以 defvalue 为准
+        // （实测 slectBzHl：页面 value="0"，Bill.getBillData 产出 "0.5"）。
+        assert_eq!(
+            leaf_text(&json!({"dbname": "slectBzHl", "uitype": "textlabel", "value": "0", "defvalue": "0.5"}))
+                .unwrap(),
+            "0.5"
+        );
+        assert_eq!(
+            leaf_text(
+                &json!({"dbname": "label", "uitype": "textlabel", "defvalue": "display text"})
+            )
+            .unwrap(),
+            "display text"
+        );
+        // 无 defvalue（或 null defvalue）的 textlabel：回落页面 value。
+        assert_eq!(
+            leaf_text(&json!({"dbname": "label", "uitype": "textlabel", "value": "kept"})).unwrap(),
+            "kept"
+        );
+        assert_eq!(
+            leaf_text(&json!({"dbname": "label", "uitype": "textlabel", "value": "kept", "defvalue": null}))
+                .unwrap(),
+            "kept"
+        );
+    }
+
+    #[test]
+    fn browser_value_boundaries_stay_strict() {
+        // 没有证据的形态全部拒绝：显式 null、未知/缺失 uitype、缺 value 且
+        // 无 defvalue 的 textlabel、对象 defvalue、浮点值、控制符。
+        for (field, reason) in [
+            (
+                json!({"dbname": "bz", "uitype": "textbox", "value": null}),
+                "null",
+            ),
+            (json!({"dbname": "bz", "uitype": "unknown"}), "absent"),
+            (json!({"dbname": "bz"}), "absent"),
+            (json!({"dbname": "label", "uitype": "textlabel"}), "absent"),
+            (
+                json!({"dbname": "label", "uitype": "textlabel", "defvalue": null}),
+                "absent",
+            ),
+            (
+                json!({"dbname": "label", "uitype": "textlabel", "defvalue": {"fieldvalue": "x"}}),
+                "object",
+            ),
+            (
+                json!({"dbname": "bz", "uitype": "textbox", "value": 0.5}),
+                "float",
+            ),
+            (
+                json!({"dbname": "label", "uitype": "textlabel", "defvalue": "a\u{1}b"}),
+                "control-char",
+            ),
+        ] {
+            let err = leaf_text(&field).unwrap_err();
+            let message = format!("{err}");
+            assert!(message.contains("字段值无法无损还原"), "{message}");
+            assert!(
+                message.contains(&format!("reason={reason}")),
+                "{message} 期望 reason={reason}"
+            );
+        }
+        // 拒绝信息只含 dbname/uitype/reason，不泄漏字段值。
+        let err = leaf_text(&json!({
+            "dbname": "rebate",
+            "uitype": "unknown",
+            "value": {"private": "SECRET"}
+        }))
+        .unwrap_err();
+        let message = format!("{err}");
+        assert!(!message.contains("SECRET"), "{message}");
+        assert!(message.contains("dbname=rebate"), "{message}");
+        assert!(message.contains("uitype=unknown"), "{message}");
+    }
+
+    #[test]
+    fn nullspace_layout_placeholders_are_never_submitted() {
+        let fields = json!([
+            {"dbname": "@field_i__1", "uitype": "nullspace"},
+            {"dbname": "kept", "uitype": "textbox", "value": "v"}
+        ]);
+        let mut layout = Layout::default();
+        layout.fields(&fields).unwrap();
+        assert_eq!(
+            layout.fields,
+            vec![("b_f_sv_kept".to_string(), "v".to_string())]
+        );
+    }
 }
