@@ -3289,6 +3289,70 @@ mod tests {
     }
 
     #[test]
+    fn contract_form_retains_named_groups_and_their_children() {
+        // Sanitized from the observed companydiv group shape. Its dbname identifies
+        // the group, while bz and xxdj are the submitted child fields.
+        let mut page = contract_page(vec![json!(["", "", "", "", "", ""])], "TS1", "modify");
+        page.root["groups"][0]["fields"]
+            .as_array_mut()
+            .unwrap()
+            .insert(
+                0,
+                json!({
+                    "dbname": "companydiv",
+                    "children": [
+                        {"dbname": "bz", "value": ""},
+                        {"dbname": "xxdj", "value": "1"}
+                    ]
+                }),
+            );
+        let info = parse_contract_address_info(&page.root).unwrap();
+        let desired = ShippingSnapshot {
+            recipient: Some("收件人".into()),
+            mobile: None,
+            phone: None,
+            address: None,
+            postal_code: None,
+        };
+
+        let form = build_shipping_form(&page, &info, &desired, None).unwrap();
+        assert!(!form.iter().any(|(key, _)| key == "b_f_sv_companydiv"));
+        assert_eq!(
+            form.iter()
+                .find(|(key, _)| key == "b_f_sv_bz")
+                .map(|(_, value)| value.as_str()),
+            Some("")
+        );
+        assert_eq!(
+            form.iter()
+                .find(|(key, _)| key == "b_f_sv_xxdj")
+                .map(|(_, value)| value.as_str()),
+            Some("1")
+        );
+
+        page.root["groups"][0]["fields"][0]["value"] = json!("parent-state");
+        let mut page = contract_page_with_root(page.root, "TS1", "modify");
+        let info = parse_contract_address_info(&page.root).unwrap();
+        let form = build_shipping_form(&page, &info, &desired, None).unwrap();
+        assert_eq!(
+            form.iter()
+                .find(|(key, _)| key == "b_f_sv_companydiv")
+                .map(|(_, value)| value.as_str()),
+            Some("parent-state")
+        );
+        assert!(form.iter().any(|(key, _)| key == "b_f_sv_bz"));
+        assert!(form.iter().any(|(key, _)| key == "b_f_sv_xxdj"));
+
+        page.root["groups"][0]["fields"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("dbname");
+        let page = contract_page_with_root(page.root, "TS1", "modify");
+        let info = parse_contract_address_info(&page.root).unwrap();
+        assert!(build_shipping_form(&page, &info, &desired, None).is_err());
+    }
+
+    #[test]
     fn contract_readback_state_is_parsed_without_approval_gate() {
         let page = contract_page(
             vec![json!([
