@@ -1528,15 +1528,18 @@ fn address_revision(ord: u64, context: &ContractContext) -> ApiResult<String> {
 }
 
 fn revision_field_value(key: &str, raw: Option<String>) -> Option<String> {
-    raw.map(|value| {
-        if CONTRACT_NUMERIC_REVISION_FIELDS.contains(&key) {
+    let value = raw?;
+    if matches!(key, "person1" | "person2") && (value.trim().is_empty() || value.trim() == "0") {
+        return None;
+    }
+    if CONTRACT_NUMERIC_REVISION_FIELDS.contains(&key) {
+        return Some(
             canonical_decimal(&value)
                 .map(|number| format!("n:{number}"))
-                .unwrap_or_else(|| format!("s:{}", value.trim()))
-        } else {
-            format!("s:{value}")
-        }
-    })
+                .unwrap_or_else(|| format!("s:{}", value.trim())),
+        );
+    }
+    Some(format!("s:{value}"))
 }
 
 /// 跨页稳定合同投影：只哈希白名单业务字段。白名单字段的缺失、null、空串与空白串
@@ -1645,11 +1648,8 @@ fn write_snapshot_unchanged(before: &Value, after: &Value) -> bool {
 }
 
 fn normalize_revision_fields(root: &mut Value) {
-    fn walk(fields: &mut [Value]) {
-        for field in fields {
-            let Some(object) = field.as_object_mut() else {
-                continue;
-            };
+    fn walk(node: &mut Value) {
+        if let Some(object) = node.as_object_mut() {
             let key = object
                 .get("dbname")
                 .and_then(Value::as_str)
@@ -1658,30 +1658,30 @@ fn normalize_revision_fields(root: &mut Value) {
                 .to_ascii_lowercase();
             if CONTRACT_REVISION_FIELDS.contains(&key.as_str()) {
                 if let Some(value) = object.get("value") {
-                    let normalized = field_raw_text(Some(value)).ok().flatten().map(|value| {
-                        if CONTRACT_NUMERIC_REVISION_FIELDS.contains(&key.as_str()) {
-                            canonical_decimal(&value)
-                                .map(|number| format!("n:{number}"))
-                                .unwrap_or_else(|| format!("s:{}", value.trim()))
-                        } else {
-                            format!("s:{value}")
-                        }
-                    });
-                    object.insert("value".into(), json!(normalized));
+                    let normalized = if matches!(key.as_str(), "person1" | "person2")
+                        && preserve::is_empty_person(value)
+                    {
+                        None
+                    } else {
+                        field_raw_text(Some(value))
+                            .ok()
+                            .flatten()
+                            .and_then(|raw| revision_field_value(&key, Some(raw)))
+                            .map(|value| json!(value))
+                    };
+                    object.insert("value".into(), normalized.unwrap_or(Value::Null));
                 }
             }
-            if let Some(children) = object.get_mut("children").and_then(Value::as_array_mut) {
-                walk(children);
+            for key in ["groups", "fields", "children"] {
+                if let Some(values) = object.get_mut(key).and_then(Value::as_array_mut) {
+                    for value in values {
+                        walk(value);
+                    }
+                }
             }
         }
     }
-    if let Some(groups) = root.get_mut("groups").and_then(Value::as_array_mut) {
-        for group in groups {
-            if let Some(fields) = group.get_mut("fields").and_then(Value::as_array_mut) {
-                walk(fields);
-            }
-        }
-    }
+    walk(root);
 }
 
 fn forms_equal_ignoring_save_token(
@@ -2805,6 +2805,7 @@ mod tests {
             json!({"dbname":"Intro", "uitype":"htmlfield", "value":"总备注"}),
             json!({"dbname":"Intro2", "uitype":"htmlfield", "value":""}),
             json!({"dbname":"Person1", "uitype":"htmlfield", "value":"经办人"}),
+            json!({"dbname":"Person2", "uitype":"textbox", "value":""}),
             // CKAccModel 是页面 UI 模式（Details=0、Modify=1），不得纳入稳定版本。
             json!({"dbname":"CKAccModel", "uitype":"selectbox", "value":"0"}),
             // 仅 Details 页存在的只读状态字段。
@@ -2832,6 +2833,7 @@ mod tests {
             json!({"dbname":"intro", "uitype":"textarea", "value":"总备注"}),
             json!({"dbname":"intro2", "uitype":"textarea", "value":"  "}),
             json!({"dbname":"person1", "uitype":"linkbox", "value":"经办人"}),
+            json!({"dbname":"person2", "uitype":"linkbox", "value":"0"}),
             json!({"dbname":"CKAccModel", "uitype":"selectbox", "value":"1"}),
         ]
     }
@@ -2880,6 +2882,7 @@ mod tests {
             ("invoicemode", json!("3")),
             ("intro", json!("总备注改")),
             ("person1", json!("另一人")),
+            ("person2", json!("另一关联人员")),
             ("htid", json!("HT-2026-002")),
             ("fkdays", json!("45")),
         ] {
@@ -3085,6 +3088,19 @@ mod tests {
         );
         assert_eq!(canonical_decimal("1.2x"), None);
         assert_ne!("s:001.20", "s:1.2");
+        assert_eq!(revision_field_value("person2", Some("0".into())), None);
+        assert_eq!(
+            revision_field_value("person2", Some("人员甲".into())),
+            Some("s:人员甲".into())
+        );
+        assert_eq!(
+            revision_field_value("title", Some("0".into())),
+            Some("s:0".into())
+        );
+        assert_eq!(
+            revision_field_value("money1", Some("0".into())),
+            Some("n:0".into())
+        );
     }
 
     #[test]
@@ -3096,6 +3112,44 @@ mod tests {
 
         after["groups"][0]["fields"][2]["value"] = json!("changed");
         assert!(!write_snapshot_unchanged(&before.root, &after));
+    }
+
+    #[test]
+    fn write_snapshot_normalizes_empty_person_link_sentinel() {
+        let mut before = contract_page(vec![], "TOKEN-A", "modify").root;
+        let mut after = before.clone();
+        before["groups"][0]["fields"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"dbname":"Person2", "uitype":"linkbox", "value":""}));
+        after["groups"][0]["fields"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"dbname":"Person2", "uitype":"linkbox", "value":"0"}));
+        assert!(write_snapshot_unchanged(&before, &after));
+
+        after["groups"][0]["fields"]
+            .as_array_mut()
+            .unwrap()
+            .last_mut()
+            .unwrap()["value"] = json!("person-id-7");
+        assert!(!write_snapshot_unchanged(&before, &after));
+    }
+
+    #[test]
+    fn write_snapshot_does_not_collide_person_value_with_internal_marker() {
+        let mut blank = contract_page(vec![], "TOKEN-A", "modify").root;
+        blank["groups"][0]["fields"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"dbname":"person1", "uitype":"linkbox"}));
+        let mut marker = blank.clone();
+        marker["groups"][0]["fields"]
+            .as_array_mut()
+            .unwrap()
+            .last_mut()
+            .unwrap()["value"] = json!("s:");
+        assert!(!write_snapshot_unchanged(&blank, &marker));
     }
 
     #[test]
@@ -4009,13 +4063,13 @@ mod tests {
         let options = json!(r#"__json:{"fieldvalue":"","source":{"options":[{"v":"1"}]}}"#);
         let initial_version = test_revision(multi_row_root());
         for (path, bad) in [
-            ("/groups/0/fields/5/value", options.clone()),
-            ("/layers/0/children/1/rows/1/2", options),
+            ("/groups/0/fields/4/value", options.clone()),
+            ("/layers/0/children/1/rows/1/2", json!({"manual":true})),
             (
-                "/groups/0/fields/6/value",
-                json!(r#"__json:{"fieldvalue":{"manual":true}}"#),
+                "/groups/0/fields/5/value",
+                json!(r#"__json:{"fieldvalue":{"manual":true},"source":{"options":[]}}"#),
             ),
-            ("/groups/0/fields/6/value", json!({"manual":true})),
+            ("/groups/0/fields/4/value", json!({"manual":true})),
             ("/layers/0/children/1/rows/1", json!(["65"])),
             ("/layers/0/children/2/rows/1", json!(["ok", "extra"])),
             ("/layers/0/children/2/rows/1/0", json!("x\u{1}\u{3}y")),
