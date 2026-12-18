@@ -1648,11 +1648,8 @@ fn write_snapshot_unchanged(before: &Value, after: &Value) -> bool {
 }
 
 fn normalize_revision_fields(root: &mut Value) {
-    fn walk(fields: &mut [Value]) {
-        for field in fields {
-            let Some(object) = field.as_object_mut() else {
-                continue;
-            };
+    fn walk(node: &mut Value) {
+        if let Some(object) = node.as_object_mut() {
             let key = object
                 .get("dbname")
                 .and_then(Value::as_str)
@@ -1661,30 +1658,30 @@ fn normalize_revision_fields(root: &mut Value) {
                 .to_ascii_lowercase();
             if CONTRACT_REVISION_FIELDS.contains(&key.as_str()) {
                 if let Some(value) = object.get("value") {
-                    let normalized = field_raw_text(Some(value)).ok().flatten().map(|value| {
-                        if CONTRACT_NUMERIC_REVISION_FIELDS.contains(&key.as_str()) {
-                            canonical_decimal(&value)
-                                .map(|number| format!("n:{number}"))
-                                .unwrap_or_else(|| format!("s:{}", value.trim()))
-                        } else {
-                            format!("s:{value}")
-                        }
-                    });
-                    object.insert("value".into(), json!(normalized));
+                    let normalized = if matches!(key.as_str(), "person1" | "person2")
+                        && matches!(value, Value::String(raw) if raw.trim().is_empty() || raw.trim() == "0")
+                    {
+                        Some(json!("s:"))
+                    } else {
+                        field_raw_text(Some(value))
+                            .ok()
+                            .flatten()
+                            .and_then(|raw| revision_field_value(&key, Some(raw)))
+                            .map(|value| json!(value))
+                    };
+                    object.insert("value".into(), normalized.unwrap_or(Value::Null));
                 }
             }
-            if let Some(children) = object.get_mut("children").and_then(Value::as_array_mut) {
-                walk(children);
+            for key in ["groups", "fields", "children"] {
+                if let Some(values) = object.get_mut(key).and_then(Value::as_array_mut) {
+                    for value in values {
+                        walk(value);
+                    }
+                }
             }
         }
     }
-    if let Some(groups) = root.get_mut("groups").and_then(Value::as_array_mut) {
-        for group in groups {
-            if let Some(fields) = group.get_mut("fields").and_then(Value::as_array_mut) {
-                walk(fields);
-            }
-        }
-    }
+    walk(root);
 }
 
 fn forms_equal_ignoring_save_token(
@@ -3115,6 +3112,28 @@ mod tests {
 
         after["groups"][0]["fields"][2]["value"] = json!("changed");
         assert!(!write_snapshot_unchanged(&before.root, &after));
+    }
+
+    #[test]
+    fn write_snapshot_normalizes_empty_person_link_sentinel() {
+        let mut before = contract_page(vec![], "TOKEN-A", "modify").root;
+        let mut after = before.clone();
+        before["groups"][0]["fields"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"dbname":"Person2", "uitype":"linkbox", "value":""}));
+        after["groups"][0]["fields"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"dbname":"Person2", "uitype":"linkbox", "value":"0"}));
+        assert!(write_snapshot_unchanged(&before, &after));
+
+        after["groups"][0]["fields"]
+            .as_array_mut()
+            .unwrap()
+            .last_mut()
+            .unwrap()["value"] = json!("person-id-7");
+        assert!(!write_snapshot_unchanged(&before, &after));
     }
 
     #[test]

@@ -107,6 +107,16 @@ fn leaf_text(field: &Value) -> Result<String> {
     {
         return Ok(String::new());
     }
+    if matches!(
+        field["dbname"]
+            .as_str()
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("person1" | "person2")
+    ) && matches!(field.get("value"), Some(Value::String(value)) if value.trim() == "0")
+    {
+        return Ok(String::new());
+    }
     text(field, field.get("value"))
 }
 
@@ -184,6 +194,32 @@ impl<'a> Layout<'a> {
 // 只排除保存时间戳和唯一地址表的行。保留字段是否存在及 JSON 类型，
 // 不用表单字符串比较，避免将数值 0、字符串 "0" 等视为相同。
 pub(super) fn baseline(root: &Value) -> Result<Value> {
+    fn normalize_person_sentinel(node: &mut Value) {
+        match node {
+            Value::Object(object) => {
+                let key = object
+                    .get("dbname")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_lowercase();
+                if matches!(key.as_str(), "person1" | "person2")
+                    && matches!(object.get("value"), Some(Value::String(value)) if value.trim().is_empty() || value.trim() == "0")
+                {
+                    object.insert("value".into(), Value::String("s:".into()));
+                }
+                for value in object.values_mut() {
+                    normalize_person_sentinel(value);
+                }
+            }
+            Value::Array(values) => {
+                for value in values {
+                    normalize_person_sentinel(value);
+                }
+            }
+            _ => {}
+        }
+    }
     fn clear_rows(node: &mut Value) -> usize {
         match node {
             Value::Object(obj) => {
@@ -201,6 +237,7 @@ pub(super) fn baseline(root: &Value) -> Result<Value> {
         }
     }
     let mut page = root.clone();
+    normalize_person_sentinel(&mut page);
     ensure!(clear_rows(&mut page) == 1, "地址表不唯一");
     page.as_object_mut()
         .context("页面根节点损坏")?
