@@ -414,6 +414,20 @@ GET /SYSN/view/sales/contract/contract.ashx?view=Add
 不再做整树深比较；正式待核摘要改为绑定本次目标地址，可被只读 GET 重算核销（见
 [SHIPPING-ADDRESSES.md](SHIPPING-ADDRESSES.md) §6 与 [API.md](API.md)）。
 
+**2026-12-18 Modify 页分组容器形态（v2.0.15 人工设址 502 根因，Ord=132 脱敏）**：
+v2.0.15 人工设址 PUT 在任何保存 POST 之前即返回 502（`整单表单无法无损保留：分组有独立值或字段名`）。
+实证 Modify 页 `groups[].fields[]` 中存在**自带 dbname 的分组容器**（如 `companydiv`）：
+
+- 分组的 `dbname` 只是布局元数据（标识容器 div），智邦提交的是它的 `children[]` 子字段，
+  不是分组名本身（`b_f_sv_companydiv` 不会出现在保存表单里）；这与 §3.5 合同添加页
+  「字段可嵌套在 children 任意位置、按 dbname 递归索引」的结论一致。
+- 分组自身带 `value` 时按独立字段与子字段一并保留（PR #27 合入语义：`b_f_sv_{分组 dbname}`
+  与子字段同时提交）；父值无法无损还原（对象、null、控制分隔符、畸形或带关联的 `__json` 包装）、
+  父值分组缺 dbname、子字段与表头重名仍在保存前拒绝（宁可 502 也不丢整单数据）。
+- 网关实现见 `src/shipping/preserve.rs::Layout::fields`：分组 dbname 视为元数据并递归子字段；
+  回归测试见 `contract_form_retains_named_groups_and_their_children`（PR #27）与
+  `contract_form_named_groups_keep_strict_rejections_beyond_parent_values`（严格拒绝边界）。
+
 限定客户的本地只读候选验证了 `MainList/keyfield=id` 与一次列表 POST，12 列、`id` 首列、单页两行。浏览器加载后的模型有 14 列，正整数 `id` 为第十列。解析按列名匹配，`AllAddress` 含地区和详细地址。网页重复加载及独立候选的主键和五字段均一致。隐藏 `IsTelDefault` 的空串不推断为布尔。未保存合同选址后 `addressId=id`，`receiver.links[0].title` 为显示名，`fieldvalue` 为空。正式旧网关无此路由。
 
 后续授权的专用零元单经 Web 选择地址、补齐明细必填物流说明，并在 `newApprovers_0` 选择本人后提交一次。候选由共享审批节点决定，个人审批权限不足以保证入选。网页详情通过 `receiver.links[0].title` 确认显示名，Bridge 转发 OpenAPI 详情中 `addresslist` 从空数组变一行，主键和五项、配送备注均与来源匹配，`SpStatus` 为待审批，`CurSp` 与指定人相符。账期、备注及五项计算字段亦有差异，前值类型未留存。详见 [脱敏差异表](SHIPPING-ADDRESSES.md)。Bridge 保存身份未执行此次提交。
