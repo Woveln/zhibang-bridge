@@ -45,6 +45,8 @@ jobs:
         run: |
           cargo build --locked
           python3 -B tools/shipping-loopback/order_smoke.py target/debug/zhibang-bridge
+          # 手动改址回归仅隔离模拟器二进制：正式写入口（主 PUT 与 /manual）已全部关闭。
+          cargo build --features shipping-simulator --locked
           python3 -B tools/shipping-loopback/manual_address.py target/debug/zhibang-bridge
 
   probe:

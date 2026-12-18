@@ -30,10 +30,10 @@ GET /v1/customers/7/shipping-addresses 取第一行，GET /v1/contracts/48/shipp
 
 三列引用表单 addressId、receiver、Areaid 仅在本地合成上游验证。正式写入等待条件保存或排他锁证据、真实成功回执、地址来源绑定和跨渠道回读。两次页面读取之间可检测变化，最终读取至保存之间仍需上游保护。超时后匹配同文地址保留待核。
 
-### 默认构建经办人选址
+### 隔离模拟器经办人选址
 
-执行 `cargo build --locked` 后运行 `python3 -B tools/shipping-loopback/manual_address.py target/debug/zhibang-bridge`。追加 `--serve` 在本机启动合成环境，首行 JSON 提供临时连接参数，客户 7 有两个地址，合同 48 初始空址。详见 API.md 的 `/shipping-address/manual`。
+执行 `cargo build --features shipping-simulator --locked` 后运行 `python3 -B tools/shipping-loopback/manual_address.py target/debug/zhibang-bridge`（隔离回环二进制，显式 `--shipping-simulator`，仅连 127.0.0.1）。追加 `--serve` 在本机启动合成环境，首行 JSON 提供临时连接参数，客户 7 有两个地址，合同 48 初始空址。详见 API.md 的 `/shipping-address/manual`。
 
-现场候选要求 Web 查询和保存账号、全局 `ZB_ACCESS_TOKEN`、共享持久 `ZB_STATE_DIR`，以及 `ZB_SHIPPING_ADDRESSES_ENABLED=1`、`ZB_SHIPPING_CONTRACT_ENABLED=1`、`ZB_SHIPPING_MANUAL_ENABLED=1`。全局鉴权需同步所有调用方。联验核实修改页时间戳、三列引用保存、独立详情五项和整单字段、页面锁释放及成功回执。回退先暂停写入并核对待处理记录，关闭手动开关并保留状态目录。
+正式手动改址已关闭：与主写入入口一致，正式保存回执无逐次令牌，未确认提交无法安全核销，普通构建即使 `ZB_SHIPPING_MANUAL_ENABLED=1` 也恒返回 `500 config_error`。重新开放需先取得条件保存或排他锁证据、逐次提交回执、地址来源绑定与跨渠道回读，并解决未确认提交的安全核销。
 
 全局令牌优先于列表专用令牌。所有写入进程需使用相同的智邦源地址和持久目录。`detail-fields` 每次提交前也要取得合同文件锁，目录需支持写入、互斥锁和同步。请求结束时释放文件锁。改址结果未知时，待核记录会持续阻止同单改址和明细补写，包括重启或关闭手动开关后。普通构建 GET 仅供对账，待核记录需保留。由经办人对照合同、客户、地址五项、明细和保存审计，记录处理结论后交运维复核。当前版本缺少人工核销入口。智邦页面锁需在现场分别核实同址返回、冲突退出、保存成功和中断后的释放情况。

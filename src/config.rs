@@ -269,17 +269,22 @@ impl Config {
                     && self.save_credentials().is_some()))
     }
 
-    /// 合同收货地址 PUT。正式上游还要求客户列表可读以核对冻结地址版本，
-    /// 并依赖显式启用的单发账本；当前生产默认保持关闭。
+    /// 合同收货地址 PUT。仅测试专用离线模拟器开放：正式上游没有可核验的本次提交
+    /// 回执（保存回执为常量摘要、无逐次令牌回显），未确认提交无法安全核销，
+    /// 一旦落盘 `.pending` 将永久阻断该合同写入，因此正式写入保持恒关闭。
     pub fn shipping_write_available(&self) -> bool {
-        self.shipping_addresses_enabled
+        self.shipping_simulator
+            && self.shipping_addresses_enabled
             && self.shipping_contract_read_enabled()
             && self.shipping_customer_list_read_enabled()
             && self.shipping_write_enabled
     }
 
+    /// 合同收货地址手动改址 PUT。仅测试专用离线模拟器开放：与主写入入口同样，
+    /// 正式上游没有可核验的本次提交回执，未确认提交无法安全核销，
+    /// 落盘 `.pending` 将永久阻断该合同，因此正式手动改址保持恒关闭。
     pub fn manual_shipping_available(&self) -> bool {
-        !self.shipping_simulator
+        self.shipping_simulator
             && self.shipping_manual_enabled
             && self.shipping_contract_read_enabled()
     }
@@ -486,16 +491,22 @@ mod tests {
         cfg.save_user = Some("test".into());
         cfg.save_password = Some("test".into());
         assert!(cfg.shipping_contract_read_enabled());
-        assert!(cfg.shipping_write_available());
+        // All formal flags and credentials present still cannot open the write gate:
+        // an unconfirmed formal commit cannot be safely reconciled, so the pending
+        // record would block the contract forever. Only the simulator may write.
+        assert!(!cfg.shipping_write_available());
+        // The manual operator entrance is equally closed for formal upstreams.
+        cfg.shipping_manual_enabled = true;
+        assert!(!cfg.manual_shipping_available());
 
-        // Simulator mode takes its dedicated isolated branch, while formal mode
-        // remains disabled unless all of the above production gates are present.
+        // Simulator mode takes its dedicated isolated branch and is the only
+        // write-capable mode once the write switches are enabled.
         cfg.enable_shipping_simulator();
         assert!(cfg.shipping_simulator());
         assert!(cfg.shipping_customer_list_read_enabled());
         assert!(cfg.shipping_contract_read_enabled());
         assert!(cfg.shipping_write_available());
-        assert!(!cfg.manual_shipping_available());
+        assert!(cfg.manual_shipping_available());
     }
 
     #[test]

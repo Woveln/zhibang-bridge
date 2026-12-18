@@ -1657,7 +1657,10 @@ pub async fn manual_address(
     request: ManualAddress,
 ) -> ApiResult<ContractShippingReply> {
     if !cfg.manual_shipping_available() {
-        return Err(ApiError::config("手动改址未启用"));
+        return Err(config_disabled(
+            "正式手动改址已关闭",
+            "与主写入入口一致：正式写入的未确认提交无法安全核销，恒关闭；仅测试专用离线模拟器在 ZB_SHIPPING_MANUAL_ENABLED=1 时可用，详见 docs/SHIPPING-ADDRESSES.md",
+        ));
     }
     validate_ord(ord)?;
     validate_set_request(&request.selection)?;
@@ -1955,8 +1958,8 @@ pub async fn set_contract_shipping_address(
     }
     if !cfg.shipping_write_available() {
         return Err(config_disabled(
-            "合同收货地址写入配置不完整",
-            "正式保存条件更新与锁释放待验证，当前仅支持隔离写入",
+            "正式合同收货地址写入已关闭",
+            "正式写入一旦超时或结果不明将落入无法安全核销的待对账记录（正式保存回执无逐次令牌，摘要为常量版本，不能证明同一次写入落地），该合同会被永久阻断；仅测试专用离线模拟器可写，详见 docs/SHIPPING-ADDRESSES.md",
         ));
     }
     let Some(session) = session else {
@@ -4002,6 +4005,7 @@ mod tests {
         cfg.shipping_addresses_enabled = true;
         cfg.shipping_contract_enabled = true;
         cfg.shipping_write_enabled = true;
+        cfg.shipping_manual_enabled = true;
         cfg.access_token = Some("formal-test-token".into());
         cfg.save_user = Some("save-user".into());
         cfg.save_password = Some("save-pass".into());
@@ -4088,6 +4092,45 @@ mod tests {
                 ["102", "李四", "88"]
             );
         }
+    }
+
+    #[tokio::test]
+    async fn formal_production_write_gates_stay_closed_and_never_pend() {
+        let request = request_for(7, "102", &sample_snapshot_other());
+        let (base, shared) = shipping_mock(MockState::new(vec![empty_contract_root()])).await;
+        let (cfg, session, upstream) = formal_runtime(&base);
+        // 全部正式开关与凭据齐备（含手动改址）仍不开放任何写入入口。
+        assert!(!cfg.shipping_write_available());
+        assert!(!cfg.manual_shipping_available());
+        let before = shared.lock().unwrap().requests.clone();
+        let error = expect_error(
+            set_contract_shipping_address(&cfg, &upstream, Some(&session), 48, request.clone())
+                .await,
+            500,
+            "config_error",
+        );
+        assert!(error.message.contains("正式合同收货地址写入已关闭"));
+        let manual = ManualAddress {
+            selection: request,
+            expected_address_revision: "rev".into(),
+            replace_existing: false,
+        };
+        let error = expect_error(
+            manual_address(&cfg, &upstream, Some(&session), 48, manual).await,
+            500,
+            "config_error",
+        );
+        assert!(error.message.contains("正式手动改址已关闭"));
+        // 两条写路由都在访问上游前拒绝：零出站、零保存、不落待对账记录。
+        assert_eq!(shared.lock().unwrap().requests, before);
+        assert_eq!(shared.lock().unwrap().save_count, 0);
+        assert!(journal::Slot::pending(&cfg, 48).is_none());
+        // 读取仍可用，且不会创建或核销待对账记录。
+        get_contract_shipping_address(&cfg, &upstream, Some(&session), 48)
+            .await
+            .unwrap();
+        assert!(journal::Slot::pending(&cfg, 48).is_none());
+        assert_eq!(shared.lock().unwrap().save_count, 0);
     }
 
     fn mock_runtime_with_timeout(
