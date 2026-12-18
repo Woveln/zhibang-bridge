@@ -3562,6 +3562,7 @@ mod tests {
             json!({"dbname": "label", "uitype": "textlabel", "value": "kept"}),
             json!({"dbname": "label", "uitype": "textlabel"}),
             json!({"dbname": "label", "uitype": "textlabel", "defvalue": null}),
+            json!({"dbname": "label", "uitype": "textlabel", "defvalue": ""}),
             json!({"dbname": "label", "uitype": "textlabel", "defvalue": {"fieldvalue": "x"}}),
             json!({"dbname": "plain", "uitype": "textbox", "value": 0.5}),
             json!({"dbname": "label", "uitype": "textlabel", "defvalue": "a\u{1}b"}),

@@ -76,19 +76,27 @@ fn text(field: &Value, value: Option<&Value>) -> Result<String> {
 /// `textbox`/`hiddenbox`/`intbox`/`editorbox` 缺 `value` 时 DOM 控件 `value=""`、
 /// 按空串提交，`defvalue` 是布局默认值、不能代替 `value`；`textlabel` 提交的是
 /// 渲染后的 `label.innerHTML`，其初始化来源是 `defvalue`（实测 slectBzHl 的
-/// PageInitParams `value` 与实际提交值不同，`value` 不参与提交）；`nullspace`
-/// 是布局占位、不出现在提交里（见 `Layout::fields`）。其余形态（显式 null、
-/// 未知 uitype、无非 null `defvalue` 的 textlabel 等）没有浏览器行为证据，
-/// 保持拒绝，宁可 502 也不写猜测值。
+/// PageInitParams `value` 与实际提交值不同，`value` 不参与提交），仅**非空**
+/// `defvalue` 有实测依据；`nullspace` 是布局占位、`button` 是页面按钮，均不出现在
+/// 提交里（见 `Layout::fields`）。其余形态（显式 null、未知 uitype、缺/空/null
+/// `defvalue` 的 textlabel 等）没有浏览器行为证据，保持拒绝，宁可 502 也不写
+/// 猜测值。
 fn leaf_text(field: &Value) -> Result<String> {
     let uitype = field["uitype"].as_str();
     if uitype == Some("textlabel") {
-        // innerHTML 由 defvalue 初始化；没有非 null defvalue 就无法从
-        // PageInitParams 确定渲染值，fail closed，不在 "" 与 value 之间猜。
+        // innerHTML 由 defvalue 初始化；仅非空 defvalue 有实测依据（slectBzHl）。
+        // 缺失、null 或空串 defvalue 都无法从 PageInitParams 确定渲染值，
+        // fail closed，不在 "" 与 value 之间猜。
         match field.get("defvalue") {
             None => return Err(reject(field, "defvalue-absent")),
             Some(Value::Null) => return Err(reject(field, "defvalue-null")),
-            Some(defvalue) => return text(field, Some(defvalue)),
+            Some(defvalue) => {
+                let rendered = text(field, Some(defvalue))?;
+                if rendered.is_empty() {
+                    return Err(reject(field, "defvalue-empty"));
+                }
+                return Ok(rendered);
+            }
         }
     }
     if field.get("value").is_none()
@@ -380,7 +388,8 @@ mod browser_value_tests {
             .unwrap(),
             "display text"
         );
-        // 没有 defvalue 的 textlabel 无法确定 innerHTML：拒绝，不猜 ""、不用 value。
+        // 没有（或空/null）defvalue 的 textlabel 无法确定 innerHTML：拒绝，
+        // 不猜 ""、不用 value。仅非空 defvalue 有实测依据。
         let no_defvalue =
             leaf_text(&json!({"dbname": "label", "uitype": "textlabel", "value": "kept"}))
                 .unwrap_err();
@@ -393,6 +402,10 @@ mod browser_value_tests {
         }))
         .unwrap_err();
         assert!(format!("{null_defvalue}").contains("reason=defvalue-null"));
+        let empty_defvalue =
+            leaf_text(&json!({"dbname": "label", "uitype": "textlabel", "defvalue": ""}))
+                .unwrap_err();
+        assert!(format!("{empty_defvalue}").contains("reason=defvalue-empty"));
     }
 
     #[test]
@@ -417,6 +430,10 @@ mod browser_value_tests {
             (
                 json!({"dbname": "label", "uitype": "textlabel", "defvalue": null}),
                 "defvalue-null",
+            ),
+            (
+                json!({"dbname": "label", "uitype": "textlabel", "defvalue": ""}),
+                "defvalue-empty",
             ),
             (
                 json!({"dbname": "label", "uitype": "textlabel", "defvalue": {"fieldvalue": "x"}}),

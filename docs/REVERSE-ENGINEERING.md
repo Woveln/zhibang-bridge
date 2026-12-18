@@ -438,20 +438,21 @@ PR #27/#28 合入后，人工设址 PUT 仍会在任何保存 POST 之前返回 
   按空串提交；`defvalue` 是布局默认值，**不能**代替 `value` 参与提交。
 - `textlabel`：提交的是渲染后的 `label.innerHTML`，其**初始化来源是 `defvalue`**；实测
   `slectBzHl` 的 PageInitParams `value` 与实际提交值不同，`value` 不参与 textlabel 提交。
+  仅非空 `defvalue` 有实测依据。
 - `nullspace` 是布局占位（dbname 常以 `@` 开头，如 `@field_i__1`），`button` 是页面按钮
   控件；两者均不出现在 `Bill.getBillData`，重建时跳过不提交。
 - 网关实现见 `src/shipping/preserve.rs::leaf_text`：四种输入控件缺 value 按 `""` 重建；
-  textlabel 取非 null `defvalue`（即 innerHTML 的初始化来源；缺/null `defvalue` 时无法从
-  PageInitParams 确定渲染值，按 `reason=defvalue-absent/defvalue-null` 拒绝，不猜 `""`
-  也不用页面 value）；nullspace/button 跳过。显式 `value: null`、未知/缺失 uitype、对象/浮点值、
+  textlabel 仅取非空 `defvalue`（即 innerHTML 的初始化来源；缺/null/空串 `defvalue` 无法
+  从 PageInitParams 确定渲染值，按 `reason=defvalue-absent/defvalue-null/defvalue-empty`
+  拒绝，不猜 `""` 也不用页面 value）；nullspace/button 跳过。显式 `value: null`、未知/缺失 uitype、对象/浮点值、
   控制分隔符、畸形或带关联的 `__json` 包装仍全部在保存前拒绝；拒绝信息只携带
   dbname/uitype/reason，不含字段值。回归测试见
   `contract_form_rebuilds_browser_bill_values_for_modify_page_shape`（严格按可见模型语义的
   合成夹具：slectBzHl 页面 value="0"、defvalue="0.5"、提交 "0.5"，无 PII）、
   `contract_form_keeps_strict_rejections_for_unknown_value_shapes` 与
   `shipping::preserve::browser_value_tests`。
-- 未验证边界（保持拒绝，不猜测）：textlabel 无非 null `defvalue` 时浏览器的实际提交值
-  （无法从 PageInitParams 确定 innerHTML）；`nullspace`/`button` 携带 value/children 的
+- 未验证边界（保持拒绝，不猜测）：textlabel 无非空 `defvalue`（含空串）时浏览器的实际
+  提交值（无法从 PageInitParams 确定 innerHTML）；`nullspace`/`button` 携带 value/children 的
   形态（按分组/占位既有规则处理）；其他 uitype 缺 value 的行为（无观察证据，不跳过
   不默认）。
 

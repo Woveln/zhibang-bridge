@@ -60,8 +60,9 @@ PR #27/#28 合入后，人工设址 PUT 仍会在任何保存 POST 之前返回 
 页面 `value` 与实际提交值不同、`value` 不参与提交；`nullspace` 是布局占位、`button` 是
 页面按钮控件，均不出现在 `Bill.getBillData`。修复：`preserve::leaf_text` 按上述规则重建
 （四种输入控件缺 value →
-`""`；textlabel → 非 null `defvalue`；缺/null `defvalue` 无法确定 innerHTML，按
-`reason=defvalue-absent/defvalue-null` 拒绝，不猜 `""` 也不用页面 value；nullspace/button
+`""`；textlabel → 仅非空 `defvalue`；缺/null/空串 `defvalue` 无法确定 innerHTML，按
+`reason=defvalue-absent/defvalue-null/defvalue-empty` 拒绝，不猜 `""` 也不用页面
+value；nullspace/button
 跳过不提交），显式 null、未知/缺失 uitype、对象/浮点值、控制符、畸形包装仍在保存前拒绝，
 拒绝信息只携带 dbname/uitype/reason、不含字段值。取值规则与未验边界同步记入
 [REVERSE-ENGINEERING.md](REVERSE-ENGINEERING.md) §3.7；回归严格按可见模型语义建合成夹具
@@ -504,7 +505,7 @@ Web 零元样本先点主表保存，再在同一流程的弹窗选人并确认�
   - 提交响应登录页触发重登只增加认证 2 次并回读，保存 POST 仍只有 1 次（同会话共 12 次）。
   每个冷 Web 会话首次认证固定为 login + checkin 2 次 POST；生产装配来源列表与合同写入使用
   两个独立会话，冷启动认证次数会高于单会话测试夹具。
-- 设址专用表单重建见 `src/shipping/preserve.rs`。两次读到的整单都必须能按原字段名、列序和行序重建，且生成表单一致。仅替换 `addresslist` 五项。保留字符串空白和前导零，整数和布尔值按表单文本传输。`__json` 只接受明确字符串 `fieldvalue` 和可省略的空 `links`，不取候选值。对象、显式 null、控制分隔符、声明与网格不一一对应、不可保存列、行宽不符均在保存前拒绝（叶控件缺 `value` 的接受边界见下方浏览器规则）。带 `children` 的分组：`dbname` 是布局元数据（如 `companydiv`），提交的是子字段，不提交分组名；分组自身带 `value` 时按独立字段与子字段一并保留，父值无法无损还原、父值分组缺 dbname、子字段与表头重名仍在保存前拒绝。叶控件取值对齐浏览器 `Bill.getBillData`（生产 Modify DOM 只读实测）：`textbox`/`hiddenbox`/`intbox`/`editorbox` 缺 `value` 提交空串（`defvalue` 不代替 `value`）；`textlabel` 提交渲染后的 `label.innerHTML`（初始化来源是非 null `defvalue`；实测 `slectBzHl` 页面 `value` 与实际提交值不同、不参与提交；缺/null `defvalue` 无法确定渲染值，按 `reason=defvalue-absent/defvalue-null` 拒绝）；`nullspace`/`button` 布局占位与页面按钮不提交。显式 null、未知/缺失 uitype 仍拒绝；错误消息只含 dbname/uitype/reason，不含字段值。明细补写保留既有兼容规则。
+- 设址专用表单重建见 `src/shipping/preserve.rs`。两次读到的整单都必须能按原字段名、列序和行序重建，且生成表单一致。仅替换 `addresslist` 五项。保留字符串空白和前导零，整数和布尔值按表单文本传输。`__json` 只接受明确字符串 `fieldvalue` 和可省略的空 `links`，不取候选值。对象、显式 null、控制分隔符、声明与网格不一一对应、不可保存列、行宽不符均在保存前拒绝（叶控件缺 `value` 的接受边界见下方浏览器规则）。带 `children` 的分组：`dbname` 是布局元数据（如 `companydiv`），提交的是子字段，不提交分组名；分组自身带 `value` 时按独立字段与子字段一并保留，父值无法无损还原、父值分组缺 dbname、子字段与表头重名仍在保存前拒绝。叶控件取值对齐浏览器 `Bill.getBillData`（生产 Modify DOM 只读实测）：`textbox`/`hiddenbox`/`intbox`/`editorbox` 缺 `value` 提交空串（`defvalue` 不代替 `value`）；`textlabel` 提交渲染后的 `label.innerHTML`（初始化来源是非空 `defvalue`，仅非空有实测依据；实测 `slectBzHl` 页面 `value` 与实际提交值不同、不参与提交；缺/null/空串 `defvalue` 无法确定渲染值，按 `reason=defvalue-absent/defvalue-null/defvalue-empty` 拒绝）；`nullspace`/`button` 布局占位与页面按钮不提交。显式 null、未知/缺失 uitype 仍拒绝；错误消息只含 dbname/uitype/reason，不含字段值。明细补写保留既有兼容规则。
 - 合成回归核对实际 POST 的所有字段，覆盖多行明细、4102、附表和返利。收到直接主键后分别查编号和主题，遍历全部候选页，各自精确唯一且同单才继续。`pagecount` 若出现必须等于按总数和页大小计算的页数。回环用子串模拟模糊匹配，保留旧驱动的整数 `Id/ord` 和客户名兼容列。现场主题返回列、排序及跨页一致性尚未验证，正式设址仍关闭。
 - 分页没有一致快照，等量增删可能无法检测。仅编号部分命中的无关行允许空主题，精确候选和详情须逐字匹配原主题。详情页及修改页根 `ord` 须为唯一正整数且与路径相同，空址也必须核对。
 - 创建绑定与留空：调用方必须先取得可信创建回执，再用完整列表唯一编号回查和详情核对 `ord` 并冻结 `customer_id`；
