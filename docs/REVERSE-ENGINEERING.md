@@ -391,6 +391,29 @@ GET /SYSN/view/sales/contract/contract.ashx?view=Add
 
 **2026-12-17 补测**（脱敏细节见 [SHIPPING-ADDRESSES.md](SHIPPING-ADDRESSES.md) §1）
 
+**2026-12-18 跨页字段比对（Ord=132 测试合同，v2.0.13 生产网关只读）**：用生产 Bridge
+`/v1/raw` 在同一会话下分别读取 `ContractDetails.ashx?ord=132` 与
+`contract.ashx?view=Modify&ord=132`，对两页 `PageInitParams` 表头叶子字段（`header_leaf_fields`）
+逐字段比对：
+
+- 仅 Details 页存在：`complete1name`、`cursp`、`mzt1`、`mzt2`、`planprestatus`、`spstatus`
+  （只读状态字段）。旧版 `contract_revision` 把字段存在与否纳入摘要，GET（Details）与 PUT 写前
+  校验（Modify）的合同版本必然不同，正式写入被误判 `409 state_conflict`
+  （`validation_stage=pre_write_contract_version`）——这是跨页冲突的直接根因。
+- 两页共有但取值不同：`CKAccModel`（空 title，uitype selectbox，Details=0、Modify=1），
+  属页面 UI 模式字段，不得纳入稳定业务版本。
+- 两页共有且经 canonical 取值后相等的业务字段：`company`、`htid`、`title`、`money1`、`extras`、
+  `fkdays`、`chance`、`invoicemode`、`invoiceplan`、`paybackmode`、`intro`、`intro1..intro6`、
+  `person1`、`person2`。同字段两页 `uitype` 可不同（company htmlfield/linkbox、
+  title htmlfield/textbox、invoicemode selectbox/radioboxs），必须按 canonical 取值比较，
+  不能要求控件形态一致；`company` 只取真实 `customer_id` 主值，绝不用 links title 兜底。
+
+据此 `contract_revision` 改为上述跨页稳定业务字段白名单：字段名比较 trim + 小写；白名单字段
+缺失、null、空串与空白串归一为同一「空」值；金额/天数字段（money1/extras/fkdays）按数值语义
+规范化；字段重复或包装畸形拒绝。正式提交后回读（Modify → ContractDetails）同样改用该投影比较，
+不再做整树深比较；正式待核摘要改为绑定本次目标地址，可被只读 GET 重算核销（见
+[SHIPPING-ADDRESSES.md](SHIPPING-ADDRESSES.md) §6 与 [API.md](API.md)）。
+
 限定客户的本地只读候选验证了 `MainList/keyfield=id` 与一次列表 POST，12 列、`id` 首列、单页两行。浏览器加载后的模型有 14 列，正整数 `id` 为第十列。解析按列名匹配，`AllAddress` 含地区和详细地址。网页重复加载及独立候选的主键和五字段均一致。隐藏 `IsTelDefault` 的空串不推断为布尔。未保存合同选址后 `addressId=id`，`receiver.links[0].title` 为显示名，`fieldvalue` 为空。正式旧网关无此路由。
 
 后续授权的专用零元单经 Web 选择地址、补齐明细必填物流说明，并在 `newApprovers_0` 选择本人后提交一次。候选由共享审批节点决定，个人审批权限不足以保证入选。网页详情通过 `receiver.links[0].title` 确认显示名，Bridge 转发 OpenAPI 详情中 `addresslist` 从空数组变一行，主键和五项、配送备注均与来源匹配，`SpStatus` 为待审批，`CurSp` 与指定人相符。账期、备注及五项计算字段亦有差异，前值类型未留存。详见 [脱敏差异表](SHIPPING-ADDRESSES.md)。Bridge 保存身份未执行此次提交。

@@ -1763,6 +1763,10 @@ mod tests {
             "ord": 48,
                 "groups": [{"fields": [
                     {"dbname": "Company", "title": "关联主客户", "value": "7"},
+                    {"dbname": "Htid", "title": "合同编号", "value": "HT-ROUTE-48"},
+                    {"dbname": "Title", "title": "合同名称", "value": "路由测试合同"},
+                    {"dbname": "Money1", "title": "合同金额", "value": "12500"},
+                    {"dbname": "Intro2", "title": "备注", "value": "保留的表头备注"},
                     {"dbname": "SpStatus", "title": "审批状态", "value": "未审核"},
                     {"dbname": "remark", "title": "备注", "value": "保留的表头备注"},
                     {"dbname": "addresslist", "uitype": "listview"},
