@@ -3202,6 +3202,52 @@ mod tests {
     }
 
     #[test]
+    fn formal_linkbox_receiver_wrapper_is_skipped_before_strict_text_parse() {
+        let page = contract_page(
+            vec![json!([
+                "102",
+                "__json:{\"fieldvalue\":\"\",\"links\":[{\"title\":\"李四\"}]}",
+                "",
+                "",
+                "示例路 2 号",
+                "",
+                "",
+                "33010"
+            ])],
+            "TS-FORMAL",
+            "modify",
+        );
+        let info = parse_contract_address_info(&page.root).unwrap();
+        let source = ShippingSource {
+            raw_id: "102".into(),
+            snapshot: ShippingSnapshot {
+                recipient: Some("李四".into()),
+                mobile: None,
+                phone: None,
+                address: Some("示例路 2 号".into()),
+                postal_code: None,
+            },
+            area_id: Some("33010".into()),
+            remark: None,
+        };
+        let form = build_shipping_form(&page, &info, &source.snapshot, Some(&source)).unwrap();
+        let address = form
+            .iter()
+            .find(|(key, _)| key == "b_f_sv_addresslist")
+            .map(|(_, value)| value)
+            .unwrap();
+        assert_eq!(
+            address
+                .split(ROW_SEP)
+                .nth(1)
+                .unwrap()
+                .split(FIELD_SEP)
+                .nth(1),
+            Some("")
+        );
+    }
+
+    #[test]
     fn contract_address_state_treats_remark_and_partial_as_occupied_not_empty() {
         let empty = contract_page(vec![json!(["", "", "", "", "", ""])], "TS1", "modify");
         assert!(matches!(
@@ -4521,10 +4567,7 @@ mod tests {
             assert_eq!(state.save_count, 1);
             let body = state.last_save_form.as_deref().unwrap();
             assert!(!body.contains("__commit_version"));
-            assert_eq!(
-                parse_posted_address_cells(body).unwrap(),
-                ["102", "李四", "88"]
-            );
+            assert_eq!(parse_posted_address_cells(body).unwrap(), ["102", "", "88"]);
         }
     }
 
@@ -4711,10 +4754,7 @@ mod tests {
             assert_eq!(state.details_get_count, 2, "客户端 GET + 提交后回读各一次");
             let body = state.last_save_form.as_deref().unwrap();
             assert!(!body.contains("__commit_version"));
-            assert_eq!(
-                parse_posted_address_cells(body).unwrap(),
-                ["102", "李四", "88"]
-            );
+            assert_eq!(parse_posted_address_cells(body).unwrap(), ["102", "", "88"]);
         }
     }
 

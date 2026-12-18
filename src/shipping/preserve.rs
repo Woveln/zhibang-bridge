@@ -196,7 +196,19 @@ pub(super) fn form(
             ensure!(cells.len() == grid.headers.len(), "行宽与列数不符");
             let mut values = Vec::with_capacity(columns.len());
             for index in &positions {
-                values.push(text(&cells[*index])?);
+                let header = &grid.headers[*index];
+                // Formal address pages persist receiver as a linkbox wrapper whose
+                // links contain the display name. The browser submits the hidden
+                // fieldvalue (empty after selecting an address); display links are
+                // not form values. Keep every other field fail-closed.
+                if id == ADDRESS_LIST_ID
+                    && formal_source.is_some()
+                    && header["dbname"] == "receiver"
+                {
+                    values.push(String::new());
+                } else {
+                    values.push(text(&cells[*index])?);
+                }
             }
             rows.push(values);
         }
@@ -217,14 +229,14 @@ pub(super) fn form(
                 let raw_id = source.raw_id.as_str();
                 ensure!(!raw_id.is_empty(), "来源地址主键为空");
                 let area_id = source.area_id.as_deref().context("来源地址缺少地区主键")?;
-                let recipient = source
+                let _recipient = source
                     .snapshot
                     .recipient
                     .as_deref()
                     .context("来源地址缺少收件人姓名")?;
                 for (dbname, value) in [
                     ("addressId", raw_id),
-                    ("receiver", recipient),
+                    ("receiver", ""),
                     ("Areaid", area_id),
                     (
                         "mobile",
