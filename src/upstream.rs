@@ -404,10 +404,15 @@ impl Upstream {
                 last_error = Some(anyhow!("智邦拒绝移动端会话，已尝试重新登录"));
                 continue;
             }
+            let (content_type, body) = if is_customer_list(path_and_query) {
+                normalize_customer_list_response(content_type, bytes)
+            } else {
+                (content_type, bytes)
+            };
             return Ok(ForwardResponse {
                 status,
                 content_type,
-                body: bytes,
+                body,
                 cached: false,
                 upstream_ms,
                 identity: if caller_session.is_some() {
@@ -518,6 +523,71 @@ impl Upstream {
             .map(str::to_string)
             .ok_or_else(|| anyhow!("OpenAPI 登录未返回 session：{}", truncate(&text, 200)))
     }
+}
+
+fn is_customer_list(path_and_query: &str) -> bool {
+    path_and_query
+        .split_once('?')
+        .map_or(path_and_query, |(path, _)| path)
+        == "/sysa/mobilephone/salesmanage/custom/list.asp"
+}
+
+fn normalize_customer_list_response(
+    content_type: Option<String>,
+    body: Bytes,
+) -> (Option<String>, Bytes) {
+    if serde_json::from_slice::<Value>(&body).is_ok() {
+        return (Some("application/json".into()), body);
+    }
+
+    let Some(normalized) = escape_json_string_controls(&body) else {
+        return (content_type, body);
+    };
+    if serde_json::from_slice::<Value>(&normalized).is_ok() {
+        (Some("application/json".into()), Bytes::from(normalized))
+    } else {
+        (content_type, body)
+    }
+}
+
+/// Repair raw JSON control characters only while inside a quoted string.
+/// Outside strings, bytes are preserved so malformed structure remains visible.
+fn escape_json_string_controls(body: &[u8]) -> Option<Vec<u8>> {
+    let mut normalized = Vec::with_capacity(body.len());
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut changed = false;
+
+    for &byte in body {
+        if in_string && byte < 0x20 {
+            if escaped {
+                return None;
+            }
+            match byte {
+                b'\t' => normalized.extend_from_slice(b"\\t"),
+                b'\n' => normalized.extend_from_slice(b"\\n"),
+                b'\r' => normalized.extend_from_slice(b"\\r"),
+                _ => normalized.extend_from_slice(format!("\\u{byte:04x}").as_bytes()),
+            }
+            changed = true;
+            continue;
+        }
+
+        normalized.push(byte);
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+        } else if byte == b'"' {
+            in_string = true;
+        }
+    }
+
+    changed.then_some(normalized)
 }
 
 /// 读取调用方请求体里已有的 session；空字符串、非 JSON、无该字段都视为未提供。
@@ -664,6 +734,55 @@ fn truncate(input: &str, limit: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn customer_list_repairs_raw_string_control_characters() {
+        let malformed = Bytes::from_static(b"{\"name\":\"a\tb\",\"line\":\"c\nd\"}");
+        let (content_type, normalized) =
+            normalize_customer_list_response(Some("text/html; Charset=utf-8".into()), malformed);
+        assert_eq!(content_type.as_deref(), Some("application/json"));
+        let value: Value = serde_json::from_slice(&normalized).unwrap();
+        assert_eq!(value["name"], "a\tb");
+        assert_eq!(value["line"], "c\nd");
+    }
+
+    #[test]
+    fn customer_list_leaves_invalid_structure_and_other_content_untouched() {
+        let malformed = Bytes::from_static(b"<html>\tlogin</html>");
+        let original_type = Some("text/html; charset=utf-8".into());
+        let (content_type, body) =
+            normalize_customer_list_response(original_type.clone(), malformed.clone());
+        assert_eq!(content_type, original_type);
+        assert_eq!(body, malformed);
+
+        let valid = Bytes::from_static(br#"{"header":{"status":0}}"#);
+        let (content_type, body) = normalize_customer_list_response(None, valid.clone());
+        assert_eq!(content_type.as_deref(), Some("application/json"));
+        assert_eq!(body, valid);
+        assert!(is_customer_list(
+            "/sysa/mobilephone/salesmanage/custom/list.asp?page=3"
+        ));
+        assert!(!is_customer_list(
+            "/sysa/mobilephone/salesmanage/product/billlist.asp"
+        ));
+    }
+
+    #[test]
+    fn customer_list_repairs_the_observed_page_three_shape() {
+        let mut row = String::from("{\"header\":{\"status\":0},\"name\":\"");
+        row.push('a');
+        row.push('\t');
+        row.push('b');
+        row.push_str("\"}");
+        let (content_type, body) = normalize_customer_list_response(
+            Some("text/html; Charset=utf-8".into()),
+            Bytes::from(row),
+        );
+        assert_eq!(content_type.as_deref(), Some("application/json"));
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["header"]["status"], 0);
+        assert_eq!(value["name"], "a\tb");
+    }
 
     #[test]
     fn encode_form_matches_urlencoded_rules() {
