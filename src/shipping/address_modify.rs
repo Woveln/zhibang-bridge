@@ -11,7 +11,7 @@
 //! 只提交可保存三列 `addressId/receiver(空串)/Areaid`，收件人显示名不进入表单。
 //! 本模块严格收集每次 Modify 读取的根 `savetimestamp` 与唯一叶 `TimeStamp`
 //! 动态令牌，提交最新值；除这两个已证实令牌身份外，任何表单差异都 fail
-//! closed。写请求只发一次，回执/超时只做只读对账，绝不自动重发。
+//! closed。写请求只发一次，明确成功回执后不做详情回读；超时只留待核账本，绝不自动重发。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
@@ -568,21 +568,23 @@ fn reconcile_hint(ord: u64, request_id: &str) -> String {
 }
 
 fn success_json(
-    reply: ContractShippingReply,
+    ord: u64,
+    request: &Request,
     request_id: &str,
     attempted: bool,
     replayed: bool,
+    evidence: &'static str,
 ) -> Value {
     json!({
         "ok": true,
         "schema": SCHEMA,
-        "ord": reply.ord,
+        "ord": ord,
         "request_id": request_id,
-        "customer_id": reply.customer_id,
-        "contract_version": reply.contract_version,
-        "address_revision": reply.address_revision,
-        "shipping_address": reply.shipping_address,
+        "customer_id": request.customer_id,
+        "contract_version": request.expected_contract_version,
+        "address_revision": request.expected_address_revision,
         "state": "confirmed",
+        "evidence": evidence,
         "attempted": attempted,
         "replayed": replayed,
     })
@@ -676,21 +678,7 @@ async fn replay_existing(
             )
             .with_hint(reconcile_hint(ord, &request.request_id)));
         }
-        let target = decode_hex_32(&existing.target_digest).ok_or_else(ledger_unavailable)?;
-        let context = fetch_contract_context(upstream, session, ord).await?;
-        if context.customer_id != request.customer_id
-            || formal_pending_digest_from_context(ord, &context) != Some(target)
-        {
-            return Err(conflict(
-                "state_conflict",
-                "该请求标识已确认，但当前合同地址已变化；拒绝重放旧请求",
-            )
-            .with_hint(format!(
-                "禁止重发；请先 GET /v1/contracts/{ord}/shipping-address 核对当前地址"
-            )));
-        }
-        validate_address_columns(&context, false)?;
-        let reply = reply_from_context(ord, &context)?;
+        decode_hex_32(&existing.target_digest).ok_or_else(ledger_unavailable)?;
         tracing::info!(
             target: "shipping_address_modify",
             ord,
@@ -698,13 +686,15 @@ async fn replay_existing(
             request_id = %request.request_id,
             state = "confirmed",
             replayed = true,
-            "地址修改幂等重放（零提交）"
+            "返回已记录的地址修改结果（零上游请求）"
         );
         return Ok(success_json(
-            reply,
+            ord,
+            request,
             &request.request_id,
             existing.attempted.unwrap_or(false),
             true,
+            "confirmed_submission_record",
         ));
     }
     if pending {
@@ -747,7 +737,6 @@ async fn replay_existing(
         ApiError::upstream_uncertain("已只读确认目标地址，但提交账本更新失败；禁止重发")
             .with_hint(reconcile_hint(ord, &request.request_id))
     })?;
-    let reply = reply_from_context(ord, &context)?;
     tracing::info!(
         target: "shipping_address_modify",
         ord,
@@ -757,7 +746,14 @@ async fn replay_existing(
         replayed = true,
         "未确认请求经只读对账收敛为已确认（零提交）"
     );
-    Ok(success_json(reply, &request.request_id, true, true))
+    Ok(success_json(
+        ord,
+        request,
+        &request.request_id,
+        true,
+        true,
+        "reconciliation_readback",
+    ))
 }
 
 /// `POST /v1/contracts/{ord}/shipping-address-submissions`
@@ -858,7 +854,6 @@ pub(crate) async fn submit(
         ledger
             .write(&next)
             .map_err(|_| conflict("state_conflict", "提交账本不可用，未写入；请仅 GET 对账"))?;
-        let reply = reply_from_context(ord, &first_page)?;
         tracing::info!(
             target: "shipping_address_modify",
             ord,
@@ -869,7 +864,14 @@ pub(crate) async fn submit(
             replayed = false,
             "目标地址已与合同当前地址一致，零提交幂等返回"
         );
-        return Ok(success_json(reply, &request_id, false, false));
+        return Ok(success_json(
+            ord,
+            &request,
+            &request_id,
+            false,
+            false,
+            "preexisting_address",
+        ));
     }
     match &first_page.address.state {
         TargetAddressState::Occupied {
@@ -1056,89 +1058,53 @@ pub(crate) async fn submit(
 
     match response {
         Ok(response) => {
-            let readback = if response.status == 200 {
-                readback_after_submit(
-                    upstream,
-                    session,
-                    ord,
-                    &second_page,
-                    Some(&source),
-                    &source.snapshot,
-                    "",
+            if response.status == 200
+                && matches!(
+                    classify_shipping_save(&response.body),
+                    ShippingSaveOutcome::Saved
                 )
-                .await
-            } else {
-                None
-            };
-            if let Some(context) = readback {
-                if validate_address_columns(&context, false).is_ok() {
-                    if slot.confirm(&pending_record).is_err() {
-                        record_unknown(
-                            &ledger,
-                            &mut history,
-                            &request_id,
-                            &sending_record,
-                            true,
-                            "confirm_failed",
-                        );
-                        tracing::warn!(
-                            target: "shipping_address_modify",
-                            ord,
-                            customer_id = request.customer_id,
-                            request_id = %request_id,
-                            submitted = true,
-                            readback_confirmed = true,
-                            "合同地址修改回读匹配但核销待核记录失败"
-                        );
-                        return Err(ApiError::upstream_uncertain(
-                            "已提交并回读匹配，但核销持久化待核记录失败",
-                        )
-                        .with_hint(reconcile_hint(ord, &request_id)));
-                    }
-                    let confirmed = Record {
-                        phase: Phase::Confirmed,
-                        attempted: Some(true),
-                        error_code: None,
-                        updated_at: now_rfc3339(),
-                        ..sending_record.clone()
-                    };
-                    if update_history(&ledger, &mut history, &request_id, confirmed).is_err() {
-                        tracing::warn!(
-                            target: "shipping_address_modify",
-                            ord,
-                            customer_id = request.customer_id,
-                            request_id = %request_id,
-                            submitted = true,
-                            readback_confirmed = true,
-                            "合同地址修改已回读确认但更新提交账本失败"
-                        );
-                        return Err(ApiError::upstream_uncertain(
-                            "已提交并回读匹配，但更新提交账本失败；禁止重发",
-                        )
-                        .with_hint(reconcile_hint(ord, &request_id)));
-                    }
-                    let reply = reply_from_context(ord, &context)?;
-                    tracing::info!(
-                        target: "shipping_address_modify",
-                        ord,
-                        customer_id = request.customer_id,
-                        request_id = %request_id,
-                        submitted = true,
-                        readback_confirmed = true,
-                        state = "confirmed",
-                        "合同收货地址修改提交后回读确认"
+            {
+                if slot.confirm(&pending_record).is_err() {
+                    record_unknown(
+                        &ledger,
+                        &mut history,
+                        &request_id,
+                        &sending_record,
+                        true,
+                        "confirm_failed",
                     );
-                    return Ok(success_json(reply, &request_id, true, false));
+                    return Err(ApiError::upstream_uncertain(
+                        "智邦已确认保存，但核销待核记录失败；禁止重发",
+                    )
+                    .with_hint(reconcile_hint(ord, &request_id)));
                 }
+                let confirmed = Record {
+                    phase: Phase::Confirmed,
+                    attempted: Some(true),
+                    error_code: None,
+                    updated_at: now_rfc3339(),
+                    ..sending_record.clone()
+                };
+                if update_history(&ledger, &mut history, &request_id, confirmed).is_err() {
+                    return Err(ApiError::upstream_uncertain(
+                        "智邦已确认保存，但更新提交账本失败；禁止重发",
+                    )
+                    .with_hint(reconcile_hint(ord, &request_id)));
+                }
+                return Ok(success_json(
+                    ord,
+                    &request,
+                    &request_id,
+                    true,
+                    false,
+                    "upstream_save_receipt",
+                ));
             }
             let (error, code) = if response.status == 200 {
                 match classify_shipping_save(&response.body) {
                     ShippingSaveOutcome::Saved => (
-                        ApiError::readback_mismatch(
-                            "智邦保存响应成功，但回读未能确认目标地址、合同稳定投影与结构均符合预期",
-                        )
-                        .with_hint(reconcile_hint(ord, &request_id)),
-                        "readback_mismatch",
+                        ApiError::upstream_uncertain("智邦保存成功回执处理异常"),
+                        "upstream_uncertain",
                     ),
                     ShippingSaveOutcome::Rejected(message) => (
                         conflict(
@@ -1164,10 +1130,8 @@ pub(crate) async fn submit(
                         "upstream_uncertain",
                     ),
                     ShippingSaveOutcome::Unrecognized => (
-                        ApiError::upstream_uncertain(
-                            "无法识别智邦保存响应（已提交，结果未确认）",
-                        )
-                        .with_hint(reconcile_hint(ord, &request_id)),
+                        ApiError::upstream_uncertain("无法识别智邦保存响应（已提交，结果未确认）")
+                            .with_hint(reconcile_hint(ord, &request_id)),
                         "upstream_uncertain",
                     ),
                 }

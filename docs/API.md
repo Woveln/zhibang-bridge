@@ -699,7 +699,7 @@ Modify 表单路线的新合同收货地址修改入口；默认关闭，要求 
 
 请求 JSON 只接受 `request_id`（UUIDv4）、`customer_id`、`expected_contract_version`、`expected_address_revision`、`replace_existing` 和 `selection.address_id/expected_address_version`；未知或重复键拒绝。地址快照只能由网关从客户地址列表冻结，不接受任意整单字段。
 
-保存只发一次；不自动重试。结果未知时禁止重发，先 GET 合同地址对账；账本可通过 `GET /v1/contracts/{ord}/shipping-address-submissions/{request_id}` 查询。新入口使用与旧地址写入、合同明细写入相同的合同锁与待核保护链，旧路由保持兼容。
+保存只发一次；不自动重试。写前读取用于身份、来源版本、合同/地址版本与表单状态校验；智邦返回明确的已观察成功回执即记录提交成功，**不再发保存后 GET**，成功响应只包含版本/提交证据，不含伪造或推导的 `shipping_address` 快照（智邦可能规范化地址文本）。明确拒绝返回拒绝；超时、连接异常及未知/重复/非成功响应保持待核/不确定并禁止同请求重发。调用方可显式 GET `/v1/contracts/{ord}/shipping-address` 核验当前状态，账本可通过 `GET /v1/contracts/{ord}/shipping-address-submissions/{request_id}` 查询。新入口使用与旧地址写入、合同明细写入相同的合同锁与待核保护链，旧路由保持兼容。
 
 #### PUT /v1/contracts/{ord}/shipping-address/manual
 
