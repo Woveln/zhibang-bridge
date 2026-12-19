@@ -510,7 +510,7 @@ JSON，含 `addresses` 组的 `addresslist`/`upDeliveryAddress` 与 `shipaddress
 **2026-12-19 Modify 页每读必变的动态令牌（`b_f_sv_TimeStamp`，Ord=132 只读诊断）**：网关
 两次只读复读 Modify 页（未提交任何保存）构建的整单表单 `forms_equal=false`、跨页稳定投影
 `revision_equal=true`、首差异键 `form_field="b_f_sv_TimeStamp"`；独立只读 GET 确认业务内容
-未变。结论：Modify 页除根 `savetimestamp` 外还有叶字段 `TimeStamp`（hiddenbox），两者都是
+未变。结论：Modify 页除根 `savetimestamp` 外还有叶字段 `TimeStamp`（页面模型 uitype 为 textbox，实际 DOM 是文本输入框，Bill.getBillData 将同名值序列化提交），两者都是
 **每次读取都重新生成的服务端动态令牌**；按浏览器真实提交语义，保存时提交当次页面的最新值
 （`__billsavetimestamp` 与 `b_f_sv_TimeStamp`），服务端用它做条件更新/重复提交判定，因此
 复读期间它们的变化不是业务冲突。网关语义（1:1 对齐浏览器、保留安全门）：复读对账只忽略

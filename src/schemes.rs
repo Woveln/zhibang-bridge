@@ -474,7 +474,7 @@ impl Syncer {
     }
 }
 
-fn encode_mask(mask: &str) -> String {
+pub(crate) fn encode_mask(mask: &str) -> String {
     mask.replace('+', "%2B")
         .replace('/', "%2F")
         .replace('=', "%3D")

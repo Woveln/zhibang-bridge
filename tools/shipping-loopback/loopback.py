@@ -52,6 +52,19 @@ PRODUCTS = '/sysa/mobilephone/salesmanage/product/billlist.asp'
 CUSTOMER_NAMES = {7: '样例客户', 8: '样例客户B'}
 
 
+def decode_ord_mask(value):
+    """Decode the real ERP PW2_ reversed-decimal ord query value."""
+    if not value.startswith('PW2_'):
+        return None
+    try:
+        digits = base64.b64decode(value[4:], validate=True).decode('ascii')[::-1]
+        if not digits.isdigit() or str(int(digits)) != digits:
+            return None
+        return int(digits)
+    except (ValueError, UnicodeDecodeError):
+        return None
+
+
 def catalog_table(path, payload):
     filters = {item['id']: item['val'] for item in payload['datas']}
     size, index = int(filters.get('pagesize', 50)), int(filters.get('pageindex', 1))
@@ -479,6 +492,10 @@ class LoopbackHandler(BaseHTTPRequestHandler):
             self._handle_address_list_page(query)
             return
         if path in (CONTRACT_MODIFY_PATH, CONTRACT_DETAILS_PATH):
+            if len(query.get('ord', [])) == 1:
+                decoded = decode_ord_mask(query['ord'][0])
+                if decoded is not None:
+                    query['ord'] = [str(decoded)]
             self._handle_contract_get(query)
             return
         if path == LOGISTICS:
@@ -507,6 +524,12 @@ class LoopbackHandler(BaseHTTPRequestHandler):
         if path == CUSTOMER_ADDRESSES_PATH:
             self._handle_address_list_ajax(query, body)
         elif path in (CONTRACT_MODIFY_PATH, CONTRACT_DETAILS_PATH):
+            if len(query.get('ord', [])) == 1:
+                decoded = decode_ord_mask(query['ord'][0])
+                if decoded is not None:
+                    query['ord'] = [str(decoded)]
+                    parsed = parsed._replace(query=urllib.parse.urlencode(query, doseq=True))
+                    self.path = urllib.parse.urlunparse(parsed)
             self._handle_contract_save(body)
         elif path == "/sysn/view/init/login.ashx":
             with self.state.lock:
@@ -645,7 +668,7 @@ class LoopbackHandler(BaseHTTPRequestHandler):
                 self.state.next_timestamp(contract)
             if self.state.volatile_modify_tokens and query.get('view', [''])[0] == 'Modify':
                 # 生产实测（Ord=132，2026-12-19 只读诊断）：Modify 页每次读取都重新
-                # 生成根 savetimestamp 与叶字段 TimeStamp（hiddenbox）；浏览器保存
+                # 生成根 savetimestamp 与叶字段 TimeStamp（页面模型 uitype=textbox）；浏览器保存
                 # 提交当次页面的最新值。Details 页（无 view=Modify）未见该行为，
                 # 保持确定性，不猜测。
                 root_token, leaf_token = self.state.next_modify_tokens(contract)
@@ -657,7 +680,7 @@ class LoopbackHandler(BaseHTTPRequestHandler):
                 else:
                     root['groups'][0]['fields'].append({
                         'dbname': 'TimeStamp', 'title': '保存令牌',
-                        'uitype': 'hiddenbox', 'value': leaf_token,
+                        'uitype': 'textbox', 'value': leaf_token,
                     })
         html = "<html><script>window.PageInitParams[0]=%s;</script></html>" % json.dumps(
             root, ensure_ascii=False

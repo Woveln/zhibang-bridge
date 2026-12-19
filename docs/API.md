@@ -688,7 +688,8 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
   动态 `savetimestamp` 与地址网格行均不参与。字段名比较 trim + 小写；缺失、null、空串与空白串
   归一为同一「空」值；金额/天数字段按数值语义规范化；字段重复或包装畸形拒绝并返回 `502`。
   `company` 只取真实 `customer_id` 主值，绝不用链接标题兜底。写入时仍使用本次 Modify 页返回的
-  `savetimestamp` 与叶字段 `b_f_sv_TimeStamp`（每次读取都重新生成的动态令牌，真实浏览器
+  `savetimestamp` 与叶字段 `b_f_sv_TimeStamp`（叶 `TimeStamp` 在已实测页面为 textbox，每次读取都重新生成的动态令牌，
+  真实浏览器
   保存提交当次页面最新值，网关提交第二次读取的值，不用旧值、不删除字段）。
 - 合同不存在返回 404。配置缺失返回 500 config_error。ContractDetails.ashx 可能加锁，需在授权窗口确认释放行为。
 

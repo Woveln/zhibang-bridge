@@ -1406,10 +1406,12 @@ fn build_contract_context(page: ContractPage) -> ApiResult<ContractContext> {
 }
 
 fn contract_modify_path(ord: u64) -> String {
+    let ord = crate::schemes::encode_mask(&crate::crypto::mask_ord(ord));
     format!("/SYSN/view/sales/contract/contract.ashx?view=Modify&ord={ord}")
 }
 
 fn contract_details_path(ord: u64) -> String {
+    let ord = crate::schemes::encode_mask(&crate::crypto::mask_ord(ord));
     format!("{CONTRACT_DETAILS_PATH}?ord={ord}")
 }
 
@@ -4712,6 +4714,18 @@ mod tests {
             .iter()
             .filter(|line| line.as_str() == entry)
             .count()
+    }
+
+    #[test]
+    fn contract_paths_mask_ord_like_the_browser() {
+        assert_eq!(
+            contract_modify_path(132),
+            "/SYSN/view/sales/contract/contract.ashx?view=Modify&ord=PW2_MjMx"
+        );
+        assert_eq!(
+            contract_details_path(132),
+            "/SYSN/view/sales/contract/ContractDetails.ashx?ord=PW2_MjMx"
+        );
     }
 
     fn replace_address_rows(value: &mut Value, cells: &[String]) -> bool {

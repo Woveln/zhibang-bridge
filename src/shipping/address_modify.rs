@@ -10,7 +10,7 @@
 //! `addressId/receiver/mobile/phone/AllAddress/zip/DeliveryRemark/Areaid` 中浏览器
 //! 只提交可保存三列 `addressId/receiver(空串)/Areaid`，收件人显示名不进入表单。
 //! 本模块严格收集每次 Modify 读取的根 `savetimestamp` 与唯一叶 `TimeStamp`
-//! hiddenbox 动态令牌，提交最新值；除这两个已证实令牌身份外，任何表单差异都 fail
+//! 动态令牌，提交最新值；除这两个已证实令牌身份外，任何表单差异都 fail
 //! closed。写请求只发一次，回执/超时只做只读对账，绝不自动重发。
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -327,7 +327,7 @@ fn validate_token_text(value: &str) -> bool {
 }
 
 /// 只接受真实 Modify 页已证实的根/叶动态令牌身份：根 `savetimestamp` 字符串；
-/// 叶控件精确 `dbname=TimeStamp` + `uitype=hiddenbox` 的唯一非空字符串。缺失、重复、
+/// 叶控件精确 `dbname=TimeStamp` + 已实测 `textbox`/`hiddenbox` uitype 的唯一非空字符串。缺失、重复、
 /// 大小写/空白变体或错误形状都会拒绝，不按字段名模糊忽略。
 fn collect_tokens(page: &ContractPage) -> ApiResult<ModifyTokens> {
     let root = page
@@ -350,8 +350,11 @@ fn collect_tokens(page: &ContractPage) -> ApiResult<ModifyTokens> {
         if dbname != TARGET_TOKEN_FIELD {
             return Err(token_error("叶令牌字段名不是精确 TimeStamp"));
         }
-        if field.get("uitype").and_then(Value::as_str) != Some("hiddenbox") {
-            return Err(token_error("叶 TimeStamp 不是 hiddenbox"));
+        if !matches!(
+            field.get("uitype").and_then(Value::as_str),
+            Some("hiddenbox" | "textbox")
+        ) {
+            return Err(token_error("叶 TimeStamp 控件类型未经验证"));
         }
         let value = field
             .get("value")
@@ -1298,6 +1301,17 @@ mod tests {
         assert_eq!(tokens.root, "ROOT-1");
         assert_eq!(tokens.leaf, "LEAF-1");
 
+        let mut textbox_root = synthetic_tokens_root();
+        tokens_page(&mut textbox_root, "ROOT-1", "LEAF-2");
+        textbox_root["groups"][0]["fields"][1]["uitype"] = json!("textbox");
+        let textbox_page = contracts::ContractPage {
+            savetimestamp: "ROOT-1".into(),
+            uistate: "modify".into(),
+            uistate_text: "修改".into(),
+            root: textbox_root,
+        };
+        assert_eq!(collect_tokens(&textbox_page).unwrap().leaf, "LEAF-2");
+
         // 缺失叶令牌、重复、大小写/空白变体、错误 uitype、非字符串值均 fail closed。
         for mutate in [
             |root: &mut Value| {
@@ -1316,7 +1330,7 @@ mod tests {
                 root["groups"][0]["fields"][1]["dbname"] = json!(" TimeStamp ");
             },
             |root: &mut Value| {
-                root["groups"][0]["fields"][1]["uitype"] = json!("textbox");
+                root["groups"][0]["fields"][1]["uitype"] = json!("textarea");
             },
             |root: &mut Value| {
                 root["groups"][0]["fields"][1]["value"] = json!(123);
