@@ -168,7 +168,8 @@ GET  /v1/contracts/{ord}/shipping-address
 PUT  /v1/contracts/{ord}/shipping-address
   ├─ 按上游 origin 和 ord 获取独占文件锁并检查待对账记录（覆盖整个读改写回读窗口；第二个并发请求 409 state_conflict，0 出站）
   ├─ 来源列表重读并校验 address_id + expected_address_version（不符 409 address_changed）
-  ├─ 合同 Modify 读（跨页白名单版本与 GET 的 ContractDetails 版本比对）→ 再次复读 → 最终来源复查 → 持久化核对摘要与代号 → 单次 POST 保存（不因登录页重发）
+  ├─ 合同 Modify 读（跨页白名单版本与 GET 的 ContractDetails 版本比对）→ 再次复读（表单对账仅豁免
+  │   每读必变令牌 `__billsavetimestamp`/`b_f_sv_TimeStamp`，其余差异仍拒；提交带最新令牌）→ 最终来源复查 → 持久化核对摘要与代号 → 单次 POST 保存（不因登录页重发）
   ├─ 提交后回读 ContractDetails：模拟器比对整单基线与提交版本时间戳；正式比对跨页稳定合同投影
   │   （contract_version 相等）、customer_id 与目标地址引用/快照，均匹配才核销同代记录并返回 200
   └─ 结果不明/超时/拒绝/重复/回读不符按契约返回并提示先 GET 对账，不盲重发；只读 GET 可在

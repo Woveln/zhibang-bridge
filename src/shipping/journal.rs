@@ -109,6 +109,19 @@ impl Slot {
         Ok(slot)
     }
 
+    /// 地址修改提交入口：取得与明细/旧地址写入相同的独占锁并检查完成账本，
+    /// 但把已有 `.pending` 的判断交给调用方，使已落盘的 request_id 可以只读回报
+    /// 历史状态而不是被 busy 挡住；新写入仍必须先确认没有待核记录。
+    pub(crate) fn begin_address_modify(cfg: &Config, ord: u64) -> ApiResult<Self> {
+        let slot = Self::lock(cfg, ord)?;
+        slot.check_detail_idle()?;
+        Ok(slot)
+    }
+
+    pub(super) fn pending_present(&self) -> ApiResult<bool> {
+        Ok(self.read()?.is_some())
+    }
+
     pub(crate) fn for_detail(cfg: &Config, ord: u64) -> ApiResult<Self> {
         let slot = Self::lock(cfg, ord)?;
         if slot.read()?.is_some() {

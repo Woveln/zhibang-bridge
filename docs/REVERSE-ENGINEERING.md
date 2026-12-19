@@ -332,6 +332,9 @@ GET /SYSN/view/sales/contract/contract.ashx?view=Add
 
 ### 3.7 客户收货地址与合同收货地址（2026-12-16 只读抽查 + 未验边界）
 
+2026-12-18 的单次真实 ego-browser 合同地址修改 E2E 与实施边界（不重放）见 [docs/DESIGN-CONTRACT-ADDRESS-MODIFY.md](DESIGN-CONTRACT-ADDRESS-MODIFY.md)。该证据确认了 Modify 整单保存路线及 addresslist 八列、三可保存列、linkbox 与根/叶动态令牌形状；没有证据证明存在可用的专用窄写接口。
+
+
 实现与验收边界见 [SHIPPING-ADDRESSES.md](SHIPPING-ADDRESSES.md)，对外契约见 [API.md](API.md)。
 离线契约版本 `shipping-addresses/v1` 的隔离回环入口见 API.md/`tools/shipping-loopback/loopback.py`；
 它只连接本机合成假上游，不代表生产页面结构或真实可写性。
@@ -503,6 +506,24 @@ JSON，含 `addresses` 组的 `addresslist`/`upDeliveryAddress` 与 `shipaddress
   （三列 POST 的 receiver 为空串，服务端按 addressId 派生快照）。
 - 未验证边界：`__uilayout` 对服务端地址表处理的实际作用；receiver 提交非空值时
   服务端的行为（已无必要：网关与浏览器一致提交空串）。
+
+**2026-12-19 Modify 页每读必变的动态令牌（`b_f_sv_TimeStamp`，Ord=132 只读诊断）**：网关
+两次只读复读 Modify 页（未提交任何保存）构建的整单表单 `forms_equal=false`、跨页稳定投影
+`revision_equal=true`、首差异键 `form_field="b_f_sv_TimeStamp"`；独立只读 GET 确认业务内容
+未变。结论：Modify 页除根 `savetimestamp` 外还有叶字段 `TimeStamp`（页面模型 uitype 为 textbox，实际 DOM 是文本输入框，Bill.getBillData 将同名值序列化提交），两者都是
+**每次读取都重新生成的服务端动态令牌**；按浏览器真实提交语义，保存时提交当次页面的最新值
+（`__billsavetimestamp` 与 `b_f_sv_TimeStamp`），服务端用它做条件更新/重复提交判定，因此
+复读期间它们的变化不是业务冲突。网关语义（1:1 对齐浏览器、保留安全门）：复读对账只忽略
+这两个键（键名 trim + 忽略大小写），其余任何键的值或形状差异（含明细/物流网格单元格、
+表头字段）仍按业务冲突拒绝；正式路径不再对两次 Modify 读取做整树比较（每读必变的令牌与
+易变布局会必然误拒），改由「两页各自对 `expected_contract_version` 的稳定投影校验 + 表单
+对账」保证；最终提交表单仍带第二次读取（当次页面）的最新令牌，绝不删除该字段、不用旧值。
+模拟器协议不变（整树比较 + 整单基线，隔离夹具确定性）。回环 `manual_address.py` 开启
+`volatile_modify_tokens`：mock 每次 Modify 读取都重新生成根/叶令牌，验证正式写放行且提交
+最新令牌（断言 `__billsavetimestamp`/`b_f_sv_TimeStamp` 均为当次最新值）；业务字段（remark）
+在两次复读之间变化仍 409 零提交。未验证边界：服务端对 `b_f_sv_TimeStamp` 的具体校验语义
+（条件更新/重复提交判定的细节）；除 `savetimestamp` 与 `TimeStamp` 外是否还有其他每读必变
+键（实测仅见这两个；出现新的差异键时仍按业务冲突拒绝，`form_field` 诊断只输出键名）。
 
 限定客户的本地只读候选验证了 `MainList/keyfield=id` 与一次列表 POST，12 列、`id` 首列、单页两行。浏览器加载后的模型有 14 列，正整数 `id` 为第十列。解析按列名匹配，`AllAddress` 含地区和详细地址。网页重复加载及独立候选的主键和五字段均一致。隐藏 `IsTelDefault` 的空串不推断为布尔。未保存合同选址后 `addressId=id`，`receiver.links[0].title` 为显示名，`fieldvalue` 为空。正式旧网关无此路由。
 
