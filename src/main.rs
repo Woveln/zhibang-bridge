@@ -8,6 +8,7 @@ mod contracts;
 mod crypto;
 mod error;
 mod fields;
+mod invoice_types;
 mod logistics;
 mod routes;
 mod schemes;

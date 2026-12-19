@@ -728,3 +728,9 @@ curl -s 'localhost:8099/v1/fields/sysIcusIInheritIdIidI4102/options?refresh=1'
 curl -s 'localhost:8099/v1/logistics-companies?refresh=1'
 # 合同写：先用 OpenAPI 新建自己的测试合同，再用 detail-fields 写一行并回读
 ```
+
+### 商品档案的可开具票据类型
+
+2026-12-18 运维留存片段来自 `GET /SYSA/product/content.asp?ord={product_id}`。唯一 `<td><div align="right">可开具票据类型：</div></td>` 后紧邻 `td.gray`，名称按 `&nbsp;` 分隔。空白单元格对应空列表。字段缺失、重复、嵌套标记或重复票据名均返回解析错误。`product_id` 回显请求键，商品选择依赖上游 ord 查询。运维观察到空字段商品提交指定票据曾被智邦以 4001 拒绝。解析器按脱敏片段验证，部署后还需核对完整页面。
+
+商品页值单元格实测为 `<td  class="gray"  >`，标签间含 CRLF 和缩进。解析时允许 `td` 与 `class` 间有一个或多个 ASCII 空白，空白值返回空列表。
