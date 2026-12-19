@@ -2523,6 +2523,8 @@ async fn save_address(
 mod tests {
     use super::*;
     use crate::contracts::{FIELD_SEP, ROW_SEP};
+    use axum::body::Bytes;
+    use axum::http::HeaderMap;
 
     fn synthetic_page(root: Value) -> String {
         format!("<html><script>window.PageInitParams[0]={root};</script></html>")
@@ -4651,6 +4653,7 @@ mod tests {
         body: String,
         apply: bool,
         delay_ms: u64,
+        normalize_saved_address: bool,
     }
 
     struct MockState {
@@ -4691,6 +4694,7 @@ mod tests {
                     body: "保存成功".into(),
                     apply: true,
                     delay_ms: 0,
+                    normalize_saved_address: false,
                 },
                 saved_snapshot: None,
                 save_count: 0,
@@ -4935,7 +4939,21 @@ mod tests {
                 state.last_save_form = Some(body.clone());
                 if state.save.apply {
                     if let Some(cells) = parse_posted_address_cells(&body) {
-                        state.saved_snapshot = Some(cells);
+                        state.saved_snapshot = Some(if state.save.normalize_saved_address {
+                            // 模拟服务端按 addressId 派生地址列，并规范化自由文本地址。
+                            vec![
+                                cells[0].clone(),
+                                "李四".into(),
+                                "13900000000".into(),
+                                "010-0".into(),
+                                "智邦规范化后的地址文本".into(),
+                                "100000".into(),
+                                String::new(),
+                                cells[2].clone(),
+                            ]
+                        } else {
+                            cells
+                        });
                     }
                 }
                 state.save.clone()
@@ -5258,6 +5276,95 @@ mod tests {
             assert!(!body.contains("__commit_version"));
             assert_eq!(parse_posted_address_cells(body).unwrap(), ["102", "", "88"]);
         }
+    }
+
+    #[tokio::test]
+    async fn address_modify_save_receipt_succeeds_without_post_save_get_when_address_is_normalized()
+    {
+        let modify = formal_modify_root();
+        let mut state = MockState::new(vec![modify.clone(), modify]);
+        for root in &mut state.contract_responses {
+            root["savetimestamp"] = json!("ROOT-TS");
+            root["groups"][0]["fields"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"dbname":"TimeStamp","uitype":"textbox","value":"LEAF-TS"}));
+        }
+        state.save.normalize_saved_address = true;
+        let list = &mut state.list_responses[0];
+        list["headers"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"dbname":"areaId", "title":"地区"}));
+        for row in list["rows"].as_array_mut().unwrap() {
+            row.as_array_mut().unwrap().push(json!("88"));
+        }
+        let mut request = address_modify::Request {
+            request_id: "9f1c7d1e-6a4c-4c1e-9e0e-6d6b2a1f0c11".into(),
+            customer_id: 7,
+            expected_contract_version: test_revision(state.contract_responses[0].clone()),
+            expected_address_revision: String::new(),
+            replace_existing: false,
+            selection: address_modify::Selection {
+                address_id: make_address_id(7, "102"),
+                expected_address_version: String::new(),
+            },
+        };
+        let columns = parse_address_columns(list["headers"].as_array().unwrap()).unwrap();
+        let rows = parse_address_rows(list, &columns, 1).unwrap();
+        let source = address_from_row(7, &rows[1]);
+        request.selection.expected_address_version = source.address_version;
+        request.expected_address_revision = address_revision(
+            48,
+            &build_contract_context(ContractPage {
+                root: state.contract_responses[0].clone(),
+                savetimestamp: "ROOT-TS".into(),
+                uistate: "modify".into(),
+                uistate_text: "修改".into(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let (base, shared) = shipping_mock(state).await;
+        let (cfg, session, upstream) = formal_runtime(&base);
+        let mut cfg = (*cfg).clone();
+        cfg.shipping_modify_enabled = true;
+        let cfg = Arc::new(cfg);
+        let result = address_modify::submit(
+            &cfg,
+            &upstream,
+            Some(&session),
+            48,
+            &HeaderMap::from_iter([(
+                axum::http::header::CONTENT_TYPE,
+                axum::http::HeaderValue::from_static("application/json"),
+            )]),
+            &Bytes::from(serde_json::to_vec(&request).unwrap()),
+        )
+        .await;
+        let reply = result.expect("已确认保存回执应成功，即使合同地址文本规范化");
+        assert_eq!(reply["state"], "confirmed");
+        assert_eq!(reply["evidence"], "upstream_save_receipt");
+        assert!(reply.get("shipping_address").is_none());
+        let replay = address_modify::submit(
+            &cfg,
+            &upstream,
+            Some(&session),
+            48,
+            &HeaderMap::from_iter([(
+                axum::http::header::CONTENT_TYPE,
+                axum::http::HeaderValue::from_static("application/json"),
+            )]),
+            &Bytes::from(serde_json::to_vec(&request).unwrap()),
+        )
+        .await
+        .expect("相同 request_id 只返回已记录确认，不访问智邦");
+        assert_eq!(replay["evidence"], "confirmed_submission_record");
+        assert_eq!(replay["replayed"], true);
+        let state = shared.lock().unwrap();
+        assert_eq!(state.save_count, 1, "一次 API 调用只能发一次合同保存");
+        assert_eq!(state.contract_get_count, 2, "仅包含保存前两次 Modify 读取");
+        assert_eq!(state.details_get_count, 0, "保存成功后不应读取详情");
     }
 
     /// 回读时白名单业务字段已变化：投影不一致必须拒绝，且不得误清待核记录。
@@ -5753,6 +5860,7 @@ mod tests {
                     body: "PopMessage(\"审批通过后不允许修改\")".into(),
                     apply: false,
                     delay_ms: 0,
+                    normalize_saved_address: false,
                 },
                 409,
                 "upstream_rejected",
@@ -5764,6 +5872,7 @@ mod tests {
                     body: "重复提交".into(),
                     apply: false,
                     delay_ms: 0,
+                    normalize_saved_address: false,
                 },
                 409,
                 "upstream_duplicate",
@@ -5775,6 +5884,7 @@ mod tests {
                     body: r#"{"SystemErrorSign":true,"Message":"GetValue失败 13800000000"}"#.into(),
                     apply: false,
                     delay_ms: 0,
+                    normalize_saved_address: false,
                 },
                 502,
                 "upstream_uncertain",
@@ -5786,6 +5896,7 @@ mod tests {
                     body: "PRIVATE_RAW_BODY_WITH_PII_13800000000".into(),
                     apply: false,
                     delay_ms: 0,
+                    normalize_saved_address: false,
                 },
                 502,
                 "upstream_uncertain",

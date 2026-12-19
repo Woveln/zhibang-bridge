@@ -86,7 +86,7 @@
 ### 3.1 Endpoint
 
 - `POST /v1/contracts/{ord}/shipping-address-submissions`
-  新增修改请求；同步执行一次保存与写后回读；`{ord}` 必须是规范十进制正整数。
+  新增修改请求；同步执行一次保存，明确成功回执后不做写后回读；`{ord}` 必须是规范十进制正整数。
 - `GET /v1/contracts/{ord}/shipping-address-submissions/{request_id}`
   只读查询提交账本状态/审计，不访问上游、不核销、不重发。
 - 旧 `GET/PUT /v1/contracts/{ord}/shipping-address` 与旧 `.../manual` 保留不变，供兼容与
@@ -131,14 +131,8 @@
   "customer_id": 7,
   "contract_version": "…",
   "address_revision": "…",
-  "shipping_address": {
-    "recipient": "…",
-    "mobile": "…",
-    "phone": null,
-    "address": "…",
-    "postal_code": "…"
-  },
   "state": "confirmed",
+  "evidence": "upstream_save_receipt",
   "attempted": true,
   "replayed": false
 }
@@ -164,7 +158,9 @@
 ```
 
 - `state`：`sending`（已落盘发送意图、结果未落盘）、`unknown`（已尝试或结果未知/未确认）、
-  `confirmed`（回读确认，或零提交确认当前已一致）。
+  `confirmed`（明确保存成功回执、只读对账确认，或零提交确认当前已一致）。
+- `evidence` 区分 `upstream_save_receipt`、`preexisting_address`、
+  `confirmed_submission_record` 与 `reconciliation_readback`。保存回执成功不表示网关重读了智邦地址。
 - `attempted`：`sending` 为 `null`（不能判断上游是否收到）；`unknown/confirmed` 为布尔。
 - `confirmed`：仅 `confirmed` 为 `true`；`retry_allowed` 恒 `false`。
 - 不存在记录 `404 not_found`，并提示“不能据此推断未发送”；账本损坏/不可用 `409
@@ -172,27 +168,26 @@
 
 错误码沿用统一信封：`400 bad_request`、`401 unauthorized`、`404 not_found`、`422 invalid`、
 `409 address_changed/address_conflict/customer_mismatch/state_conflict/upstream_rejected/
-upstream_duplicate`、`500 config_error`、`502 upstream_error/readback_mismatch/
-upstream_uncertain`、`504 upstream_timeout`。写后错误 `hint` 指向只读 GET 对账与提交记录查询，
+upstream_duplicate`、`500 config_error`、`502 upstream_error/upstream_uncertain`、
+`504 upstream_timeout`。写后错误 `hint` 指向只读 GET 对账与提交记录查询，
 不提示自动重发。
 
 ### 3.4 幂等键与重试策略（明确不自动重试）
 
 - `request_id` 作为显式幂等键，绑定 `(upstream origin, ord, request_id)`；账本保存完整请求
   结构化摘要 `request_digest` 与目标地址摘要 `target_digest`（不存 PII）。
-- 相同 `request_id` + 相同摘要：永不再次 POST。`confirmed` 状态仅在当前只读回读仍命中同一目标
-  摘要时返回 `200 replayed:true`；若合同后来又被其他写入改动，返回 `409 state_conflict`，
-  禁止把旧请求重放成新写入。`sending/unknown` 有 `.pending` 时返回 `409 state_conflict`
+- 相同 `request_id` + 相同摘要：永不再次 POST。`confirmed` 状态返回此前已落盘的确认结果
+  `200 replayed:true`，不触发新的智邦读取或写入。`sending/unknown` 有 `.pending` 时返回 `409 state_conflict`
   零出站；若 `.pending` 已被只读 GET 对账核销且当前目标命中，则收敛为 `confirmed` 并只读返回。
 - 相同 `request_id` + 不同请求摘要：`409 state_conflict`，零出站。
 - 新 `request_id` 但目标合同已有 `.pending`：`409 state_conflict`，零出站；必须先只读 GET
   对账解除。目标当前已完全一致（无备注、无未知列）时零提交幂等 `200`，并在账本记为
   `confirmed attempted=false`。
-- 写请求只发送**一次**：超时、连接异常、非 200、回读不符都不自动重发、不自动重试保存 POST。
+- 写请求只发送**一次**：超时、连接异常、非 200、无法识别回执都不自动重发、不自动重试保存 POST。
   结果未知时保留 `.pending`，由 `GET /v1/contracts/{ord}/shipping-address` 当前目标命中后重算正式
   待核摘要核销；之后相同请求才能只读返回成功。网关登录失效也不重发保存 POST。
-- 账本阶段：`sending`（POST 前同步落盘）→ `unknown`（POST 后未确认/回读不符/错误）或
-  `confirmed`（HTTP 200 + 回读目标/客户/稳定投影匹配）；零提交幂等直接 `confirmed
+- 账本阶段：`sending`（POST 前同步落盘）→ `unknown`（POST 后未确认/错误）或
+  `confirmed`（HTTP 200 + 已识别保存成功回执）；零提交幂等直接 `confirmed
   attempted=false`。`sending` 跨进程崩溃保持不确定，不因重启当作未发送。
 
 ### 3.5 授权、安全与部署门禁
@@ -228,7 +223,8 @@ upstream_uncertain`、`504 upstream_timeout`。写后错误 `hint` 指向只读 
 - 请求只选来源 `address_id`/`expected_address_version`，网关先把列表行解析为完整的来源地址
   快照（`recipient/mobile/phone/AllAddress/zip/DeliveryRemark/areaId/raw_id`），版本绑定客户、
   行主键、五项收件字段、地区和备注；写前、两次 Modify 读之间及提交前都复查来源版本。地址八列
-  与来源同一性在提交后由详情回读的 `addressId`、`Areaid`、五项快照、备注、客户归属共同验证。
+  与来源同一性在提交前核验并由单次保存回执确认；智邦可能规范化地址文本，调用方要读取当前值时
+  可显式调用合同地址 GET。
 
 ### 4.2 快照、版本与并发
 
@@ -241,7 +237,7 @@ upstream_uncertain`、`504 upstream_timeout`。写后错误 `hint` 指向只读 
   （`check_write_approval` 原规则），不传审批人、不自动反审/重审。
 - 提交前再次读取 Modify 页，重新校验 `uistate`、客户、合同版本、地址修订、来源版本，并重建
   最终表单；两次表单除严格分类的动态令牌外任一键/值/形状差异都拒绝 (`409 state_conflict`)。
-- 整个“来源预检→首读→复读→提交→回读”期间持有与 `detail-fields` 相同的合同文件锁和 `.pending`
+- 整个“来源预检→首读→复读→提交”期间持有与 `detail-fields` 相同的合同文件锁和 `.pending`
   保护；第二个写入请求/明细字段写入零上游出站直接 `409 state_conflict`。写后只读 GET 仅在当前
   目标摘要命中时核销正式待核；锁/账本/状态目录故障 fail closed。
 
@@ -265,18 +261,16 @@ upstream_uncertain`、`504 upstream_timeout`。写后错误 `hint` 指向只读 
    比较原始页面整树（易变布局与 Details/Modify 展示差异不是业务冲突），只比较重建后的提交表单
    并各自校验稳定合同投影。
 
-### 4.4 写后回读与通知/审计边界
+### 4.4 保存回执与通知/审计边界
 
-- 保存 POST 仅发一次；HTTP 200 后立即用同一保存会话读取合同详情页，要求：客户归属一致、
-  跨页稳定合同投影（`contract_revision`）与写前相等、`addresslist` 唯一占用行及八列结构可解析、
-  `addressId` 和 `Areaid` 与来源一致、五项快照与备注逐字段一致、无未知额外列。满足才核销
-  `.pending` 并返回 `200`；否则保留待核并返回相应明确错误（`502 readback_mismatch` /
-  `upstream_uncertain` 等）。非 200/超时不做内联回读，直接返回不确定类错误并保留待核。
+- 保存 POST 仅发一次。只有 HTTP 200 且响应命中已知保存成功回执，才核销 `.pending` 并返回
+  `200 state=confirmed`，不执行保存后 GET；地址文本规范化不会影响该响应。明确拒绝保留拒绝结果，
+  非成功/无法识别响应与超时保留待核并返回不确定类错误。调用方需要当前地址时须显式 GET。
 - 审计落两处：提交账本（request_id、请求/目标摘要、阶段、是否尝试、错误码、时间，无 PII）与
   structured `tracing` 日志（事件名、ord、customer_id、request_id、状态迁移、拒绝阶段/字段名、
   上游 HTTP 状态；绝不记录 token/地址/收件人/原始响应全文）。`GET .../{request_id}` 可查账本。
-- 通知不由网关发送也不能由网关核验；部署前把通知接收人限定为 bridge，写后由调用方/运维按
-  ERP 合同详情“通知信息”人工核对。网关响应成功只代表地址与已证明合同投影的回读结论。
+- 通知不由网关发送也不能由网关核验；部署前把通知接收人限定为 bridge。网关响应成功只表示智邦
+  返回已识别的保存成功回执，不声称已回读当前地址。
 
 ## 5. 测试与验收矩阵
 
@@ -284,8 +278,8 @@ upstream_uncertain`、`504 upstream_timeout`。写后错误 `hint` 指向只读 
   缺少 `expected_*`；任何拒绝零上游提交。
 - 字段保真：真实三列可保存形态、八列页面模型/`receiver` linkbox/空白哨兵、整单其他字段（表头、
   自定义字段、明细/物流网格）原样保留、未知/畸形控件拒绝。
-- addressId/联系人关系：列表 -> 冻结快照 -> 表单三列 -> 详情回读全链路匹配；地址版本任一字段
-  变化 `409 address_changed`；写后篡改 `addressId/Areaid/receiver` 或快照回读失败。
+- addressId/联系人关系：列表 -> 冻结快照 -> 表单三列一致；保存回执确认后不做内联地址回读。地址版本
+  任一字段变化 `409 address_changed`；调用方显式 GET 可查看智邦保存后的当前地址。
 - token 差异/未知差异：两次读取根/叶令牌变化放行且提交第二次最新值；叶缺失/重复/错误 uitype/
   大小写变体/畸形值拒绝；非令牌表单字段任一变化（remark/明细等）409 零提交。
 - 幂等/超时：同 request_id 同摘要永不重发；不同摘要 409；超时保留 pending、GET 核销后同请求
@@ -304,5 +298,5 @@ upstream_uncertain`、`504 upstream_timeout`。写后错误 `hint` 指向只读 
 - [x] 明确 company=4787 仅同值观测边界，代码按合同 `Company` 与请求客户严格绑定。
 - [x] 根/叶动态令牌显式收集、形状白名单、最新值提交；未知差异和叶令牌异常 fail closed。
 - [x] 区分同页稳定字段重建与跨读动态令牌；记录 E2E 固定字段/自定义字段/通知观测与未观测边界。
-- [x] 快照/版本/并发冲突、写后读回、共享锁与 pending、幂等键/不重试、审计、授权、部署门禁齐备。
+- [x] 快照/版本/并发冲突、保存回执、共享锁与 pending、幂等键/不重试、审计、授权、部署门禁齐备。
 - [x] 唯一真实写入不重放，凭据和真实收件 PII 不进入日志/文件/代码。
