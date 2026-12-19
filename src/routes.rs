@@ -760,8 +760,29 @@ async fn address_modify_submit(
     headers: HeaderMap,
     bytes: Bytes,
 ) -> ApiResult<Json<Value>> {
-    let ord = path_positive_id("ord", &ord)?;
-    let reply = shipping::address_modify::submit(
+    let started = Instant::now();
+    let request_id = serde_json::from_slice::<serde_json::Value>(&bytes)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("request_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
+    let ord = match path_positive_id("ord", &ord) {
+        Ok(ord) => ord,
+        Err(error) => {
+            tracing::warn!(
+                target: "shipping_address_modify", request_id = %request_id,
+                stage = "path_validation", submitted = false, status = error.status.as_u16(),
+                error_code = error.code, total_ms = started.elapsed().as_millis() as u64,
+                "合同地址修改 POST 路径校验拒绝"
+            );
+            return Err(error);
+        }
+    };
+    let result = shipping::address_modify::submit(
         &state.cfg,
         &state.upstream,
         state.save_session.as_ref(),
@@ -769,8 +790,23 @@ async fn address_modify_submit(
         &headers,
         &bytes,
     )
-    .await?;
-    Ok(Json(reply))
+    .await;
+    match &result {
+        Ok(reply) => tracing::info!(
+            target: "shipping_address_modify", ord, request_id = %request_id,
+            state = reply["state"].as_str().unwrap_or("unknown"),
+            submitted = reply["attempted"].as_bool().unwrap_or(false),
+            total_ms = started.elapsed().as_millis() as u64,
+            "合同地址修改 HTTP POST 响应"
+        ),
+        Err(error) => tracing::warn!(
+            target: "shipping_address_modify", ord, request_id = %request_id,
+            submitted = false, status = error.status.as_u16(), error_code = error.code,
+            total_ms = started.elapsed().as_millis() as u64,
+            "合同地址修改 HTTP POST 拒绝"
+        ),
+    }
+    result.map(Json)
 }
 
 async fn address_modify_lookup(

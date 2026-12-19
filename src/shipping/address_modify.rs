@@ -765,6 +765,45 @@ pub(crate) async fn submit(
     headers: &HeaderMap,
     bytes: &Bytes,
 ) -> ApiResult<Value> {
+    let started = std::time::Instant::now();
+    let request_id = serde_json::from_slice::<Value>(bytes)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("request_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
+    let mut stage = "parse";
+    let result = submit_inner(cfg, upstream, session, ord, headers, bytes, &mut stage).await;
+    match &result {
+        Ok(reply) => tracing::info!(
+            target: "shipping_address_modify", ord, request_id = %request_id, stage,
+            submitted = reply["attempted"].as_bool().unwrap_or(false),
+            state = reply["state"].as_str().unwrap_or("unknown"),
+            total_ms = started.elapsed().as_millis() as u64,
+            "合同地址修改 POST 完成"
+        ),
+        Err(error) => tracing::warn!(
+            target: "shipping_address_modify", ord, request_id = %request_id, stage,
+            submitted = stage == "upstream_save", status = error.status.as_u16(),
+            error_code = error.code, total_ms = started.elapsed().as_millis() as u64,
+            "合同地址修改 POST 拒绝或待核"
+        ),
+    }
+    result
+}
+
+async fn submit_inner(
+    cfg: &Config,
+    upstream: &Upstream,
+    session: Option<&Arc<SessionManager>>,
+    ord: u64,
+    headers: &HeaderMap,
+    bytes: &Bytes,
+    stage: &mut &'static str,
+) -> ApiResult<Value> {
     if !content_type_json(headers) {
         return Err(bad_request("Content-Type 必须为 application/json"));
     }
@@ -773,6 +812,7 @@ pub(crate) async fn submit(
         .map_err(|_| bad_request("请求体必须是合法且无重复键的 JSON"))?;
     let request: Request = serde_json::from_slice(bytes)
         .map_err(|_| bad_request("请求参数无效（未知键、缺失键或类型不符）"))?;
+    *stage = "validate_and_ledger";
     validate_request(ord, &request)?;
     validate_gate(cfg)?;
     let session = session.ok_or_else(|| ApiError::config("网关未配置合同写入账号，未提交"))?;
@@ -819,6 +859,7 @@ pub(crate) async fn submit(
     }
 
     // 写前重读来源地址并冻结全部快照字段/地区/备注。
+    *stage = "source_address_read";
     let source = resolve_source_address(
         upstream,
         request.customer_id,
@@ -829,6 +870,7 @@ pub(crate) async fn submit(
     validate_source_formal(&source)?;
 
     // 第一张 Modify 页：校验可编辑、客户、合同稳定投影与地址修订，并严格重建表单。
+    *stage = "modify_page_first_read";
     let first_page = fetch_contract_modify_context(upstream, session, ord).await?;
     check_context(&first_page, ord, &request, "pre_submit_contract_version")?;
     validate_address_columns(&first_page, true)?;
@@ -905,6 +947,7 @@ pub(crate) async fn submit(
     let (initial_form, initial_tokens) = build_strict_form(&first_page, &source)?;
 
     // 第二张 Modify 页复读：捕获读后人工修改/并发变化。
+    *stage = "modify_page_second_read";
     let second_page = fetch_contract_modify_context(upstream, session, ord).await?;
     check_context(
         &second_page,
@@ -949,6 +992,7 @@ pub(crate) async fn submit(
     }
 
     // 最终来源版本复查，防止合同读取期间来源地址被修改。
+    *stage = "source_address_recheck";
     let final_source = resolve_source_address(
         upstream,
         request.customer_id,
@@ -1052,6 +1096,7 @@ pub(crate) async fn submit(
 
     let path = contract_modify_path(ord);
     // 写请求只发送一次；绝不自动重发保存 POST。
+    *stage = "upstream_save";
     let response = upstream
         .web_post_form_once_with(session, &path, &final_form)
         .await;
