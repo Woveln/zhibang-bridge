@@ -386,7 +386,7 @@ impl Upstream {
             let bytes = response.bytes().await.context("读取智邦响应失败")?;
             let upstream_ms = started.elapsed().as_millis() as u64;
 
-            if auth_rejected(&bytes) {
+            if auth_rejected(status, content_type.as_deref(), &bytes) {
                 if caller_session.is_some() {
                     // 调用方会话失效由调用方负责重登，网关不替他换身份。
                     return Ok(ForwardResponse {
@@ -582,8 +582,48 @@ fn token_rejected(body: &[u8]) -> bool {
 }
 
 /// 移动端一次判断两种失效：token 侧（含升级后的凭证版本错误）与会话侧。
-fn auth_rejected(body: &[u8]) -> bool {
-    token_rejected(body) || session_rejected(body)
+fn auth_rejected(status: u16, content_type: Option<&str>, body: &[u8]) -> bool {
+    token_rejected(body)
+        || session_rejected(body)
+        || mobile_login_html(status, content_type, body)
+        || mobile_session_empty(status, body)
+}
+
+/// 移动端接口有时以 HTTP 200 返回登录 HTML，而不是跳转或 JSON 错误。
+fn mobile_login_html(status: u16, content_type: Option<&str>, body: &[u8]) -> bool {
+    if status != 200
+        || !content_type.is_some_and(|value| value.to_ascii_lowercase().contains("text/html"))
+    {
+        return false;
+    }
+    let text = String::from_utf8_lossy(body);
+    let lower = text.to_ascii_lowercase();
+    // 移动端目标接口约定返回 JSON，因此任何 HTML 响应都只能是登录页/会话失效页。
+    // 额外保留常见标记，便于日志与测试表达该判断依据。
+    text.trim_start().starts_with('<')
+        || lower.contains("login.ashx")
+        || text.contains("<title>登录")
+        || lower.contains("<title>login")
+        || lower.contains("name=\"username\"")
+}
+
+/// 移动端列表接口的会话拒绝信封常见为 header.status=15 且 Session 为空。
+fn mobile_session_empty(status: u16, body: &[u8]) -> bool {
+    if status != 200 {
+        return false;
+    }
+    let Ok(value) = serde_json::from_slice::<Value>(body) else {
+        return false;
+    };
+    let header = value.get("header").and_then(Value::as_object);
+    let rejected = header
+        .and_then(|header| header.get("status"))
+        .and_then(|value| value.as_u64().or_else(|| value.as_str()?.parse().ok()))
+        == Some(15);
+    let session_empty = header
+        .and_then(|header| header.get("Session").or_else(|| header.get("session")))
+        .is_none_or(|value| value.as_str().is_none_or(|text| text.trim().is_empty()));
+    rejected && session_empty
 }
 
 /// application/x-www-form-urlencoded 编码：空格编码为 %20，服务端同样接受。
@@ -945,10 +985,45 @@ mod tests {
 
     #[test]
     fn auth_rejected_is_single_predicate_for_mobile() {
-        assert!(auth_rejected(SESSION_VERSION_REJECTED.as_bytes()));
-        assert!(auth_rejected("需要登录".as_bytes()));
-        assert!(auth_rejected("token expired".as_bytes()));
-        assert!(!auth_rejected(br#"{"header":{"status":0}}"#));
+        assert!(auth_rejected(
+            200,
+            Some("application/json"),
+            SESSION_VERSION_REJECTED.as_bytes()
+        ));
+        assert!(auth_rejected(
+            200,
+            Some("application/json"),
+            "需要登录".as_bytes()
+        ));
+        assert!(auth_rejected(
+            200,
+            Some("application/json"),
+            "token expired".as_bytes()
+        ));
+        assert!(!auth_rejected(
+            200,
+            Some("application/json"),
+            br#"{"header":{"status":0}}"#
+        ));
+    }
+
+    #[test]
+    fn detects_mobile_html_login_and_empty_session_envelope() {
+        assert!(auth_rejected(
+            200,
+            Some("text/html; charset=utf-8"),
+            br#"<html><title>login</title><script src=\"/sysn/view/init/login.ashx\"></script>"#
+        ));
+        assert!(auth_rejected(
+            200,
+            Some("application/json"),
+            br#"{"header":{"status":15,"Session":""}}"#
+        ));
+        assert!(!auth_rejected(
+            200,
+            Some("application/json"),
+            br#"{"header":{"status":15,"Session":"valid"}}"#
+        ));
     }
 
     #[test]
