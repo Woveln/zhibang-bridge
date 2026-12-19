@@ -98,8 +98,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/openapi/{*path}", any(forward_openapi))
         .route("/v1/mobile/{*path}", any(forward_mobile))
         // 兼容别名：主系统把智邦地址直接指向网关时，原有路径无需改动。
-        .route("/webapi/v3/{*path}", any(forward_openapi_compat))
-        .route("/sysa/mobilephone/{*path}", any(forward_mobile_compat))
+        .route("/webapi/v3/{*path}", any(forward_openapi))
+        .route("/sysa/mobilephone/{*path}", any(forward_mobile))
         .route("/v1/raw", get(raw_page))
         .layer(middleware::from_fn_with_state(state.clone(), guard))
         .layer(middleware::from_fn(observation_cache_policy))
@@ -425,46 +425,6 @@ async fn forward_openapi(
 
 /// 移动端接口透传：/v1/mobile/salesmanage/product/billlist.asp → {base}/sysa/mobilephone/...
 async fn forward_mobile(
-    State(state): State<Arc<AppState>>,
-    Path(path): Path<String>,
-    method: Method,
-    headers: HeaderMap,
-    RawQuery(query): RawQuery,
-    body: Bytes,
-) -> ApiResult<Response> {
-    forward_to(
-        state,
-        method,
-        headers,
-        query,
-        body,
-        format!("/sysa/mobilephone/{path}"),
-        true,
-    )
-    .await
-}
-
-async fn forward_openapi_compat(
-    State(state): State<Arc<AppState>>,
-    Path(path): Path<String>,
-    method: Method,
-    headers: HeaderMap,
-    RawQuery(query): RawQuery,
-    body: Bytes,
-) -> ApiResult<Response> {
-    forward_to(
-        state,
-        method,
-        headers,
-        query,
-        body,
-        format!("/webapi/v3/{path}"),
-        false,
-    )
-    .await
-}
-
-async fn forward_mobile_compat(
     State(state): State<Arc<AppState>>,
     Path(path): Path<String>,
     method: Method,
