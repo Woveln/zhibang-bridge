@@ -787,7 +787,8 @@ pub(crate) async fn submit(
         ),
         Err(error) => tracing::warn!(
             target: "shipping_address_modify", ord, request_id = %request_id, stage,
-            submitted = stage == "upstream_save", status = error.status.as_u16(),
+            submitted = matches!(stage, "upstream_save" | "upstream_readback"),
+            status = error.status.as_u16(),
             error_code = error.code, total_ms = started.elapsed().as_millis() as u64,
             "合同地址修改 POST 拒绝或待核"
         ),
@@ -1109,6 +1110,7 @@ async fn submit_inner(
                     ShippingSaveOutcome::Saved
                 )
             {
+                *stage = "upstream_readback";
                 if slot.confirm(&pending_record).is_err() {
                     record_unknown(
                         &ledger,
