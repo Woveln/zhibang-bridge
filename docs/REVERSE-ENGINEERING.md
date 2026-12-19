@@ -717,7 +717,13 @@ def login(user, password):
   `recordcount` 第一页传 0 即可。该端点本次首次接入网关（`GET /v1/logistics-companies`）。
 - `EffectTime`、`uistate=modify`、`savetimestamp`、`b_f_sv_contractlist` 控制字符表格均未变化。
 
-### 9.3 下次升级的最小回归命令
+### 9.3 客户列表畸形 JSON 兼容
+
+2026-12-19 生产只读复现：移动端客户列表第 3 页返回 HTTP 200、text/html，响应 JSON 字符串值中含未转义 TAB，JSON 解码失败；第 1、2 页为有效 JSON。Bridge 仅对客户列表路径做兼容：原文有效 JSON 时规范 Content-Type 为 application/json；原文解码失败时，只转义 JSON 字符串内原始控制字符，并再次要求严格 JSON 解码通过。登录页、结构损坏及仍不可解析的响应保持原样，不伪装成成功。其它移动端接口不受影响。
+
+回归覆盖原始 TAB/换行、非 JSON 登录页、非法结构以及其它移动端路径。
+
+### 9.4 下次升级的最小回归命令
 
 ```bash
 # 登录 + 方案 + 字段选项
