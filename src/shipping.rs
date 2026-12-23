@@ -3281,6 +3281,44 @@ mod tests {
     }
 
     #[test]
+    fn write_snapshot_normalizes_empty_person_link_sentinel() {
+        let mut before = contract_page(vec![], "TOKEN-A", "modify").root;
+        let mut after = before.clone();
+        before["groups"][0]["fields"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"dbname":"Person2", "uitype":"linkbox", "value":""}));
+        after["groups"][0]["fields"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"dbname":"Person2", "uitype":"linkbox", "value":"0"}));
+        assert!(write_snapshot_unchanged(&before, &after));
+
+        after["groups"][0]["fields"]
+            .as_array_mut()
+            .unwrap()
+            .last_mut()
+            .unwrap()["value"] = json!("person-id-7");
+        assert!(!write_snapshot_unchanged(&before, &after));
+    }
+
+    #[test]
+    fn write_snapshot_does_not_collide_person_value_with_internal_marker() {
+        let mut blank = contract_page(vec![], "TOKEN-A", "modify").root;
+        blank["groups"][0]["fields"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"dbname":"person1", "uitype":"linkbox"}));
+        let mut marker = blank.clone();
+        marker["groups"][0]["fields"]
+            .as_array_mut()
+            .unwrap()
+            .last_mut()
+            .unwrap()["value"] = json!("s:");
+        assert!(!write_snapshot_unchanged(&blank, &marker));
+    }
+
+    #[test]
     fn state_conflict_log_contains_only_safe_diagnostic_fields() {
         use std::io::Write;
         use std::sync::{Arc, Mutex};
