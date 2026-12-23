@@ -95,6 +95,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/fields/{dbname}/options", get(field_options))
         // 物流公司实时列表：只读「设置物流公司」页。
         .route("/v1/logistics-companies", get(logistics_companies))
+        .route(
+            "/v1/products/{product_id}/invoice-types",
+            get(product_invoice_types),
+        )
         .route("/v1/openapi/{*path}", any(forward_openapi))
         .route("/v1/mobile/{*path}", any(forward_mobile))
         // 兼容别名：主系统把智邦地址直接指向网关时，原有路径无需改动。
@@ -648,6 +652,28 @@ pub(crate) fn path_positive_id(name: &str, raw: &str) -> ApiResult<u64> {
     Ok(value)
 }
 
+async fn product_invoice_types(
+    State(state): State<Arc<AppState>>,
+    Path(raw): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let product_id = path_positive_id("product_id", &raw)?;
+    let page = state
+        .upstream
+        .web_get(&format!("/SYSA/product/content.asp?ord={product_id}"))
+        .await?;
+    if page.status != 200 {
+        return Err(ApiError::upstream(format!(
+            "商品档案返回 HTTP {}",
+            page.status
+        )));
+    }
+    let types = crate::invoice_types::parse(&page.body)
+        .ok_or_else(|| ApiError::upstream("商品档案的可开具票据类型字段缺失或格式异常"))?;
+    Ok(Json(
+        json!({"ok":true,"product_id":product_id,"invoice_types":types}),
+    ))
+}
+
 /// 客户收货地址列表：GET /v1/customers/{customer_id}/shipping-addresses
 async fn customer_shipping_addresses(
     State(state): State<Arc<AppState>>,
@@ -997,6 +1023,7 @@ pub fn route_list() -> Vec<(&'static str, &'static str)> {
         ("PUT", "/v1/contracts/{ord}/shipping-address"),
         ("GET", "/v1/fields/{dbname}/options?refresh=1"),
         ("GET", "/v1/logistics-companies?refresh=1&enabled_only=1"),
+        ("GET", "/v1/products/{product_id}/invoice-types"),
         ("ANY", "/v1/openapi/{path}"),
         ("ANY", "/v1/mobile/{path}"),
         ("ANY", "/webapi/v3/{path}  (兼容别名)"),
@@ -1426,6 +1453,13 @@ mod tests {
         let app = Router::new()
             .route("/sysn/view/init/login.ashx", post(login))
             .route("/SYSA/checkin2.asp", post(checkin))
+            .route("/SYSA/product/content.asp", get(|uri: axum::http::Uri| async move {
+                match uri.query() {
+                    Some("ord=7") => r#"<td><div align="right">可开具票据类型：</div></td> <td class="gray" > &nbsp;专票&nbsp;普票 </td>"#,
+                    Some("ord=8") => r#"<td><div align="right">可开具票据类型：</div></td> <td class="gray" > </td>"#,
+                    _ => "商品不存在",
+                }
+            }))
             .route(
                 "/SYSN/view/store/sent/ExpressCompany.ashx",
                 get(page).post(list),
@@ -1452,6 +1486,32 @@ mod tests {
         let status = response.status();
         let value = response.json().await.unwrap();
         (status, value)
+    }
+
+    #[tokio::test]
+    async fn route_product_invoice_types_reads_only_the_requested_product() {
+        let upstream = fake_logistics_upstream().await;
+        let gateway = gateway_url(&upstream.base_url).await;
+        for (id, status, types) in [
+            ("7", 200, json!(["专票", "普票"])),
+            ("8", 200, json!([])),
+            ("9", 502, Value::Null),
+            ("07", 400, Value::Null),
+        ] {
+            let response = reqwest::get(format!("{gateway}/v1/products/{id}/invoice-types"))
+                .await
+                .unwrap();
+            assert_eq!(response.status().as_u16(), status);
+            let body: Value = response.json().await.unwrap();
+            if status == 200 {
+                assert_eq!(
+                    body,
+                    json!({"ok":true,"product_id":id.parse::<u64>().unwrap(),"invoice_types":types})
+                );
+            } else {
+                assert!(body.get("invoice_types").is_none());
+            }
+        }
     }
 
     #[tokio::test]
