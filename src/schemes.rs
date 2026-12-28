@@ -353,6 +353,9 @@ struct SchemeListState {
     page: SchemePageMeta,
     pageindex: u64,
     pagesize: u64,
+    headers: Value,
+    ui: Value,
+    report_id: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -378,6 +381,9 @@ impl SchemePages {
         value: &Value,
     ) -> Result<bool> {
         let meta = parse_scheme_page_meta(value)?;
+        if meta.pagecount > u64::from(CUSTOMER_SCHEME_MAX_PAGES) {
+            bail!("客户价格策略列表分页超过 {CUSTOMER_SCHEME_MAX_PAGES} 页");
+        }
         if value
             .get("page")
             .and_then(|page| page.get("pageindex"))
@@ -420,9 +426,12 @@ impl SchemePages {
 
 fn parse_scheme_list_state(html: &str) -> Result<SchemeListState> {
     let value = extract_page_params(html)?;
+    scheme_list_state(&value["listview"])
+}
+
+fn scheme_list_state(value: &Value) -> Result<SchemeListState> {
     let listview = value
-        .get("listview")
-        .and_then(Value::as_object)
+        .as_object()
         .context("客户价格策略列表页缺少 listview")?;
     let view_state = listview
         .get("viewstate")
@@ -463,6 +472,19 @@ fn parse_scheme_list_state(html: &str) -> Result<SchemeListState> {
         page,
         pageindex,
         pagesize,
+        headers: listview
+            .get("headers")
+            .cloned()
+            .context("列表缺少 headers")?,
+        ui: listview.get("ui").cloned().context("列表缺少 ui")?,
+        report_id: listview
+            .get("reportsearchrecordid")
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| v.to_string())
+            })
+            .unwrap_or_default(),
     })
 }
 
@@ -483,20 +505,62 @@ fn scheme_list_form(
         "selpos": 0, "isdbsize": true, "recordcount": recordcount,
         "pagesize": state.pagesize, "pageindex": pageindex, "pagecount": pagecount,
         "IsApplyFormuled": 1, "NullDataNeedFormuled": 0,
-        "endpos": pageindex * state.pagesize as u32 - 1,
+        "endpos": state.pagesize - 1, "startpos": null,
     });
     vec![
         ("__Command".into(), String::new()),
         ("__ViewState".into(), state.view_state.clone()),
         ("__ListViewID".into(), state.list_view_id.clone()),
-        ("__HeadersConfig".into(), "[]".into()),
+        ("__HeadersConfig".into(), state.headers.to_string()),
         ("__ListViewPageInfo".into(), page_info.to_string()),
         ("__ListViewSubtotal".into(), String::new()),
-        ("__ListViewUiInfo".into(), "{}".into()),
-        ("__SearchRecordID".into(), String::new()),
+        ("__ListViewUiInfo".into(), state.ui.to_string()),
+        ("__SearchRecordID".into(), state.report_id.clone()),
         ("__ajaxsign".into(), "1".into()),
         ("__sys_msgid".into(), "sdk_sys_ListViewCallBack".into()),
     ]
+}
+
+/// 原始 noload 壳必须先初始化报表查询，之后才有可分页的 listview viewstate。
+fn scheme_report_form(root: &Value) -> Result<Vec<(String, String)>> {
+    let lv = &root["listview"];
+    let searchs = root["searchs"].as_array().context("报表缺少 searchs")?;
+    let mut searches = Vec::new();
+    for field in searchs {
+        let name = field["dbname"].as_str().context("检索字段缺少 dbname")?;
+        let format = field["drformat"].as_str().unwrap_or("text");
+        // 全量镜像不应用页面默认日期或已保存检索，数组检索必须显式传空数组。
+        let value = if format == "array" {
+            serde_json::json!([])
+        } else {
+            Value::String(String::new())
+        };
+        searches.push(serde_json::json!({"n": name, "v": value, "t": format}));
+    }
+    Ok(vec![
+        ("__msgid".into(), "ReportCallBack".into()),
+        ("__ajaxsign".into(), "1".into()),
+        ("__Command".into(), String::new()),
+        (
+            "__ViewState".into(),
+            root["viewstate"]
+                .as_str()
+                .context("报表缺少 viewstate")?
+                .into(),
+        ),
+        ("__SortKey".into(), String::new()),
+        ("__DefSortKey".into(), String::new()),
+        ("__SearchDatas".into(), Value::Array(searches).to_string()),
+        (
+            "__UrlAttributes".into(),
+            serde_json::json!([{"n":"SearchMode","v":0,"t":""}]).to_string(),
+        ),
+        ("__ListViewUiInfo".into(), lv["ui"].to_string()),
+        ("__HeadersConfig".into(), lv["headers"].to_string()),
+        ("__TreeInfo".into(), String::new()),
+        ("__ListViewPageInfo".into(), lv["page"].to_string()),
+        ("__ListViewSubtotal".into(), String::new()),
+    ])
 }
 
 fn parse_scheme_page_meta(value: &Value) -> Result<SchemePageMeta> {
@@ -571,9 +635,34 @@ async fn fetch_scheme_ids(upstream: &Upstream) -> Result<Vec<u64>> {
     if page.status != 200 {
         bail!("客户价格策略列表页返回 HTTP {}", page.status);
     }
-    let state = parse_scheme_list_state(&page.body)?;
+    let root = extract_page_params(&page.body)?;
+    let mut state = parse_scheme_list_state(&page.body)?;
+    let mut initial = None;
+    if root["listview"]["loadstate"].as_str() == Some("noload") {
+        let form = scheme_report_form(&root)?;
+        let response = upstream
+            .web_post_form_with(upstream.session(), CUSTOMER_SCHEME_LIST_AJAX_PATH, &form)
+            .await
+            .context("初始化客户价格策略报表失败")?;
+        if response.status != 200 {
+            bail!("初始化客户价格策略报表返回 HTTP {}", response.status);
+        }
+        let value = parse_scheme_callback(&response)?;
+        let value = value.get("listview").unwrap_or(&value).clone();
+        state = scheme_list_state(&value)?;
+        initial = Some(value);
+    }
     let mut pages = SchemePages::default();
     let mut pageindex = u32::try_from(state.pageindex)?;
+    if pageindex != 1 {
+        bail!("客户价格策略初始页码不是 1");
+    }
+    if let Some(value) = initial {
+        if pages.push_page(1, state.page, &value)? {
+            return Ok(pages.ids);
+        }
+        pageindex = 2;
+    }
     loop {
         if pageindex > CUSTOMER_SCHEME_MAX_PAGES {
             bail!("客户价格策略列表分页超过 {CUSTOMER_SCHEME_MAX_PAGES} 页");
@@ -594,13 +683,27 @@ async fn fetch_scheme_ids(upstream: &Upstream) -> Result<Vec<u64>> {
                 response.status
             );
         }
-        let value: Value =
-            serde_json::from_str(&response.body).context("客户价格策略列表回调不是 JSON")?;
+        let value = parse_scheme_callback(&response)?;
         if pages.push_page(pageindex, state.page, &value)? {
             return Ok(pages.ids);
         }
         pageindex += 1;
     }
+}
+
+fn parse_scheme_callback(response: &crate::upstream::WebPage) -> Result<Value> {
+    let body = response.body.trim_start();
+    if body.starts_with("<ajaxscript>") {
+        bail!("客户价格策略列表回调返回 ajaxscript；请核对 __sys_msgid=sdk_sys_ListViewCallBack 与 listview.viewstate");
+    }
+    serde_json::from_str(body).with_context(|| {
+        format!(
+            "客户价格策略列表回调不是 JSON（HTTP {}，content-type={}，{} 字节）；请核对列表回调身份与 listview.viewstate",
+            response.status,
+            response.content_type.as_deref().unwrap_or("未知"),
+            response.body.len()
+        )
+    })
 }
 
 impl Syncer {
@@ -1146,22 +1249,62 @@ mod tests {
 
     async fn page_shell(State(state): State<FixtureState>) -> &'static str {
         *state.shell_requests.lock().await += 1;
-        r#"<script>window.PageInitParams[0]={"listview":{"id":"MainList","viewstate":"GZ$fixture","headers":[{"dbname":"ID","rowindex":99}],"page":{"recordcount":336,"pagesize":100,"pageindex":1,"pagecount":4}}};</script>"#
+        r#"<script>window.PageInitParams[0]={"listview":{"id":"MainList","viewstate":"GZ$fixture","headers":[{"dbname":"ID","rowindex":99}],"ui":{},"loadstate":"noload","rows":[],"page":{"selpos":0,"recordcount":0,"pagesize":100,"pageindex":1,"pagecount":0}},"viewstate":"GZ$report-fixture","searchs":[{"dbname":"IsOpen","drformat":"array"},{"dbname":"InDate","drformat":"range"},{"dbname":"SearchValue","drformat":"text"}]};</script>"#
     }
 
     async fn page_callback(
         State(state): State<FixtureState>,
         Form(form): Form<std::collections::HashMap<String, String>>,
     ) -> impl IntoResponse {
+        if form.get("__msgid").map(String::as_str) == Some("ReportCallBack") {
+            assert_eq!(form["__ViewState"], "GZ$report-fixture");
+            assert_eq!(form["__Command"], "");
+            let search: Value = serde_json::from_str(&form["__SearchDatas"]).unwrap();
+            assert_eq!(
+                search,
+                serde_json::json!([
+                    {"n":"IsOpen","v":[],"t":"array"},
+                    {"n":"InDate","v":"","t":"range"},
+                    {"n":"SearchValue","v":"","t":"text"}
+                ])
+            );
+            let page: Value = serde_json::from_str(&form["__ListViewPageInfo"]).unwrap();
+            assert_eq!(page["pagecount"], 0);
+            assert_eq!(page["recordcount"], 0);
+            state.requested_pages.lock().await.push(1);
+            if state.fail_page == Some(1) {
+                return (
+                    axum::http::StatusCode::OK,
+                    "<html>fixture initialization error</html>".into(),
+                );
+            }
+            let mut value: Value =
+                serde_json::from_str(include_str!("fixtures/price-schemes/page-1.json")).unwrap();
+            value["viewstate"] = "GZ$initialized".into();
+            value["id"] = "MainList".into();
+            value["ui"] = serde_json::json!({"fixture":true});
+            value["reportsearchrecordid"] = 0.into();
+            return (axum::http::StatusCode::OK, value.to_string());
+        }
+        if form.get("__sys_msgid").map(String::as_str) != Some("sdk_sys_ListViewCallBack") {
+            return (
+                axum::http::StatusCode::OK,
+                r#"<ajaxscript>app.LoadCssFile("fixture.css");</ajaxscript>"#.to_string(),
+            );
+        }
         let info: Value = serde_json::from_str(&form["__ListViewPageInfo"]).unwrap();
         let pageindex = info["pageindex"].as_u64().unwrap();
         assert_eq!(form["__Command"], "");
-        assert_eq!(form["__ViewState"], "GZ$fixture");
+        assert_eq!(form["__ViewState"], "GZ$initialized");
         assert_eq!(form["__ListViewID"], "MainList");
-        assert_eq!(form["__HeadersConfig"], "[]");
+        assert_eq!(
+            serde_json::from_str::<Value>(&form["__HeadersConfig"]).unwrap(),
+            serde_json::from_str::<Value>(include_str!("fixtures/price-schemes/page-1.json"))
+                .unwrap()["headers"]
+        );
         assert_eq!(form["__ListViewSubtotal"], "");
-        assert_eq!(form["__ListViewUiInfo"], "{}");
-        assert_eq!(form["__SearchRecordID"], "");
+        assert_eq!(form["__ListViewUiInfo"], r#"{"fixture":true}"#);
+        assert_eq!(form["__SearchRecordID"], "0");
         assert_eq!(form["__ajaxsign"], "1");
         assert_eq!(form["__sys_msgid"], "sdk_sys_ListViewCallBack");
         assert_eq!(info["isdbsize"], true);
@@ -1169,7 +1312,7 @@ mod tests {
         assert_eq!(info["pageindex"], pageindex);
         assert_eq!(info["recordcount"], 336);
         assert_eq!(info["pagecount"], 4);
-        assert_eq!(info["endpos"], pageindex * 100 - 1);
+        assert_eq!(info["endpos"], 99);
         state.requested_pages.lock().await.push(pageindex);
         if state.fail_page == Some(pageindex) {
             return (
@@ -1177,18 +1320,14 @@ mod tests {
                 "fixture callback error".to_string(),
             );
         }
-        let ids: Vec<u64> = match pageindex {
-            1 => (1..=100).collect(),
-            2 => (101..=200).collect(),
-            3 => (201..=300).collect(),
-            4 => (301..=336).collect(),
-            _ => vec![],
+        let body = match pageindex {
+            1 => include_str!("fixtures/price-schemes/page-1.json"),
+            2 => include_str!("fixtures/price-schemes/page-2.json"),
+            3 => include_str!("fixtures/price-schemes/page-3.json"),
+            4 => include_str!("fixtures/price-schemes/page-4.json"),
+            _ => panic!("unexpected page {pageindex}"),
         };
-        (axum::http::StatusCode::OK, serde_json::json!({
-            "headers": [{"dbname": "ID"}],
-            "rows": ids.iter().map(|id| vec![serde_json::json!(id)]).collect::<Vec<_>>(),
-            "page": {"recordcount": 336, "pagesize": 100, "pageindex": pageindex, "pagecount": 4}
-        }).to_string())
+        (axum::http::StatusCode::OK, body.to_string())
     }
 
     async fn run_list_fixture(fail_page: Option<u64>) -> Result<(Result<Vec<u64>>, Vec<u64>)> {
@@ -1227,9 +1366,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scheme_callback_requires_exact_message_key() {
+        for message in [None, Some("wrong_callback")] {
+            let mut form = std::collections::HashMap::new();
+            if let Some(message) = message {
+                form.insert("__sys_msgid".into(), message.into());
+            }
+            let state = FixtureState {
+                shell_requests: Arc::new(tokio::sync::Mutex::new(0)),
+                requested_pages: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+                fail_page: None,
+            };
+            let response = page_callback(State(state), Form(form))
+                .await
+                .into_response();
+            let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let page = crate::upstream::WebPage {
+                status: 200,
+                content_type: Some("application/json; charset=utf-8".into()),
+                body: String::from_utf8(bytes.to_vec()).unwrap(),
+                elapsed_ms: 0,
+            };
+            let error = parse_scheme_callback(&page).unwrap_err().to_string();
+            assert!(error.contains("ajaxscript"));
+            assert!(error.contains("sdk_sys_ListViewCallBack"));
+            assert!(!error.contains("fixture.css"));
+        }
+    }
+
+    #[test]
+    fn scheme_callback_rejects_html_without_disclosing_body() {
+        let response = crate::upstream::WebPage {
+            status: 200,
+            content_type: Some("text/html".into()),
+            body: "<!Doctype html><html>private fixture text</html>".into(),
+            elapsed_ms: 0,
+        };
+        let error = parse_scheme_callback(&response).unwrap_err().to_string();
+        assert!(error.contains("text/html"));
+        assert!(!error.contains("private fixture text"));
+    }
+
+    #[test]
+    fn scheme_list_uses_listview_state_instead_of_page_state() {
+        let html = r#"<script>window.PageInitParams[0]={"viewstate":"page-level-decoy","listview":{"id":"MainList","viewstate":"list-level-fixture","headers":[],"ui":{},"page":{"recordcount":336,"pagesize":100,"pageindex":1,"pagecount":4}}};</script>"#;
+        let state = parse_scheme_list_state(html).unwrap();
+        let form = scheme_list_form(&state, 1, 336, 4);
+        assert_eq!(
+            form.iter().find(|(key, _)| key == "__ViewState").unwrap().1,
+            "list-level-fixture"
+        );
+        assert_eq!(
+            form.iter().find(|(key, _)| key == "__sys_msgid").unwrap().1,
+            "sdk_sys_ListViewCallBack"
+        );
+    }
+
+    #[tokio::test]
+    async fn scheme_list_initialization_failure_returns_no_ids() {
+        let (result, requested) = run_list_fixture(Some(1)).await.unwrap();
+        assert!(result.is_err());
+        assert_eq!(requested, vec![1]);
+    }
+
+    #[tokio::test]
     async fn scheme_list_reads_second_and_terminal_pages() {
         let (ids, requested_pages) = run_list_fixture(None).await.unwrap();
-        assert_eq!(ids.unwrap(), (1..=336).collect::<Vec<_>>());
+        assert_eq!(ids.unwrap(), (100001..=100336).collect::<Vec<_>>());
         assert_eq!(requested_pages, vec![1, 2, 3, 4]);
     }
 
@@ -1289,6 +1494,9 @@ mod tests {
             },
             pageindex: 1,
             pagesize: 100,
+            headers: serde_json::json!([]),
+            ui: serde_json::json!({}),
+            report_id: String::new(),
         };
         let form = scheme_list_form(&state, 2, 120, 2);
         let page: Value = serde_json::from_str(
@@ -1301,7 +1509,7 @@ mod tests {
         .unwrap();
         assert_eq!(page["pageindex"], 2);
         assert_eq!(page["recordcount"], 120);
-        assert_eq!(page["endpos"], 199);
+        assert_eq!(page["endpos"], 99);
         assert_eq!(page["pagesize"], 100);
         assert_eq!(CUSTOMER_SCHEME_MAX_PAGES, 50);
     }
