@@ -381,6 +381,9 @@ impl SchemePages {
         value: &Value,
     ) -> Result<bool> {
         let meta = parse_scheme_page_meta(value)?;
+        if requested_pageindex == 0 || u64::from(requested_pageindex) > meta.pagecount.max(1) {
+            bail!("客户价格策略列表请求页码超出范围");
+        }
         if meta.pagecount > u64::from(CUSTOMER_SCHEME_MAX_PAGES) {
             bail!("客户价格策略列表分页超过 {CUSTOMER_SCHEME_MAX_PAGES} 页");
         }
@@ -396,7 +399,7 @@ impl SchemePages {
             || meta.pagecount != expected.pagecount
             || meta.pagesize != expected.pagesize
         {
-            bail!("客户价格策略列表回调分页总数与页面壳不一致");
+            bail!("客户价格策略列表回调分页信息与首次回调不一致");
         }
         if let Some(recordcount) = self.recordcount {
             if recordcount != meta.recordcount || self.pagecount != Some(meta.pagecount) {
@@ -406,7 +409,18 @@ impl SchemePages {
             self.recordcount = Some(meta.recordcount);
             self.pagecount = Some(meta.pagecount);
         }
-        for id in scheme_ids_from_page(value)? {
+        if u64::from(requested_pageindex) != self.ids.len() as u64 / meta.pagesize + 1 {
+            bail!("客户价格策略列表页序不连续");
+        }
+        let ids = scheme_ids_from_page(value)?;
+        let expected_rows = meta
+            .recordcount
+            .saturating_sub((u64::from(requested_pageindex) - 1) * meta.pagesize)
+            .min(meta.pagesize);
+        if ids.len() as u64 != expected_rows {
+            bail!("客户价格策略列表行数与分页信息不一致");
+        }
+        for id in ids {
             if !self.seen.insert(id) {
                 bail!("客户价格策略列表分页出现重复 ID {id}");
             }
@@ -505,7 +519,7 @@ fn scheme_list_form(
         "selpos": 0, "isdbsize": true, "recordcount": recordcount,
         "pagesize": state.pagesize, "pageindex": pageindex, "pagecount": pagecount,
         "IsApplyFormuled": 1, "NullDataNeedFormuled": 0,
-        "endpos": u64::from(pageindex) * state.pagesize - 1, "startpos": null,
+        "endpos": state.pagesize - 1, "startpos": null,
     });
     vec![
         ("__Command".into(), String::new()),
@@ -582,6 +596,9 @@ fn parse_scheme_page_meta(value: &Value) -> Result<SchemePageMeta> {
     }
     if recordcount > 0 && pagecount == 0 {
         bail!("客户价格策略列表 recordcount 非零但 pagecount 为零");
+    }
+    if pagecount != recordcount.div_ceil(pagesize) {
+        bail!("客户价格策略列表 pagecount 与 recordcount/pagesize 不一致");
     }
     Ok(SchemePageMeta {
         recordcount,
@@ -683,7 +700,7 @@ async fn fetch_scheme_ids(upstream: &Upstream) -> Result<Vec<u64>> {
             );
         }
         let value = parse_scheme_callback(&response)?;
-        if pages.ids.is_empty() {
+        if pages.recordcount.is_none() {
             expected_page = parse_scheme_page_meta(&value)?;
             state.page = expected_page;
             state.pagesize = expected_page.pagesize;
@@ -1282,9 +1299,7 @@ mod tests {
                     "<html>fixture initialization error</html>".into(),
                 );
             }
-            let mut value: Value =
-                serde_json::from_str(include_str!("fixtures/price-schemes/page-1.json")).unwrap();
-            value["page"]["pagesize"] = 10.into();
+            let mut value = synthetic_scheme_page(1);
             value["viewstate"] = "GZ$initialized".into();
             value["id"] = "MainList".into();
             value["ui"] = serde_json::json!({"fixture":true});
@@ -1304,8 +1319,7 @@ mod tests {
         assert_eq!(form["__ListViewID"], "MainList");
         assert_eq!(
             serde_json::from_str::<Value>(&form["__HeadersConfig"]).unwrap(),
-            serde_json::from_str::<Value>(include_str!("fixtures/price-schemes/page-1.json"))
-                .unwrap()["headers"]
+            serde_json::json!([{"dbname":"ID"}])
         );
         assert_eq!(form["__ListViewSubtotal"], "");
         assert_eq!(form["__ListViewUiInfo"], r#"{"fixture":true}"#);
@@ -1316,8 +1330,8 @@ mod tests {
         assert_eq!(info["pagesize"], 10);
         assert_eq!(info["pageindex"], pageindex);
         assert_eq!(info["recordcount"], 336);
-        assert_eq!(info["pagecount"], 4);
-        assert_eq!(info["endpos"], pageindex * 10 - 1);
+        assert_eq!(info["pagecount"], 34);
+        assert_eq!(info["endpos"], 9);
         state.requested_pages.lock().await.push(pageindex);
         if state.fail_page == Some(pageindex) {
             return (
@@ -1325,16 +1339,23 @@ mod tests {
                 "fixture callback error".to_string(),
             );
         }
-        let body = match pageindex {
-            1 => include_str!("fixtures/price-schemes/page-1.json"),
-            2 => include_str!("fixtures/price-schemes/page-2.json"),
-            3 => include_str!("fixtures/price-schemes/page-3.json"),
-            4 => include_str!("fixtures/price-schemes/page-4.json"),
-            _ => panic!("unexpected page {pageindex}"),
-        };
-        let mut value: Value = serde_json::from_str(body).unwrap();
-        value["page"]["pagesize"] = 10.into();
-        (axum::http::StatusCode::OK, value.to_string())
+        (
+            axum::http::StatusCode::OK,
+            synthetic_scheme_page(pageindex).to_string(),
+        )
+    }
+
+    // 合成 ID 与实际受控回放的 336/10/34 分页结构，不含业务行。
+    fn synthetic_scheme_page(pageindex: u64) -> Value {
+        assert!((1..=34).contains(&pageindex));
+        let start = (pageindex - 1) * 10;
+        let rows: Vec<_> = (start..(start + 10).min(336))
+            .map(|index| serde_json::json!([100001 + index]))
+            .collect();
+        serde_json::json!({
+            "headers": [{"dbname":"ID"}], "rows": rows,
+            "page": {"recordcount":336,"pagesize":10,"pageindex":pageindex,"pagecount":34}
+        })
     }
 
     async fn run_list_fixture(fail_page: Option<u64>) -> Result<(Result<Vec<u64>>, Vec<u64>)> {
@@ -1363,12 +1384,26 @@ mod tests {
             cfg.clone(),
             http.clone(),
         ));
-        let upstream = Upstream::new(cfg, http, session);
+        let upstream = Arc::new(Upstream::new(cfg.clone(), http, session));
         let result = fetch_scheme_ids(&upstream).await;
         let requested_pages = state.requested_pages.lock().await.clone();
+        if fail_page == Some(3) {
+            let dir = TempStateDir::new("page-three-failure");
+            let mirror = Mirror::new(dir.path());
+            let old_time = Utc::now() - chrono::Duration::seconds(60);
+            mirror
+                .replace(vec![test_scheme(3, "旧方案")], old_time)
+                .await?;
+            let disk_before = std::fs::read(&mirror.path)?;
+            let syncer = Syncer::new(cfg, upstream, mirror.clone());
+            assert!(syncer.refresh("page-three-failure").await.is_err());
+            assert_eq!(mirror.snapshot().await.refreshed_at, Some(old_time));
+            assert_eq!(mirror.snapshot().await.schemes[0].id, 3);
+            assert_eq!(std::fs::read(&mirror.path)?, disk_before);
+        }
         let shell_requests = *state.shell_requests.lock().await;
         server.abort();
-        assert_eq!(shell_requests, 1);
+        assert_eq!(shell_requests, if fail_page == Some(3) { 2 } else { 1 });
         Ok((result, requested_pages))
     }
 
@@ -1439,10 +1474,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn scheme_list_reads_second_and_terminal_pages() {
+    async fn scheme_list_reads_all_34_pages_with_ten_rows_and_six_terminal_rows() {
         let (ids, requested_pages) = run_list_fixture(None).await.unwrap();
         assert_eq!(ids.unwrap(), (100001..=100336).collect::<Vec<_>>());
-        assert_eq!(requested_pages, vec![1, 2, 3, 4]);
+        assert_eq!(requested_pages, (1..=34).collect::<Vec<_>>());
     }
 
     #[tokio::test]
@@ -1467,26 +1502,77 @@ mod tests {
         let first = serde_json::json!({
             "headers": [{"dbname": "ID"}],
             "rows": [[1], [2]],
-            "page": {"recordcount": 3, "pagesize": 100, "pageindex": 1, "pagecount": 2}
+            "page": {"recordcount": 3, "pagesize": 2, "pageindex": 1, "pagecount": 2}
         });
         let expected = SchemePageMeta {
             recordcount: 3,
             pagecount: 2,
-            pagesize: 100,
+            pagesize: 2,
         };
         assert!(!pages.push_page(1, expected, &first).unwrap());
         let wrong_index = serde_json::json!({
             "headers": [{"dbname": "ID"}],
             "rows": [[3]],
-            "page": {"recordcount": 3, "pagesize": 100, "pageindex": 3, "pagecount": 2}
+            "page": {"recordcount": 3, "pagesize": 2, "pageindex": 3, "pagecount": 2}
         });
         assert!(pages.push_page(2, expected, &wrong_index).is_err());
         let partial = serde_json::json!({
             "headers": [{"dbname": "ID"}],
             "rows": [],
-            "page": {"recordcount": 3, "pagesize": 100, "pageindex": 2, "pagecount": 2}
+            "page": {"recordcount": 3, "pagesize": 2, "pageindex": 2, "pagecount": 2}
         });
         assert!(pages.push_page(2, expected, &partial).is_err());
+    }
+
+    #[test]
+    fn scheme_list_rejects_inconsistent_counts_rows_duplicates_and_page_order() {
+        let valid = synthetic_scheme_page(1);
+        let expected = parse_scheme_page_meta(&valid).unwrap();
+        for field in ["pagecount", "recordcount", "pagesize"] {
+            let mut changed = valid.clone();
+            changed["page"][field] = 4.into();
+            assert!(SchemePages::default()
+                .push_page(1, expected, &changed)
+                .is_err());
+        }
+        let mut short = valid.clone();
+        short["rows"].as_array_mut().unwrap().pop();
+        assert!(SchemePages::default()
+            .push_page(1, expected, &short)
+            .is_err());
+        let mut pages = SchemePages::default();
+        pages.push_page(1, expected, &valid).unwrap();
+        for field in ["recordcount", "pagecount", "pagesize"] {
+            let mut changed = synthetic_scheme_page(2);
+            changed["page"][field] = 4.into();
+            assert!(pages.push_page(2, expected, &changed).is_err());
+        }
+        assert!(pages
+            .push_page(3, expected, &synthetic_scheme_page(3))
+            .is_err());
+        let mut duplicate = synthetic_scheme_page(2);
+        duplicate["rows"][0] = valid["rows"][0].clone();
+        assert!(pages.push_page(2, expected, &duplicate).is_err());
+    }
+
+    #[test]
+    fn scheme_list_empty_page_requires_consistent_metadata_and_rows() {
+        let empty = serde_json::json!({
+            "headers":[{"dbname":"ID"}], "rows":[],
+            "page":{"recordcount":0,"pagesize":10,"pageindex":1,"pagecount":0}
+        });
+        let expected = parse_scheme_page_meta(&empty).unwrap();
+        assert!(SchemePages::default()
+            .push_page(1, expected, &empty)
+            .unwrap());
+        let mut invalid = empty.clone();
+        invalid["page"]["pagecount"] = 1.into();
+        assert!(parse_scheme_page_meta(&invalid).is_err());
+        invalid = empty;
+        invalid["rows"] = serde_json::json!([[100001]]);
+        assert!(SchemePages::default()
+            .push_page(1, expected, &invalid)
+            .is_err());
     }
 
     #[test]
@@ -1516,7 +1602,7 @@ mod tests {
         .unwrap();
         assert_eq!(page["pageindex"], 2);
         assert_eq!(page["recordcount"], 120);
-        assert_eq!(page["endpos"], 199);
+        assert_eq!(page["endpos"], 99);
         assert_eq!(page["pagesize"], 100);
         assert_eq!(CUSTOMER_SCHEME_MAX_PAGES, 50);
     }
