@@ -2,7 +2,7 @@
 //!
 //! 数据来源是智邦 Web 端方案详情页内联的 window.PageInitParams[0]（详见 docs/REVERSE-ENGINEERING.md）。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -16,6 +16,13 @@ use tokio::sync::RwLock;
 use crate::config::Config;
 use crate::crypto;
 use crate::upstream::Upstream;
+
+const CUSTOMER_SCHEME_LIST_PATH: &str =
+    "/SYSN/view/sales/ladderPrice/CustomerPriceSchemesList.ashx";
+const CUSTOMER_SCHEME_LIST_AJAX_PATH: &str =
+    "/SYSN/view/sales/ladderPrice/CustomerPriceSchemesList.ashx?jax=zb";
+const CUSTOMER_SCHEME_PAGE_SIZE: u32 = 100;
+const CUSTOMER_SCHEME_MAX_PAGES: u32 = 50;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UnitOption {
@@ -339,6 +346,263 @@ pub struct Syncer {
     mirror: Arc<Mirror>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SchemeListState {
+    view_state: String,
+    list_view_id: String,
+    page: SchemePageMeta,
+    pageindex: u64,
+    pagesize: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SchemePageMeta {
+    recordcount: u64,
+    pagecount: u64,
+    pagesize: u64,
+}
+
+#[derive(Default)]
+struct SchemePages {
+    ids: Vec<u64>,
+    seen: HashSet<u64>,
+    recordcount: Option<u64>,
+    pagecount: Option<u64>,
+}
+
+impl SchemePages {
+    fn push_page(
+        &mut self,
+        requested_pageindex: u32,
+        expected: SchemePageMeta,
+        value: &Value,
+    ) -> Result<bool> {
+        let meta = parse_scheme_page_meta(value)?;
+        if value
+            .get("page")
+            .and_then(|page| page.get("pageindex"))
+            .and_then(Value::as_u64)
+            != Some(u64::from(requested_pageindex))
+        {
+            bail!("客户价格策略列表响应页码与请求不一致");
+        }
+        if meta.recordcount != expected.recordcount
+            || meta.pagecount != expected.pagecount
+            || meta.pagesize != expected.pagesize
+        {
+            bail!("客户价格策略列表回调分页总数与页面壳不一致");
+        }
+        if let Some(recordcount) = self.recordcount {
+            if recordcount != meta.recordcount || self.pagecount != Some(meta.pagecount) {
+                bail!("客户价格策略列表分页总数在翻页时变化");
+            }
+        } else {
+            self.recordcount = Some(meta.recordcount);
+            self.pagecount = Some(meta.pagecount);
+        }
+        for id in scheme_ids_from_page(value)? {
+            if !self.seen.insert(id) {
+                bail!("客户价格策略列表分页出现重复 ID {id}");
+            }
+            self.ids.push(id);
+        }
+        let complete = u64::from(requested_pageindex) >= meta.pagecount;
+        if complete && self.ids.len() as u64 != self.recordcount.unwrap_or(0) {
+            bail!(
+                "客户价格策略列表读取 {} 条，recordcount={}，分页不完整",
+                self.ids.len(),
+                self.recordcount.unwrap_or(0)
+            );
+        }
+        Ok(complete)
+    }
+}
+
+fn parse_scheme_list_state(html: &str) -> Result<SchemeListState> {
+    let value = extract_page_params(html)?;
+    let listview = value
+        .get("listview")
+        .and_then(Value::as_object)
+        .context("客户价格策略列表页缺少 listview")?;
+    let view_state = listview
+        .get("viewstate")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .context("客户价格策略列表页缺少 viewstate")?
+        .trim()
+        .to_string();
+    let list_view_id = listview
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .context("客户价格策略列表页缺少 listview id")?
+        .trim()
+        .to_string();
+    let page_value = listview
+        .get("page")
+        .context("客户价格策略列表页缺少 listview.page 分页信息")?;
+    let page = SchemePageMeta {
+        recordcount: page_number(page_value, "recordcount")?,
+        pagecount: page_number(page_value, "pagecount")?,
+        pagesize: page_number(page_value, "pagesize")?,
+    };
+    let pageindex = page_number(page_value, "pageindex")?;
+    let pagesize = page.pagesize;
+    if pagesize == 0 || pagesize > u64::from(CUSTOMER_SCHEME_PAGE_SIZE) {
+        bail!("客户价格策略列表壳 pagesize={pagesize}，分页参数异常");
+    }
+    if (page.recordcount > 0 && page.pagecount == 0)
+        || pageindex == 0
+        || pageindex > page.pagecount.max(1)
+    {
+        bail!("客户价格策略列表壳分页信息不一致");
+    }
+    Ok(SchemeListState {
+        view_state,
+        list_view_id,
+        page,
+        pageindex,
+        pagesize,
+    })
+}
+
+fn page_number(value: &Value, name: &str) -> Result<u64> {
+    value
+        .get(name)
+        .and_then(Value::as_u64)
+        .with_context(|| format!("客户价格策略分页信息缺少有效 {name}"))
+}
+
+fn scheme_list_form(
+    state: &SchemeListState,
+    pageindex: u32,
+    recordcount: u64,
+    pagecount: u64,
+) -> Vec<(String, String)> {
+    let page_info = serde_json::json!({
+        "selpos": 0, "isdbsize": true, "recordcount": recordcount,
+        "pagesize": state.pagesize, "pageindex": pageindex, "pagecount": pagecount,
+        "IsApplyFormuled": 1, "NullDataNeedFormuled": 0,
+        "endpos": pageindex * state.pagesize as u32 - 1,
+    });
+    vec![
+        ("__Command".into(), String::new()),
+        ("__ViewState".into(), state.view_state.clone()),
+        ("__ListViewID".into(), state.list_view_id.clone()),
+        ("__HeadersConfig".into(), "[]".into()),
+        ("__ListViewPageInfo".into(), page_info.to_string()),
+        ("__ListViewSubtotal".into(), String::new()),
+        ("__ListViewUiInfo".into(), "{}".into()),
+        ("__SearchRecordID".into(), String::new()),
+        ("__ajaxsign".into(), "1".into()),
+        ("__sys_msgid".into(), "sdk_sys_ListViewCallBack".into()),
+    ]
+}
+
+fn parse_scheme_page_meta(value: &Value) -> Result<SchemePageMeta> {
+    let page = value
+        .get("page")
+        .and_then(Value::as_object)
+        .context("客户价格策略列表响应缺少 page 分页信息")?;
+    let number = |name: &str| {
+        page.get(name)
+            .and_then(Value::as_u64)
+            .with_context(|| format!("客户价格策略列表 page 缺少有效 {name}"))
+    };
+    let recordcount = number("recordcount")?;
+    let pagecount = number("pagecount")?;
+    let pagesize = number("pagesize")?;
+    if pagesize != u64::from(CUSTOMER_SCHEME_PAGE_SIZE) {
+        bail!(
+            "客户价格策略列表分页变化：响应 pagesize={pagesize}，页面壳为 {expected_pagesize}",
+            expected_pagesize = u64::from(CUSTOMER_SCHEME_PAGE_SIZE)
+        );
+    }
+    if pagesize == 0 || pagesize > u64::from(CUSTOMER_SCHEME_PAGE_SIZE) {
+        bail!("客户价格策略列表 pagesize={pagesize}，分页参数异常");
+    }
+    if recordcount > 0 && pagecount == 0 {
+        bail!("客户价格策略列表 recordcount 非零但 pagecount 为零");
+    }
+    Ok(SchemePageMeta {
+        recordcount,
+        pagecount,
+        pagesize,
+    })
+}
+
+fn scheme_ids_from_page(value: &Value) -> Result<Vec<u64>> {
+    let headers = value
+        .get("headers")
+        .and_then(Value::as_array)
+        .context("客户价格策略列表响应缺少 headers")?;
+    let id_index = headers
+        .iter()
+        .position(|header| header.get("dbname").and_then(Value::as_str) == Some("ID"))
+        .context("客户价格策略列表响应缺少 ID 列")?;
+    let rows = value
+        .get("rows")
+        .and_then(Value::as_array)
+        .context("客户价格策略列表响应缺少 rows")?;
+    rows.iter()
+        .enumerate()
+        .map(|(index, row)| {
+            let cell = row
+                .as_array()
+                .and_then(|cells| cells.get(id_index))
+                .with_context(|| format!("客户价格策略列表第 {} 行缺少 ID", index + 1))?;
+            let id = match cell {
+                Value::Number(number) => number.as_u64(),
+                Value::String(text) => text.trim().parse().ok(),
+                _ => None,
+            }
+            .filter(|id| *id > 0)
+            .with_context(|| format!("客户价格策略列表第 {} 行 ID 无效", index + 1))?;
+            Ok(id)
+        })
+        .collect()
+}
+
+async fn fetch_scheme_ids(upstream: &Upstream) -> Result<Vec<u64>> {
+    let page = upstream
+        .web_get(CUSTOMER_SCHEME_LIST_PATH)
+        .await
+        .context("抓取智邦客户价格策略列表页失败")?;
+    if page.status != 200 {
+        bail!("客户价格策略列表页返回 HTTP {}", page.status);
+    }
+    let state = parse_scheme_list_state(&page.body)?;
+    let mut pages = SchemePages::default();
+    let mut pageindex = u32::try_from(state.pageindex)?;
+    loop {
+        if pageindex > CUSTOMER_SCHEME_MAX_PAGES {
+            bail!("客户价格策略列表分页超过 {CUSTOMER_SCHEME_MAX_PAGES} 页");
+        }
+        let form = scheme_list_form(
+            &state,
+            pageindex,
+            pages.recordcount.unwrap_or(state.page.recordcount),
+            pages.pagecount.unwrap_or(state.page.pagecount),
+        );
+        let response = upstream
+            .web_post_form_with(upstream.session(), CUSTOMER_SCHEME_LIST_AJAX_PATH, &form)
+            .await
+            .with_context(|| format!("抓取智邦客户价格策略列表第 {pageindex} 页失败"))?;
+        if response.status != 200 {
+            bail!(
+                "客户价格策略列表第 {pageindex} 页返回 HTTP {}",
+                response.status
+            );
+        }
+        let value: Value =
+            serde_json::from_str(&response.body).context("客户价格策略列表回调不是 JSON")?;
+        if pages.push_page(pageindex, state.page, &value)? {
+            return Ok(pages.ids);
+        }
+        pageindex += 1;
+    }
+}
+
 impl Syncer {
     pub fn new(cfg: Arc<Config>, upstream: Arc<Upstream>, mirror: Arc<Mirror>) -> Self {
         Self {
@@ -363,7 +627,33 @@ impl Syncer {
     async fn collect(&self) -> Collected {
         let ids: Vec<u32> = match &self.cfg.scheme_ids {
             Some(ids) => ids.clone(),
-            None => (1..=self.cfg.scheme_scan_max_id).collect(),
+            None => match fetch_scheme_ids(&self.upstream).await {
+                Ok(ids) => match ids
+                    .into_iter()
+                    .map(u32::try_from)
+                    .collect::<Result<Vec<_>, _>>()
+                {
+                    Ok(ids) => ids,
+                    Err(err) => {
+                        return Collected {
+                            scanned: 0,
+                            schemes: Vec::new(),
+                            skipped: 0,
+                            failures: 1,
+                            failure_samples: vec![format!("客户价格策略 Id 超出支持范围: {err}")],
+                        }
+                    }
+                },
+                Err(err) => {
+                    return Collected {
+                        scanned: 0,
+                        schemes: Vec::new(),
+                        skipped: 0,
+                        failures: 1,
+                        failure_samples: vec![format!("客户价格策略列表: {err:#}")],
+                    }
+                }
+            },
         };
         let mut collected = Collected {
             scanned: ids.len(),
@@ -826,6 +1116,195 @@ pub fn decimal_to_e4(raw: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::{
+        extract::State,
+        http::header,
+        response::IntoResponse,
+        routing::{get, post},
+        Form, Router,
+    };
+    use std::net::SocketAddr;
+    use tokio::net::TcpListener;
+
+    #[derive(Clone)]
+    struct FixtureState {
+        shell_requests: Arc<tokio::sync::Mutex<usize>>,
+        requested_pages: Arc<tokio::sync::Mutex<Vec<u64>>>,
+        fail_page: Option<u64>,
+    }
+
+    async fn login_callback() -> &'static str {
+        r#"{"result":0,"message":"fixture-login-sign-long-enough"}"#
+    }
+
+    async fn checkin_callback() -> impl IntoResponse {
+        (
+            [(header::SET_COOKIE, "FixtureSession=valid; Path=/")],
+            "登录成功",
+        )
+    }
+
+    async fn page_shell(State(state): State<FixtureState>) -> &'static str {
+        *state.shell_requests.lock().await += 1;
+        r#"<script>window.PageInitParams[0]={"listview":{"id":"MainList","viewstate":"GZ$fixture","headers":[{"dbname":"ID","rowindex":99}],"page":{"recordcount":336,"pagesize":100,"pageindex":1,"pagecount":4}}};</script>"#
+    }
+
+    async fn page_callback(
+        State(state): State<FixtureState>,
+        Form(form): Form<std::collections::HashMap<String, String>>,
+    ) -> impl IntoResponse {
+        let info: Value = serde_json::from_str(&form["__ListViewPageInfo"]).unwrap();
+        let pageindex = info["pageindex"].as_u64().unwrap();
+        assert_eq!(form["__Command"], "");
+        assert_eq!(form["__ViewState"], "GZ$fixture");
+        assert_eq!(form["__ListViewID"], "MainList");
+        assert_eq!(form["__HeadersConfig"], "[]");
+        assert_eq!(form["__ListViewSubtotal"], "");
+        assert_eq!(form["__ListViewUiInfo"], "{}");
+        assert_eq!(form["__SearchRecordID"], "");
+        assert_eq!(form["__ajaxsign"], "1");
+        assert_eq!(form["__sys_msgid"], "sdk_sys_ListViewCallBack");
+        assert_eq!(info["isdbsize"], true);
+        assert_eq!(info["pagesize"], 100);
+        assert_eq!(info["pageindex"], pageindex);
+        assert_eq!(info["recordcount"], 336);
+        assert_eq!(info["pagecount"], 4);
+        assert_eq!(info["endpos"], pageindex * 100 - 1);
+        state.requested_pages.lock().await.push(pageindex);
+        if state.fail_page == Some(pageindex) {
+            return (
+                axum::http::StatusCode::BAD_GATEWAY,
+                "fixture callback error".to_string(),
+            );
+        }
+        let ids: Vec<u64> = match pageindex {
+            1 => (1..=100).collect(),
+            2 => (101..=200).collect(),
+            3 => (201..=300).collect(),
+            4 => (301..=336).collect(),
+            _ => vec![],
+        };
+        (axum::http::StatusCode::OK, serde_json::json!({
+            "headers": [{"dbname": "ID"}],
+            "rows": ids.iter().map(|id| vec![serde_json::json!(id)]).collect::<Vec<_>>(),
+            "page": {"recordcount": 336, "pagesize": 100, "pageindex": pageindex, "pagecount": 4}
+        }).to_string())
+    }
+
+    async fn run_list_fixture(fail_page: Option<u64>) -> Result<(Result<Vec<u64>>, Vec<u64>)> {
+        let state = FixtureState {
+            shell_requests: Arc::new(tokio::sync::Mutex::new(0)),
+            requested_pages: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            fail_page,
+        };
+        let app = Router::new()
+            .route(
+                "/SYSN/view/sales/ladderPrice/CustomerPriceSchemesList.ashx",
+                get(page_shell).post(page_callback),
+            )
+            .route("/sysn/view/init/login.ashx", post(login_callback))
+            .route("/SYSA/checkin2.asp", post(checkin_callback))
+            .with_state(state.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr: SocketAddr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut cfg = Config::for_test(&format!("http://{addr}"));
+        cfg.web_user = "fixture-user".into();
+        cfg.web_password = "fixture-password".into();
+        let cfg = Arc::new(cfg);
+        let http = reqwest::Client::new();
+        let session = Arc::new(crate::session::SessionManager::new(
+            cfg.clone(),
+            http.clone(),
+        ));
+        let upstream = Upstream::new(cfg, http, session);
+        let result = fetch_scheme_ids(&upstream).await;
+        let requested_pages = state.requested_pages.lock().await.clone();
+        let shell_requests = *state.shell_requests.lock().await;
+        server.abort();
+        assert_eq!(shell_requests, 1);
+        Ok((result, requested_pages))
+    }
+
+    #[tokio::test]
+    async fn scheme_list_reads_second_and_terminal_pages() {
+        let (ids, requested_pages) = run_list_fixture(None).await.unwrap();
+        assert_eq!(ids.unwrap(), (1..=336).collect::<Vec<_>>());
+        assert_eq!(requested_pages, vec![1, 2, 3, 4]);
+    }
+
+    #[tokio::test]
+    async fn scheme_list_callback_failure_returns_no_partial_ids() {
+        let (ids, requested_pages) = run_list_fixture(Some(3)).await.unwrap();
+        assert!(ids.is_err());
+        assert_eq!(requested_pages, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn scheme_list_rejects_missing_paging_and_bad_ids() {
+        assert!(parse_scheme_page_meta(&serde_json::json!({"headers":[],"rows":[]})).is_err());
+        assert!(scheme_ids_from_page(
+            &serde_json::json!({"headers":[{"dbname":"ID"}],"rows":[[0]]})
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn scheme_list_rejects_mismatched_page_or_incomplete_terminal_page() {
+        let mut pages = SchemePages::default();
+        let first = serde_json::json!({
+            "headers": [{"dbname": "ID"}],
+            "rows": [[1], [2]],
+            "page": {"recordcount": 3, "pagesize": 100, "pageindex": 1, "pagecount": 2}
+        });
+        let expected = SchemePageMeta {
+            recordcount: 3,
+            pagecount: 2,
+            pagesize: 100,
+        };
+        assert!(!pages.push_page(1, expected, &first).unwrap());
+        let wrong_index = serde_json::json!({
+            "headers": [{"dbname": "ID"}],
+            "rows": [[3]],
+            "page": {"recordcount": 3, "pagesize": 100, "pageindex": 3, "pagecount": 2}
+        });
+        assert!(pages.push_page(2, expected, &wrong_index).is_err());
+        let partial = serde_json::json!({
+            "headers": [{"dbname": "ID"}],
+            "rows": [],
+            "page": {"recordcount": 3, "pagesize": 100, "pageindex": 2, "pagecount": 2}
+        });
+        assert!(pages.push_page(2, expected, &partial).is_err());
+    }
+
+    #[test]
+    fn scheme_list_form_advances_page_and_bounds_requests() {
+        let state = SchemeListState {
+            view_state: "GZ$fixture".into(),
+            list_view_id: "MainList".into(),
+            page: SchemePageMeta {
+                recordcount: 336,
+                pagecount: 4,
+                pagesize: 100,
+            },
+            pageindex: 1,
+            pagesize: 100,
+        };
+        let form = scheme_list_form(&state, 2, 120, 2);
+        let page: Value = serde_json::from_str(
+            &form
+                .iter()
+                .find(|(key, _)| key == "__ListViewPageInfo")
+                .unwrap()
+                .1,
+        )
+        .unwrap();
+        assert_eq!(page["pageindex"], 2);
+        assert_eq!(page["recordcount"], 120);
+        assert_eq!(page["endpos"], 199);
+        assert_eq!(page["pagesize"], 100);
+        assert_eq!(CUSTOMER_SCHEME_MAX_PAGES, 50);
+    }
 
     #[test]
     fn validity_window_uses_beijing_time() {

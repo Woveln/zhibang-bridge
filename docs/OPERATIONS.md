@@ -100,8 +100,8 @@ curl -s localhost:8099/healthz | jq
 | `ZB_STATE_DIR` | 否 | `./var` | 镜像目录 |
 | `ZB_HTTP_TIMEOUT_SECONDS` | 否 | `30` | 单次上游请求超时 |
 | `ZB_SCHEME_SYNC_SECONDS` | 否 | `1800` | 镜像刷新间隔；`0` = 只在启动/手动刷新 |
-| `ZB_SCHEME_SCAN_MAX_ID` | 否 | `50` | 枚举方案 Id 上限 |
-| `ZB_SCHEME_IDS` | 否 | — | 显式方案 Id 列表，配置后不枚举 |
+| `ZB_SCHEME_SCAN_MAX_ID` | 否 | `50` | 旧式 Id 扫描兼容配置；当前默认列表分页不使用此值 |
+| `ZB_SCHEME_IDS` | 否 | — | 显式策略 Id 白名单；设置后跳过列表分页，只读取这些详情 |
 | `ZB_FORWARD_CACHE_SECONDS` | 否 | `0` | 转发 GET 缓存 TTL；`0` 关闭 |
 | `ZB_FORWARD_CACHE_PATHS` | 否 | `/webapi/v3/` | 参与缓存的路径前缀（逗号分隔） |
 | `ZB_FIELD_OPTIONS_TTL_SECONDS` | 否 | `300` | 字段下拉选项（合同添加页整页）缓存 TTL；`0` = 每次重新抓 |
@@ -113,7 +113,7 @@ curl -s localhost:8099/healthz | jq
 | `ZB_LOG_FORMAT` | 否 | `text` | `json` 输出结构化日志 |
 | `RUST_LOG` | 否 | `info,zhibang_bridge=debug` | 日志级别 |
 
-建议：生产用 `ZB_SCHEME_IDS` 固定方案 Id（从智邦列表页抄），可把每次刷新的请求数从 N 降到实际方案数。
+默认刷新会先读取客户价格策略列表的所有分页，再逐个读取详情。设置 `ZB_SCHEME_IDS` 会保留显式白名单行为并跳过列表分页，适用于刻意限制镜像范围的部署。`ZB_SCHEME_SCAN_MAX_ID` 只为旧配置兼容保留，不影响默认列表分页。
 
 ## 4. 启动
 
@@ -224,10 +224,10 @@ INFO http:    转发完成 method=POST path=/sysa/mobilephone/... status=200 ups
 | `session.phase=failed`，message 含"登录页" | `/healthz` | 编码协议可能随升级变了，按 RE 文档回归 |
 | 取价一直 `found=false` | `/v1/price-schemes` | 确认方案里有这个客户和商品；单位 Id 是否匹配（不做换算） |
 | `effective_now=false` | `lookup` 返回 | 方案过期/未生效；这是数据问题不是网关问题 |
-| 镜像 `count` 少于智邦列表页 | `ZB_SCHEME_IDS` / `SCAN_MAX_ID` | Id 稀疏时显式指定 |
+| 镜像 `count` 少于智邦列表页 | `/healthz` 与日志 | 确认默认分页读取是否失败；若配置了 `ZB_SCHEME_IDS`，核实白名单是否完整 |
 | `last_error` 含"解析" | 日志 | 页面结构变了，按 RE 文档 §3.3 修解析器 |
 | 刷新 502，message 含"保留旧镜像" | 日志里失败样例 | 按样例里的方案 Id 用 `/v1/raw` 抓那一页核对；修复前镜像保持旧数据、`refreshed_at` 不前进 |
-| 刷新 502，message 含"没有解析到任何价格方案" | `ZB_SCHEME_IDS` / `SCAN_MAX_ID` | Id 配错或账号无方案权限；不要清空镜像 |
+| 刷新 502，message 含"没有解析到任何价格方案" | `/healthz` 与日志 | 核对列表权限、详情权限和白名单配置；不要清空镜像 |
 | 启动日志 `openapi_identity=false` 或 500 `config_error` | `.env` | 补 `ZB_API_USER`/`ZB_API_PASSWORD`（或 `*_FILE`）后重启；也可让调用方自带身份转发 |
 | 500 `config_error`，但配置看着没问题 | 环境变量 | 检查是否空白值、是否写成了字面量 `unset`；`*_FILE` 内容是否为空 |
 | 转发 502 且 message 含"登录页" | `/v1/raw` | Web Cookie 失效但重登失败；先手动 `POST /v1/session/login` |

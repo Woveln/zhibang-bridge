@@ -64,7 +64,8 @@
 ```
 Syncer::refresh(reason)
   ├─ collect：登录（复用 Cookie，失效则重登）
-  │    ├─ 确定 Id 列表：ZB_SCHEME_IDS 或 1..=ZB_SCHEME_SCAN_MAX_ID
+  │    ├─ 读取 CustomerPriceSchemesList.ashx 全部分页并收集 ID 列
+  │    │    └─ 若配置 ZB_SCHEME_IDS，则跳过列表并使用显式白名单
   │    ├─ 逐个 GET /SYSN/view/sales/ladderPrice/CustomerPriceSchemes.ashx?ord=<掩码>&view=details
   │    │    ├─ 页面 < 20KB 或没有 PageInitParams → skipped
   │    │    └─ 解析成功 → 收集；解析失败 → failures + 失败样例

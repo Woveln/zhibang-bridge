@@ -99,8 +99,8 @@ docker compose -f deploy/docker-compose.yml up -d
 | `ZB_BIND` | 否 | `127.0.0.1:8099` | 监听地址，默认只监听回环 |
 | `ZB_STATE_DIR` | 否 | `./var` | 镜像与状态文件目录 |
 | `ZB_SCHEME_SYNC_SECONDS` | 否 | `1800` | 方案镜像刷新间隔；`0` 表示不定时刷新 |
-| `ZB_SCHEME_SCAN_MAX_ID` | 否 | `50` | 枚举方案 Id 上限 |
-| `ZB_SCHEME_IDS` | 否 | — | 显式指定方案 Id（逗号分隔），配置后不枚举 |
+| `ZB_SCHEME_SCAN_MAX_ID` | 否 | `50` | 旧式 Id 扫描兼容配置；当前默认列表分页不使用此值 |
+| `ZB_SCHEME_IDS` | 否 | — | 显式指定策略 Id 白名单（逗号分隔）；设置后跳过列表分页，只刷新这些详情 |
 | `ZB_FORWARD_CACHE_SECONDS` | 否 | `0` | 转发缓存 TTL；`0` 关闭 |
 | `ZB_FORWARD_CACHE_PATHS` | 否 | `/webapi/v3/` | 参与缓存的路径前缀（逗号分隔） |
 | `ZB_FIELD_OPTIONS_TTL_SECONDS` | 否 | `300` | 字段下拉选项缓存 TTL；`0` = 每次重新抓 |
@@ -185,7 +185,7 @@ python3 tools/shipping-loopback/loopback.py --bridge target/debug/zhibang-bridge
 
 ## 已知限制
 
-- 方案详情接口只能按 Id 取，镜像靠枚举 `1..ZB_SCHEME_SCAN_MAX_ID`；方案 Id 很大或稀疏时请用 `ZB_SCHEME_IDS` 显式指定。
+- 默认从客户价格策略列表完整分页取得策略 Id，再逐个读取详情；`ZB_SCHEME_SCAN_MAX_ID` 不参与默认路径。设置 `ZB_SCHEME_IDS` 时仍保留显式白名单模式并跳过列表读取，只有确认需限制刷新范围时再使用。
 - 方案列表页的「启用状态（IsOpen）」目前不在详情页字段里，镜像不区分停用方案（见 docs/REVERSE-ENGINEERING.md 的待解问题）。
 - 阶梯价（`LadderPrice=1`）只保留原始 `StairPriceJson`，不做阶梯计算。
 - 取价只按「客户表包含该客户」匹配，**不校验 `CustomerDimension`**（维度只原样透传）。全客户、按分类等其他维度的
