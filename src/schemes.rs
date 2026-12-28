@@ -505,7 +505,7 @@ fn scheme_list_form(
         "selpos": 0, "isdbsize": true, "recordcount": recordcount,
         "pagesize": state.pagesize, "pageindex": pageindex, "pagecount": pagecount,
         "IsApplyFormuled": 1, "NullDataNeedFormuled": 0,
-        "endpos": state.pagesize - 1, "startpos": null,
+        "endpos": u64::from(pageindex) * state.pagesize - 1, "startpos": null,
     });
     vec![
         ("__Command".into(), String::new()),
@@ -576,12 +576,7 @@ fn parse_scheme_page_meta(value: &Value) -> Result<SchemePageMeta> {
     let recordcount = number("recordcount")?;
     let pagecount = number("pagecount")?;
     let pagesize = number("pagesize")?;
-    if pagesize != u64::from(CUSTOMER_SCHEME_PAGE_SIZE) {
-        bail!(
-            "客户价格策略列表分页变化：响应 pagesize={pagesize}，页面壳为 {expected_pagesize}",
-            expected_pagesize = u64::from(CUSTOMER_SCHEME_PAGE_SIZE)
-        );
-    }
+    // 回调 pagesize 是后续分页的权威值，noload 页面壳可能使用不同默认值。
     if pagesize == 0 || pagesize > u64::from(CUSTOMER_SCHEME_PAGE_SIZE) {
         bail!("客户价格策略列表 pagesize={pagesize}，分页参数异常");
     }
@@ -657,8 +652,12 @@ async fn fetch_scheme_ids(upstream: &Upstream) -> Result<Vec<u64>> {
     if pageindex != 1 {
         bail!("客户价格策略初始页码不是 1");
     }
+    let mut expected_page = state.page;
     if let Some(value) = initial {
-        if pages.push_page(1, state.page, &value)? {
+        expected_page = parse_scheme_page_meta(&value)?;
+        state.page = expected_page;
+        state.pagesize = expected_page.pagesize;
+        if pages.push_page(1, expected_page, &value)? {
             return Ok(pages.ids);
         }
         pageindex = 2;
@@ -684,7 +683,12 @@ async fn fetch_scheme_ids(upstream: &Upstream) -> Result<Vec<u64>> {
             );
         }
         let value = parse_scheme_callback(&response)?;
-        if pages.push_page(pageindex, state.page, &value)? {
+        if pages.ids.is_empty() {
+            expected_page = parse_scheme_page_meta(&value)?;
+            state.page = expected_page;
+            state.pagesize = expected_page.pagesize;
+        }
+        if pages.push_page(pageindex, expected_page, &value)? {
             return Ok(pages.ids);
         }
         pageindex += 1;
@@ -1280,6 +1284,7 @@ mod tests {
             }
             let mut value: Value =
                 serde_json::from_str(include_str!("fixtures/price-schemes/page-1.json")).unwrap();
+            value["page"]["pagesize"] = 10.into();
             value["viewstate"] = "GZ$initialized".into();
             value["id"] = "MainList".into();
             value["ui"] = serde_json::json!({"fixture":true});
@@ -1308,11 +1313,11 @@ mod tests {
         assert_eq!(form["__ajaxsign"], "1");
         assert_eq!(form["__sys_msgid"], "sdk_sys_ListViewCallBack");
         assert_eq!(info["isdbsize"], true);
-        assert_eq!(info["pagesize"], 100);
+        assert_eq!(info["pagesize"], 10);
         assert_eq!(info["pageindex"], pageindex);
         assert_eq!(info["recordcount"], 336);
         assert_eq!(info["pagecount"], 4);
-        assert_eq!(info["endpos"], 99);
+        assert_eq!(info["endpos"], pageindex * 10 - 1);
         state.requested_pages.lock().await.push(pageindex);
         if state.fail_page == Some(pageindex) {
             return (
@@ -1327,7 +1332,9 @@ mod tests {
             4 => include_str!("fixtures/price-schemes/page-4.json"),
             _ => panic!("unexpected page {pageindex}"),
         };
-        (axum::http::StatusCode::OK, body.to_string())
+        let mut value: Value = serde_json::from_str(body).unwrap();
+        value["page"]["pagesize"] = 10.into();
+        (axum::http::StatusCode::OK, value.to_string())
     }
 
     async fn run_list_fixture(fail_page: Option<u64>) -> Result<(Result<Vec<u64>>, Vec<u64>)> {
@@ -1509,7 +1516,7 @@ mod tests {
         .unwrap();
         assert_eq!(page["pageindex"], 2);
         assert_eq!(page["recordcount"], 120);
-        assert_eq!(page["endpos"], 99);
+        assert_eq!(page["endpos"], 199);
         assert_eq!(page["pagesize"], 100);
         assert_eq!(CUSTOMER_SCHEME_MAX_PAGES, 50);
     }

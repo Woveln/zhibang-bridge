@@ -341,7 +341,7 @@ curl -s 'localhost:8099/v1/price-schemes/lookup?customer_id=4787&product_id=2139
 
 **取价规则**（实现见 `src/schemes.rs` 的 `Mirror::lookup`）：
 
-默认镜像刷新会先从客户价格策略列表读取全部策略 Id，再逐个读取详情页。列表按智邦 `?jax=zb` 回调的 `page.pagecount` 翻页，使用 `headers[].dbname == "ID"` 读取每页策略编号，并校验响应分页、重复编号和 `recordcount`。设置 `ZB_SCHEME_IDS` 时跳过列表分页并仅刷新配置的 Id，供显式白名单使用。`ZB_SCHEME_SCAN_MAX_ID` 为旧配置兼容项，默认分页路径不读取它。分页失败时本次刷新整体失败，旧镜像保留。单次列表读取最多 50 页，超过上限也会明确报错。该读取不改变此接口响应结构或客户、商品、单位匹配规则。
+默认镜像刷新会先从客户价格策略列表读取全部策略 Id，再逐个读取详情页。列表按智邦 `?jax=zb` 回调的 `page.pagecount` 翻页，使用 `headers[].dbname == "ID"` 读取每页策略编号，并校验响应分页、重复编号和 `recordcount`。设置 `ZB_SCHEME_IDS` 时跳过列表分页并仅刷新配置的 Id，供显式白名单使用。`ZB_SCHEME_SCAN_MAX_ID` 为旧配置兼容项，默认分页路径不读取它。分页失败时本次刷新整体失败，旧镜像保留。单次列表读取最多 50 页，超过上限也会明确报错。该读取不改变此接口响应结构或客户、商品、单位匹配规则。 页面壳的 `pagesize` 仅用于初始化，首个成功回调返回的 `page.pagesize`、`recordcount`、`pagecount` 才是后续分页请求的权威元数据，因而允许壳为 100、回调为 10。网关按回调 pagesize 计算 `endpos`，并要求跨页元数据一致。
 
 1. 只考虑客户表里包含该 `customer_id` 的方案；
 2. 商品 Id 必须相等；`unit_id` 非 0 时单位 Id 必须相等（不做单位换算）；

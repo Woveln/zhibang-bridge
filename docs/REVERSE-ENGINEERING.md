@@ -226,7 +226,7 @@ PageInitParams[0]
 
 ### 3.4 客户价格策略列表与分页
 
-2026-12-28 受控浏览器只读观察 `/SYSN/view/sales/ladderPrice/CustomerPriceSchemesList.ashx`：页面显示 336 条、`pagesize=100`、`pageindex=1`、`pagecount=4`，`PageInitParams[0].listview.id=MainList`，列表 `headers` 中的策略主键列名为大写 `ID`，`rowindex=99` 对应页长。调用 `window.__lvw_GotoPageIndex` 翻至第 3 页后发出同一路径 `?jax=zb` 的 POST。
+2026-12-28 受控浏览器只读观察 `/SYSN/view/sales/ladderPrice/CustomerPriceSchemesList.ashx`：页面显示 336 条、`pagesize=100`、`pageindex=1`、`pagecount=4`，`PageInitParams[0].listview.id=MainList`，列表 `headers` 中的策略主键列名为大写 `ID`，`rowindex=99` 对应壳页长。调用 `window.__lvw_GotoPageIndex` 翻至第 3 页后发出同一路径 `?jax=zb` 的 POST。实际回调分页元数据可能返回 `pagesize=10`，这与壳的 100 不冲突。Bridge 以首个成功回调的 `page.pagesize`、`recordcount` 和 `pagecount` 作为后续请求的权威值，并按该 pagesize 计算 `endpos`。后续回调必须保持这三项一致。
 
 ```text
 GET  /SYSN/view/sales/ladderPrice/CustomerPriceSchemesList.ashx
