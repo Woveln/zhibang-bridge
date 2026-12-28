@@ -224,7 +224,20 @@ PageInitParams[0]
 小数走 f64（`53.10`→`"53.1"`，`110.000000000000`→`"110.0"`，数字原样、尾零不保留；f64 只有约 15–16 位有效数字，更长的小数不保证），
 再额外给万分之一元整数 `price_e4`（纯字符串解析，不过浮点）。当前实例方案价全是整数，小数路径尚未被真实数据触发。
 
-### 3.4 枚举方案 Id
+### 3.4 客户价格策略列表与分页
+
+2026-12-28 受控浏览器只读观察 `/SYSN/view/sales/ladderPrice/CustomerPriceSchemesList.ashx`：页面显示 336 条、`pagesize=100`、`pageindex=1`、`pagecount=4`，`PageInitParams[0].listview.id=MainList`，列表 `headers` 中的策略主键列名为大写 `ID`，`rowindex=99` 对应页长。调用 `window.__lvw_GotoPageIndex` 翻至第 3 页后发出同一路径 `?jax=zb` 的 POST。
+
+```text
+GET  /SYSN/view/sales/ladderPrice/CustomerPriceSchemesList.ashx
+POST /SYSN/view/sales/ladderPrice/CustomerPriceSchemesList.ashx?jax=zb
+```
+
+POST 表单 `Content-Type` 为 `application/x-www-form-urlencoded`，字段包括 `__Command`、`__ViewState`、`__ListViewID`、`__HeadersConfig`、`__ListViewPageInfo`、`__ListViewSubtotal`、`__ListViewUiInfo`、`__SearchRecordID`、`__ajaxsign`、`__sys_msgid`。分页 JSON 中 `isdbsize=true`、`pagesize=100`、`pageindex=3`、`pagecount=4`。响应的 `headers[].dbname` 使用大写 `ID` 定位策略编号，`rows` 提供当前页数据。Bridge 以请求页码递增，要求响应页码、记录总数和页数一致，拒绝重复 ID 或最终 ID 数与 `recordcount` 不符的结果。最多读取 50 页，分页不完整时报错并保留旧镜像。
+
+客户价格策略页面入口和分页协议已由上述受控浏览器观察确认，Bridge 的离线夹具覆盖第 1–4 页与最终 336 条记录数。真实 POST 响应 JSON 结构和服务器端对 `__SearchRecordID` 的处理未单独保存为夹具，离线测试因此仍以同类 `page/headers/rows` 回调结构为前提。
+
+### 3.5 枚举方案 Id
 
 详情接口只能按 Id 取，没有"列出所有方案"的可用接口：
 
@@ -234,7 +247,7 @@ PageInitParams[0]
 
 实测：`1..15` 中有效为 3/4/5/6/7，其余 8.2KB 空壳。
 
-### 3.5 合同添加页（自定义字段下拉选项）
+### 3.6 合同添加页（自定义字段下拉选项）
 
 ```
 GET /SYSN/view/sales/contract/contract.ashx?view=Add
@@ -261,7 +274,7 @@ GET /SYSN/view/sales/contract/contract.ashx?view=Add
 
 实现见 `fields.rs::parse_catalog`；接口契约见 [API.md](API.md#get-v1fieldsdbnameoptions)。
 
-### 3.6 物流公司列表（`?jax=zb` 列表回调）
+### 3.7 物流公司列表（`?jax=zb` 列表回调）
 
 智邦的通用列表控件是 **WebForms + ajax 回调**：页面只给模型，行数据靠 POST 回同一个 url
 （加 `?jax=zb`）由服务端渲染成 JSON。`设置物流公司` 页就是这套：
@@ -330,7 +343,7 @@ GET /SYSN/view/sales/contract/contract.ashx?view=Add
 实现见 `logistics.rs`（`parse_list_state` / `build_form` / `parse_rows`）；
 接口契约见 [API.md](API.md#get-v1logistics-companies)。
 
-### 3.7 客户收货地址与合同收货地址（2026-12-16 只读抽查 + 未验边界）
+### 3.8 客户收货地址与合同收货地址（2026-12-16 只读抽查 + 未验边界）
 
 2026-12-18 的单次真实 ego-browser 合同地址修改 E2E 与实施边界（不重放）见 [docs/DESIGN-CONTRACT-ADDRESS-MODIFY.md](DESIGN-CONTRACT-ADDRESS-MODIFY.md)。该证据确认了 Modify 整单保存路线及 addresslist 八列、三可保存列、linkbox 与根/叶动态令牌形状；没有证据证明存在可用的专用窄写接口。
 

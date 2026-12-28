@@ -341,6 +341,8 @@ curl -s 'localhost:8099/v1/price-schemes/lookup?customer_id=4787&product_id=2139
 
 **取价规则**（实现见 `src/schemes.rs` 的 `Mirror::lookup`）：
 
+镜像刷新会先从客户价格策略列表读取全部策略 Id，再逐个读取详情页。列表按智邦 `?jax=zb` 回调的 `page.pagecount` 翻页，使用 `headers[].dbname == "ID"` 读取每页策略编号，并校验响应分页、重复编号和 `recordcount`。列表分页失败时本次刷新整体失败，旧镜像保留。单次列表读取最多 50 页，超过上限也会明确报错。该分页读取不改变此接口响应结构或下面的客户、商品、单位匹配规则。
+
 1. 只考虑客户表里包含该 `customer_id` 的方案；
 2. 商品 Id 必须相等；`unit_id` 非 0 时单位 Id 必须相等（不做单位换算）；
 3. 排序键 =（是否在有效期内, 方案重要指数），**有效期内的方案优先**，其次重要指数大的优先；
