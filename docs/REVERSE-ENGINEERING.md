@@ -235,7 +235,11 @@ POST /SYSN/view/sales/ladderPrice/CustomerPriceSchemesList.ashx?jax=zb
 
 POST 表单 `Content-Type` 为 `application/x-www-form-urlencoded`，字段包括 `__Command`、`__ViewState`、`__ListViewID`、`__HeadersConfig`、`__ListViewPageInfo`、`__ListViewSubtotal`、`__ListViewUiInfo`、`__SearchRecordID`、`__ajaxsign`、`__sys_msgid`。分页 JSON 中 `isdbsize=true`、`pagesize=100`、`pageindex=3`、`pagecount=4`。响应的 `headers[].dbname` 使用大写 `ID` 定位策略编号，`rows` 提供当前页数据。Bridge 以请求页码递增，要求响应页码、记录总数和页数一致，拒绝重复 ID 或最终 ID 数与 `recordcount` 不符的结果。最多读取 50 页，分页不完整时报错并保留旧镜像。
 
-客户价格策略页面入口和分页协议已由上述受控浏览器观察确认，Bridge 的离线夹具覆盖第 1–4 页与最终 336 条记录数。真实 POST 响应 JSON 结构和服务器端对 `__SearchRecordID` 的处理未单独保存为夹具，离线测试因此仍以同类 `page/headers/rows` 回调结构为前提。
+2026-12-28 后续受控浏览器采集并成功重放全部四页。四页均为 HTTP 200、`application/json`，响应含 `page/headers/rows`，18 列行数组，行数为 100/100/100/36，合计 336 个唯一策略 ID。脱敏结构投影保存在 `src/fixtures/price-schemes/page-1.json` 至 `page-4.json`，仅保留 dbname、已清空业务值的行与分页信息，ID 为合成值 100001..100336。
+
+差异实验确认，省略 `__sys_msgid=sdk_sys_ListViewCallBack` 时返回 HTTP 200、`application/json; charset=utf-8`，正文为 22526 字节的 `<ajaxscript>app.LoadCssFile(...)` 包装。使用页面根 `PageInitParams[0].viewstate` 则返回 3844 字节 `text/html`。代码使用 `listview.viewstate` 与精确的回调消息键，解析器对 ajaxscript/HTML 显式报错，只在错误文案记录状态、类型和字节数。该实验没有提供完整脚本包装的数据边界，因此不尝试执行脚本或从包装内猜测提取 JSON。
+
+v2.0.25 上线验收曾报告回调非 JSON，原失败 POST 正文未留存。上述成功采样与差异实验不能证明该次失败的具体原因，当前代码的消息键和 viewstate 来源已与成功实验一致。浏览器还发送完整 headers/UI 与 SearchRecordID，代码使用精简值；这些字段差异对生产失败的影响尚无受控证据，仍待相同读取身份下的请求对照验证。
 
 ### 3.5 策略 Id 来源与显式白名单
 

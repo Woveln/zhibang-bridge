@@ -594,13 +594,27 @@ async fn fetch_scheme_ids(upstream: &Upstream) -> Result<Vec<u64>> {
                 response.status
             );
         }
-        let value: Value =
-            serde_json::from_str(&response.body).context("客户价格策略列表回调不是 JSON")?;
+        let value = parse_scheme_callback(&response)?;
         if pages.push_page(pageindex, state.page, &value)? {
             return Ok(pages.ids);
         }
         pageindex += 1;
     }
+}
+
+fn parse_scheme_callback(response: &crate::upstream::WebPage) -> Result<Value> {
+    let body = response.body.trim_start();
+    if body.starts_with("<ajaxscript>") {
+        bail!("客户价格策略列表回调返回 ajaxscript；请核对 __sys_msgid=sdk_sys_ListViewCallBack 与 listview.viewstate");
+    }
+    serde_json::from_str(body).with_context(|| {
+        format!(
+            "客户价格策略列表回调不是 JSON（HTTP {}，content-type={}，{} 字节）；请核对列表回调身份与 listview.viewstate",
+            response.status,
+            response.content_type.as_deref().unwrap_or("未知"),
+            response.body.len()
+        )
+    })
 }
 
 impl Syncer {
@@ -1153,6 +1167,12 @@ mod tests {
         State(state): State<FixtureState>,
         Form(form): Form<std::collections::HashMap<String, String>>,
     ) -> impl IntoResponse {
+        if form.get("__sys_msgid").map(String::as_str) != Some("sdk_sys_ListViewCallBack") {
+            return (
+                axum::http::StatusCode::OK,
+                r#"<ajaxscript>app.LoadCssFile("fixture.css");</ajaxscript>"#.to_string(),
+            );
+        }
         let info: Value = serde_json::from_str(&form["__ListViewPageInfo"]).unwrap();
         let pageindex = info["pageindex"].as_u64().unwrap();
         assert_eq!(form["__Command"], "");
@@ -1177,18 +1197,14 @@ mod tests {
                 "fixture callback error".to_string(),
             );
         }
-        let ids: Vec<u64> = match pageindex {
-            1 => (1..=100).collect(),
-            2 => (101..=200).collect(),
-            3 => (201..=300).collect(),
-            4 => (301..=336).collect(),
-            _ => vec![],
+        let body = match pageindex {
+            1 => include_str!("fixtures/price-schemes/page-1.json"),
+            2 => include_str!("fixtures/price-schemes/page-2.json"),
+            3 => include_str!("fixtures/price-schemes/page-3.json"),
+            4 => include_str!("fixtures/price-schemes/page-4.json"),
+            _ => panic!("unexpected page {pageindex}"),
         };
-        (axum::http::StatusCode::OK, serde_json::json!({
-            "headers": [{"dbname": "ID"}],
-            "rows": ids.iter().map(|id| vec![serde_json::json!(id)]).collect::<Vec<_>>(),
-            "page": {"recordcount": 336, "pagesize": 100, "pageindex": pageindex, "pagecount": 4}
-        }).to_string())
+        (axum::http::StatusCode::OK, body.to_string())
     }
 
     async fn run_list_fixture(fail_page: Option<u64>) -> Result<(Result<Vec<u64>>, Vec<u64>)> {
@@ -1227,9 +1243,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scheme_callback_requires_exact_message_key() {
+        for message in [None, Some("wrong_callback")] {
+            let mut form = std::collections::HashMap::new();
+            if let Some(message) = message {
+                form.insert("__sys_msgid".into(), message.into());
+            }
+            let state = FixtureState {
+                shell_requests: Arc::new(tokio::sync::Mutex::new(0)),
+                requested_pages: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+                fail_page: None,
+            };
+            let response = page_callback(State(state), Form(form))
+                .await
+                .into_response();
+            let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let page = crate::upstream::WebPage {
+                status: 200,
+                content_type: Some("application/json; charset=utf-8".into()),
+                body: String::from_utf8(bytes.to_vec()).unwrap(),
+                elapsed_ms: 0,
+            };
+            let error = parse_scheme_callback(&page).unwrap_err().to_string();
+            assert!(error.contains("ajaxscript"));
+            assert!(error.contains("sdk_sys_ListViewCallBack"));
+            assert!(!error.contains("fixture.css"));
+        }
+    }
+
+    #[test]
+    fn scheme_callback_rejects_html_without_disclosing_body() {
+        let response = crate::upstream::WebPage {
+            status: 200,
+            content_type: Some("text/html".into()),
+            body: "<!Doctype html><html>private fixture text</html>".into(),
+            elapsed_ms: 0,
+        };
+        let error = parse_scheme_callback(&response).unwrap_err().to_string();
+        assert!(error.contains("text/html"));
+        assert!(!error.contains("private fixture text"));
+    }
+
+    #[test]
+    fn scheme_list_uses_listview_state_instead_of_page_state() {
+        let html = r#"<script>window.PageInitParams[0]={"viewstate":"page-level-decoy","listview":{"id":"MainList","viewstate":"list-level-fixture","page":{"recordcount":336,"pagesize":100,"pageindex":1,"pagecount":4}}};</script>"#;
+        let state = parse_scheme_list_state(html).unwrap();
+        let form = scheme_list_form(&state, 1, 336, 4);
+        assert_eq!(
+            form.iter().find(|(key, _)| key == "__ViewState").unwrap().1,
+            "list-level-fixture"
+        );
+        assert_eq!(
+            form.iter().find(|(key, _)| key == "__sys_msgid").unwrap().1,
+            "sdk_sys_ListViewCallBack"
+        );
+    }
+
+    #[tokio::test]
     async fn scheme_list_reads_second_and_terminal_pages() {
         let (ids, requested_pages) = run_list_fixture(None).await.unwrap();
-        assert_eq!(ids.unwrap(), (1..=336).collect::<Vec<_>>());
+        assert_eq!(ids.unwrap(), (100001..=100336).collect::<Vec<_>>());
         assert_eq!(requested_pages, vec![1, 2, 3, 4]);
     }
 
