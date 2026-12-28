@@ -350,12 +350,16 @@ pub struct Syncer {
 struct SchemeListState {
     view_state: String,
     list_view_id: String,
+    page: SchemePageMeta,
+    pageindex: u64,
+    pagesize: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SchemePageMeta {
     recordcount: u64,
     pagecount: u64,
+    pagesize: u64,
 }
 
 #[derive(Default)]
@@ -367,7 +371,12 @@ struct SchemePages {
 }
 
 impl SchemePages {
-    fn push_page(&mut self, requested_pageindex: u32, value: &Value) -> Result<bool> {
+    fn push_page(
+        &mut self,
+        requested_pageindex: u32,
+        expected: SchemePageMeta,
+        value: &Value,
+    ) -> Result<bool> {
         let meta = parse_scheme_page_meta(value)?;
         if value
             .get("page")
@@ -377,8 +386,14 @@ impl SchemePages {
         {
             bail!("客户价格策略列表响应页码与请求不一致");
         }
-        if let Some(expected) = self.recordcount {
-            if expected != meta.recordcount || self.pagecount != Some(meta.pagecount) {
+        if meta.recordcount != expected.recordcount
+            || meta.pagecount != expected.pagecount
+            || meta.pagesize != expected.pagesize
+        {
+            bail!("客户价格策略列表回调分页总数与页面壳不一致");
+        }
+        if let Some(recordcount) = self.recordcount {
+            if recordcount != meta.recordcount || self.pagecount != Some(meta.pagecount) {
                 bail!("客户价格策略列表分页总数在翻页时变化");
             }
         } else {
@@ -423,10 +438,39 @@ fn parse_scheme_list_state(html: &str) -> Result<SchemeListState> {
         .context("客户价格策略列表页缺少 listview id")?
         .trim()
         .to_string();
+    let page_value = listview
+        .get("page")
+        .context("客户价格策略列表页缺少 listview.page 分页信息")?;
+    let page = SchemePageMeta {
+        recordcount: page_number(page_value, "recordcount")?,
+        pagecount: page_number(page_value, "pagecount")?,
+        pagesize: page_number(page_value, "pagesize")?,
+    };
+    let pageindex = page_number(page_value, "pageindex")?;
+    let pagesize = page.pagesize;
+    if pagesize == 0 || pagesize > u64::from(CUSTOMER_SCHEME_PAGE_SIZE) {
+        bail!("客户价格策略列表壳 pagesize={pagesize}，分页参数异常");
+    }
+    if (page.recordcount > 0 && page.pagecount == 0)
+        || pageindex == 0
+        || pageindex > page.pagecount.max(1)
+    {
+        bail!("客户价格策略列表壳分页信息不一致");
+    }
     Ok(SchemeListState {
         view_state,
         list_view_id,
+        page,
+        pageindex,
+        pagesize,
     })
+}
+
+fn page_number(value: &Value, name: &str) -> Result<u64> {
+    value
+        .get(name)
+        .and_then(Value::as_u64)
+        .with_context(|| format!("客户价格策略分页信息缺少有效 {name}"))
 }
 
 fn scheme_list_form(
@@ -437,9 +481,9 @@ fn scheme_list_form(
 ) -> Vec<(String, String)> {
     let page_info = serde_json::json!({
         "selpos": 0, "isdbsize": true, "recordcount": recordcount,
-        "pagesize": CUSTOMER_SCHEME_PAGE_SIZE, "pageindex": pageindex, "pagecount": pagecount,
+        "pagesize": state.pagesize, "pageindex": pageindex, "pagecount": pagecount,
         "IsApplyFormuled": 1, "NullDataNeedFormuled": 0,
-        "endpos": pageindex * CUSTOMER_SCHEME_PAGE_SIZE - 1,
+        "endpos": pageindex * state.pagesize as u32 - 1,
     });
     vec![
         ("__Command".into(), String::new()),
@@ -468,6 +512,12 @@ fn parse_scheme_page_meta(value: &Value) -> Result<SchemePageMeta> {
     let recordcount = number("recordcount")?;
     let pagecount = number("pagecount")?;
     let pagesize = number("pagesize")?;
+    if pagesize != u64::from(CUSTOMER_SCHEME_PAGE_SIZE) {
+        bail!(
+            "客户价格策略列表分页变化：响应 pagesize={pagesize}，页面壳为 {expected_pagesize}",
+            expected_pagesize = u64::from(CUSTOMER_SCHEME_PAGE_SIZE)
+        );
+    }
     if pagesize == 0 || pagesize > u64::from(CUSTOMER_SCHEME_PAGE_SIZE) {
         bail!("客户价格策略列表 pagesize={pagesize}，分页参数异常");
     }
@@ -477,6 +527,7 @@ fn parse_scheme_page_meta(value: &Value) -> Result<SchemePageMeta> {
     Ok(SchemePageMeta {
         recordcount,
         pagecount,
+        pagesize,
     })
 }
 
@@ -522,7 +573,7 @@ async fn fetch_scheme_ids(upstream: &Upstream) -> Result<Vec<u64>> {
     }
     let state = parse_scheme_list_state(&page.body)?;
     let mut pages = SchemePages::default();
-    let mut pageindex = 1u32;
+    let mut pageindex = u32::try_from(state.pageindex)?;
     loop {
         if pageindex > CUSTOMER_SCHEME_MAX_PAGES {
             bail!("客户价格策略列表分页超过 {CUSTOMER_SCHEME_MAX_PAGES} 页");
@@ -530,8 +581,8 @@ async fn fetch_scheme_ids(upstream: &Upstream) -> Result<Vec<u64>> {
         let form = scheme_list_form(
             &state,
             pageindex,
-            pages.recordcount.unwrap_or(0),
-            pages.pagecount.unwrap_or(1),
+            pages.recordcount.unwrap_or(state.page.recordcount),
+            pages.pagecount.unwrap_or(state.page.pagecount),
         );
         let response = upstream
             .web_post_form_with(upstream.session(), CUSTOMER_SCHEME_LIST_AJAX_PATH, &form)
@@ -545,7 +596,7 @@ async fn fetch_scheme_ids(upstream: &Upstream) -> Result<Vec<u64>> {
         }
         let value: Value =
             serde_json::from_str(&response.body).context("客户价格策略列表回调不是 JSON")?;
-        if pages.push_page(pageindex, &value)? {
+        if pages.push_page(pageindex, state.page, &value)? {
             return Ok(pages.ids);
         }
         pageindex += 1;
@@ -1077,6 +1128,7 @@ mod tests {
 
     #[derive(Clone)]
     struct FixtureState {
+        shell_requests: Arc<tokio::sync::Mutex<usize>>,
         requested_pages: Arc<tokio::sync::Mutex<Vec<u64>>>,
         fail_page: Option<u64>,
     }
@@ -1092,8 +1144,9 @@ mod tests {
         )
     }
 
-    async fn page_shell() -> &'static str {
-        r#"<script>window.PageInitParams[0]={"listview":{"id":"MainList","viewstate":"GZ$fixture","headers":[{"dbname":"ID","rowindex":99}]}};</script>"#
+    async fn page_shell(State(state): State<FixtureState>) -> &'static str {
+        *state.shell_requests.lock().await += 1;
+        r#"<script>window.PageInitParams[0]={"listview":{"id":"MainList","viewstate":"GZ$fixture","headers":[{"dbname":"ID","rowindex":99}],"page":{"recordcount":336,"pagesize":100,"pageindex":1,"pagecount":4}}};</script>"#
     }
 
     async fn page_callback(
@@ -1114,7 +1167,9 @@ mod tests {
         assert_eq!(info["isdbsize"], true);
         assert_eq!(info["pagesize"], 100);
         assert_eq!(info["pageindex"], pageindex);
-        assert_eq!(info["pagecount"], if pageindex == 1 { 1 } else { 4 });
+        assert_eq!(info["recordcount"], 336);
+        assert_eq!(info["pagecount"], 4);
+        assert_eq!(info["endpos"], pageindex * 100 - 1);
         state.requested_pages.lock().await.push(pageindex);
         if state.fail_page == Some(pageindex) {
             return (
@@ -1138,6 +1193,7 @@ mod tests {
 
     async fn run_list_fixture(fail_page: Option<u64>) -> Result<(Result<Vec<u64>>, Vec<u64>)> {
         let state = FixtureState {
+            shell_requests: Arc::new(tokio::sync::Mutex::new(0)),
             requested_pages: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             fail_page,
         };
@@ -1164,7 +1220,9 @@ mod tests {
         let upstream = Upstream::new(cfg, http, session);
         let result = fetch_scheme_ids(&upstream).await;
         let requested_pages = state.requested_pages.lock().await.clone();
+        let shell_requests = *state.shell_requests.lock().await;
         server.abort();
+        assert_eq!(shell_requests, 1);
         Ok((result, requested_pages))
     }
 
@@ -1199,19 +1257,24 @@ mod tests {
             "rows": [[1], [2]],
             "page": {"recordcount": 3, "pagesize": 100, "pageindex": 1, "pagecount": 2}
         });
-        assert!(!pages.push_page(1, &first).unwrap());
+        let expected = SchemePageMeta {
+            recordcount: 3,
+            pagecount: 2,
+            pagesize: 100,
+        };
+        assert!(!pages.push_page(1, expected, &first).unwrap());
         let wrong_index = serde_json::json!({
             "headers": [{"dbname": "ID"}],
             "rows": [[3]],
             "page": {"recordcount": 3, "pagesize": 100, "pageindex": 3, "pagecount": 2}
         });
-        assert!(pages.push_page(2, &wrong_index).is_err());
+        assert!(pages.push_page(2, expected, &wrong_index).is_err());
         let partial = serde_json::json!({
             "headers": [{"dbname": "ID"}],
             "rows": [],
             "page": {"recordcount": 3, "pagesize": 100, "pageindex": 2, "pagecount": 2}
         });
-        assert!(pages.push_page(2, &partial).is_err());
+        assert!(pages.push_page(2, expected, &partial).is_err());
     }
 
     #[test]
@@ -1219,6 +1282,13 @@ mod tests {
         let state = SchemeListState {
             view_state: "GZ$fixture".into(),
             list_view_id: "MainList".into(),
+            page: SchemePageMeta {
+                recordcount: 336,
+                pagecount: 4,
+                pagesize: 100,
+            },
+            pageindex: 1,
+            pagesize: 100,
         };
         let form = scheme_list_form(&state, 2, 120, 2);
         let page: Value = serde_json::from_str(
@@ -1232,6 +1302,7 @@ mod tests {
         assert_eq!(page["pageindex"], 2);
         assert_eq!(page["recordcount"], 120);
         assert_eq!(page["endpos"], 199);
+        assert_eq!(page["pagesize"], 100);
         assert_eq!(CUSTOMER_SCHEME_MAX_PAGES, 50);
     }
 
