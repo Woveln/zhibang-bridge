@@ -239,7 +239,11 @@ POST 表单 `Content-Type` 为 `application/x-www-form-urlencoded`，字段包�
 
 差异实验确认，省略 `__sys_msgid=sdk_sys_ListViewCallBack` 时返回 HTTP 200、`application/json; charset=utf-8`，正文为 22526 字节的 `<ajaxscript>app.LoadCssFile(...)` 包装。使用页面根 `PageInitParams[0].viewstate` 则返回 3844 字节 `text/html`。代码使用 `listview.viewstate` 与精确的回调消息键，解析器对 ajaxscript/HTML 显式报错，只在错误文案记录状态、类型和字节数。该实验没有提供完整脚本包装的数据边界，因此不尝试执行脚本或从包装内猜测提取 JSON。
 
-v2.0.25 上线验收曾报告回调非 JSON，原失败 POST 正文未留存。上述成功采样与差异实验不能证明该次失败的具体原因，当前代码的消息键和 viewstate 来源已与成功实验一致。浏览器还发送完整 headers/UI 与 SearchRecordID，代码使用精简值；这些字段差异对生产失败的影响尚无受控证据，仍待相同读取身份下的请求对照验证。
+2026-12-28 使用独立本地候选与受管账号复现，原始 GET 壳为 HTTP 200、text/html、约 27KB，listview.loadstate=noload、rows=[]、recordcount=0、pagecount=0、pagesize=100、pageindex=1。直接用这个尚未初始化的 listview.viewstate 调 sdk_sys_ListViewCallBack 返回 HTTP 200、text/html、3844 字节系统错误，栈定位 CustomerPriceSchemesSourceQuery.get_IsOpens。补齐 headers/UI/SearchRecordID/startpos 仍复现同一错误。
+
+页面实际加载的 zlib.comm.report.js 中 OnCreateBodyPage 先执行 Report.ReportSubmit，使用 __msgid=ReportCallBack、页面根 viewstate、__SearchDatas、__UrlAttributes、排序字段、原 headers/UI、page、TreeInfo/Subtotal 初始化查询。IsOpen 等 drformat=array 的检索项必须显式传空数组，省略所有检索项同样触发 get_IsOpens 错误。Bridge 为全量镜像显式传递空数组/空文本，清除默认日期与保存检索影响。该读取回调返回 HTTP 200 application/json，首屏为 100 行、336/4，包含已初始化的 listview viewstate。此后才以 __sys_msgid=sdk_sys_ListViewCallBack、初始化返回的 listview viewstate、headers/UI/reportsearchrecordid 翻第 2..4 页，endpos=99、startpos=null，页间总数和最终唯一 ID 数严格校验。兼容 Report 回调的直接 listview 对象及 listview 属性结构，不执行 callbackscript。
+
+候选正常 fetch_scheme_ids 真实读取四页共 336 个唯一 ID，第 3 页目标策略包含于结果，详情 HTTP 200。本地 Mirror::lookup 使用该策略真实客户/商品/单位命中且价格一致，验证只输出布尔结果。回环夹具覆盖原始 noload 壳、Report 初始化、后续页聚合与第 3 页失败原子返回错误。v2.0.25 原失败 POST 正文未留存，本次复现确认当前代码缺失初始化，但无法确定历史失败字节流。
 
 ### 3.5 策略 Id 来源与显式白名单
 
