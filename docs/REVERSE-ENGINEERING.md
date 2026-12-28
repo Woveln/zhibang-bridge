@@ -237,13 +237,14 @@ POST 表单 `Content-Type` 为 `application/x-www-form-urlencoded`，字段包�
 
 客户价格策略页面入口和分页协议已由上述受控浏览器观察确认，Bridge 的离线夹具覆盖第 1–4 页与最终 336 条记录数。真实 POST 响应 JSON 结构和服务器端对 `__SearchRecordID` 的处理未单独保存为夹具，离线测试因此仍以同类 `page/headers/rows` 回调结构为前提。
 
-### 3.5 枚举方案 Id
+### 3.5 策略 Id 来源与显式白名单
 
-详情接口只能按 Id 取，没有"列出所有方案"的可用接口：
+详情接口只能按 Id 取。当前默认从上一节验证过的客户价格策略列表分页取得 Id；旧的详情 Id 枚举路径已不用于默认刷新。
 
-- 列表页 `CustomerPriceSchemesList.ashx` 的 `PageInitParams` 只有表头，**rows 为空**（数据走二次 ajax，未逆向）；
-- 所以镜像靠枚举 `1..=ZB_SCHEME_SCAN_MAX_ID`，按"页面 > 20KB 且含 PageInitParams"判有效；
-- 方案 Id 稀疏或很大时，用 `ZB_SCHEME_IDS=3,4,5,6,7` 显式指定，避免无谓请求。
+- 列表页 `CustomerPriceSchemesList.ashx` 的 `PageInitParams` 只有空行表格模型，行数据由 `?jax=zb` WebForms 回调分页返回；
+- 默认逐页读取列表返回的策略 Id，再读取详情；列表分页不完整会使整次刷新失败并保留旧镜像；
+- `ZB_SCHEME_IDS=3,4,5,6,7` 仍可作为显式白名单，配置后直接读取这些详情并跳过列表回调；
+- `ZB_SCHEME_SCAN_MAX_ID` 仅为旧配置兼容保留，默认分页刷新不会使用它。
 
 实测：`1..15` 中有效为 3/4/5/6/7，其余 8.2KB 空壳。
 
@@ -684,7 +685,7 @@ def login(user, password):
 | `GET /v1/price-schemes` | 需先刷新 | 返回镜像方案数与有效期；实际 9 条 | 通过 |
 | `GET /v1/price-schemes/{id}` | 3–12 | `EffectTime`、客户、商品、单位、价格与页面一致；实际全部可解析 | 通过 |
 | `GET /v1/price-schemes/lookup` | `customer_id=4787&product_id=2139&unit_id=368` | `found=true`、`price_e4=530000`；实际一致；单位不匹配 `found=false`；缺参/非数字 400；不存在方案 404 | 通过 |
-| `POST /v1/price-schemes/refresh` | 显式 Id 与 `ZB_SCHEME_SCAN_MAX_ID=50` 各一次 | 全量成功才替换镜像；实际 `scanned=50 parsed=9 skipped=41 failures=0` | 通过 |
+| `POST /v1/price-schemes/refresh` | 显式 Id 与旧配置 `ZB_SCHEME_SCAN_MAX_ID=50` 历史样本 | 历史枚举路径全量成功才替换镜像；当前默认实现改由客户价格策略列表分页提供 Id | 历史结论 |
 | `POST /v1/contracts/{ord}/detail-fields` | 新建 `ord=65` 后按行 `Id=97` 写 4102 与其它列 | 保存成功并可回读；实际 4102 `促销→赠送`，`num1/4088/4089/4090/4091/4092/4093` 均回读一致；未知列只进 `notes`；空行/不存在行 Id 均 400；非法 4102 或带 `source.options` 的 `fields` 值由网关按修改页选项拒绝；缺 options 时写 notes | 通过（含修复） |
 | `GET /v1/fields/{dbname}/options` | 4102、3974、4088、invoiceType、未知字段 | 从合同添加页整页解析；实际 4102 9 项、3974 5 项、4088 5 项、invoiceType 18 项；未知字段与非下拉（`remark`）404 | 通过 |
 | `GET /v1/logistics-companies` | `refresh=1`、`enabled_only=1`、缓存命中各一次 | 387 行、`enabled_count=41`、手动 4、未对接 372、无后缀 11；`refresh=1` 约 0.27s，缓存命中约 5ms；断开上游后 `refresh=1` 返回 `stale=true` 且 `fetched_at` 不变 | 通过 |
@@ -721,7 +722,7 @@ def login(user, password):
   因此 `GET /v1/fields/sysIcusIInheritIdIidI4089/options` 返回 404 `field_not_found` 是预期行为；
   这是实例字段配置变化，不是网关解析失效。写入仍可按文本值补写。
 - **新增价格方案 Id**：扫描 1–50 得到 3、4、5、6、7、9、10、11、12 共 9 条；只配置
-  `ZB_SCHEME_IDS` 的部署需要把新 Id 加进白名单，否则镜像不会包含它们。
+  使用 `ZB_SCHEME_IDS` 白名单的部署需要把新 Id 加进配置，否则镜像不会包含它们；默认列表分页路径不需维护 Id 白名单。
 - 新方案的商品价格单元格是 JSON 小数（如 `53.0`），`price` 字符串会原样是 `"53.0"`，
   `price_e4` 仍为 `530000`；取价方应使用 `price_e4`，不要用字符串相等比较。
 - **物流公司列表走 `?jax=zb` 回调**：`ExpressCompany.ashx` 的 HTML 里没有列表数据，隐藏域

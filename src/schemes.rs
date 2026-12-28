@@ -1065,11 +1065,41 @@ pub fn decimal_to_e4(raw: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{routing::post, Form, Router};
+    use axum::{
+        extract::State,
+        http::header,
+        response::IntoResponse,
+        routing::{get, post},
+        Form, Router,
+    };
     use std::net::SocketAddr;
     use tokio::net::TcpListener;
 
-    async fn page_callback(Form(form): Form<std::collections::HashMap<String, String>>) -> String {
+    #[derive(Clone)]
+    struct FixtureState {
+        requested_pages: Arc<tokio::sync::Mutex<Vec<u64>>>,
+        fail_page: Option<u64>,
+    }
+
+    async fn login_callback() -> &'static str {
+        r#"{"result":0,"message":"fixture-login-sign-long-enough"}"#
+    }
+
+    async fn checkin_callback() -> impl IntoResponse {
+        (
+            [(header::SET_COOKIE, "FixtureSession=valid; Path=/")],
+            "登录成功",
+        )
+    }
+
+    async fn page_shell() -> &'static str {
+        r#"<script>window.PageInitParams[0]={"listview":{"id":"MainList","viewstate":"GZ$fixture","headers":[{"dbname":"ID","rowindex":99}]}};</script>"#
+    }
+
+    async fn page_callback(
+        State(state): State<FixtureState>,
+        Form(form): Form<std::collections::HashMap<String, String>>,
+    ) -> impl IntoResponse {
         let info: Value = serde_json::from_str(&form["__ListViewPageInfo"]).unwrap();
         let pageindex = info["pageindex"].as_u64().unwrap();
         assert_eq!(form["__Command"], "");
@@ -1078,12 +1108,20 @@ mod tests {
         assert_eq!(form["__HeadersConfig"], "[]");
         assert_eq!(form["__ListViewSubtotal"], "");
         assert_eq!(form["__ListViewUiInfo"], "{}");
+        assert_eq!(form["__SearchRecordID"], "");
         assert_eq!(form["__ajaxsign"], "1");
         assert_eq!(form["__sys_msgid"], "sdk_sys_ListViewCallBack");
         assert_eq!(info["isdbsize"], true);
         assert_eq!(info["pagesize"], 100);
         assert_eq!(info["pageindex"], pageindex);
-        assert_eq!(info["pagecount"], 4);
+        assert_eq!(info["pagecount"], if pageindex == 1 { 1 } else { 4 });
+        state.requested_pages.lock().await.push(pageindex);
+        if state.fail_page == Some(pageindex) {
+            return (
+                axum::http::StatusCode::BAD_GATEWAY,
+                "fixture callback error".to_string(),
+            );
+        }
         let ids: Vec<u64> = match pageindex {
             1 => (1..=100).collect(),
             2 => (101..=200).collect(),
@@ -1091,47 +1129,57 @@ mod tests {
             4 => (301..=336).collect(),
             _ => vec![],
         };
-        serde_json::json!({
+        (axum::http::StatusCode::OK, serde_json::json!({
             "headers": [{"dbname": "ID"}],
             "rows": ids.iter().map(|id| vec![serde_json::json!(id)]).collect::<Vec<_>>(),
             "page": {"recordcount": 336, "pagesize": 100, "pageindex": pageindex, "pagecount": 4}
-        })
-        .to_string()
+        }).to_string())
     }
 
-    async fn run_list_fixture() -> Result<Vec<u64>> {
-        let app = Router::new().route(
-            "/SYSN/view/sales/ladderPrice/CustomerPriceSchemesList.ashx",
-            post(page_callback),
-        );
+    async fn run_list_fixture(fail_page: Option<u64>) -> Result<(Result<Vec<u64>>, Vec<u64>)> {
+        let state = FixtureState {
+            requested_pages: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            fail_page,
+        };
+        let app = Router::new()
+            .route(
+                "/SYSN/view/sales/ladderPrice/CustomerPriceSchemesList.ashx",
+                get(page_shell).post(page_callback),
+            )
+            .route("/sysn/view/init/login.ashx", post(login_callback))
+            .route("/SYSA/checkin2.asp", post(checkin_callback))
+            .with_state(state.clone());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr: SocketAddr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let state = SchemeListState {
-            view_state: "GZ$fixture".into(),
-            list_view_id: "MainList".into(),
-        };
-        let mut pages = SchemePages::default();
-        for pageindex in 1..=4 {
-            let form = scheme_list_form(&state, pageindex, if pageindex == 1 { 0 } else { 336 }, 4);
-            let request = reqwest::Client::new()
-                .post(format!("http://{addr}{CUSTOMER_SCHEME_LIST_AJAX_PATH}"))
-                .form(&form)
-                .send()
-                .await?;
-            let value: Value = request.json().await?;
-            assert_eq!(pages.push_page(pageindex, &value)?, pageindex == 4);
-        }
-        assert_eq!(parse_scheme_list_state("<script>window.PageInitParams[0]={\"listview\":{\"id\":\"MainList\",\"viewstate\":\"GZ$fixture\",\"headers\":[{\"dbname\":\"ID\",\"rowindex\":99}]}};</script>").unwrap(), state);
-        assert_eq!(CUSTOMER_SCHEME_MAX_PAGES, 50);
+        let mut cfg = Config::for_test(&format!("http://{addr}"));
+        cfg.web_user = "fixture-user".into();
+        cfg.web_password = "fixture-password".into();
+        let cfg = Arc::new(cfg);
+        let http = reqwest::Client::new();
+        let session = Arc::new(crate::session::SessionManager::new(
+            cfg.clone(),
+            http.clone(),
+        ));
+        let upstream = Upstream::new(cfg, http, session);
+        let result = fetch_scheme_ids(&upstream).await;
+        let requested_pages = state.requested_pages.lock().await.clone();
         server.abort();
-        Ok(pages.ids)
+        Ok((result, requested_pages))
     }
 
     #[tokio::test]
     async fn scheme_list_reads_second_and_terminal_pages() {
-        let ids = run_list_fixture().await.unwrap();
-        assert_eq!(ids, (1..=336).collect::<Vec<_>>());
+        let (ids, requested_pages) = run_list_fixture(None).await.unwrap();
+        assert_eq!(ids.unwrap(), (1..=336).collect::<Vec<_>>());
+        assert_eq!(requested_pages, vec![1, 2, 3, 4]);
+    }
+
+    #[tokio::test]
+    async fn scheme_list_callback_failure_returns_no_partial_ids() {
+        let (ids, requested_pages) = run_list_fixture(Some(3)).await.unwrap();
+        assert!(ids.is_err());
+        assert_eq!(requested_pages, vec![1, 2, 3]);
     }
 
     #[test]

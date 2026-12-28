@@ -341,7 +341,7 @@ curl -s 'localhost:8099/v1/price-schemes/lookup?customer_id=4787&product_id=2139
 
 **取价规则**（实现见 `src/schemes.rs` 的 `Mirror::lookup`）：
 
-镜像刷新会先从客户价格策略列表读取全部策略 Id，再逐个读取详情页。列表按智邦 `?jax=zb` 回调的 `page.pagecount` 翻页，使用 `headers[].dbname == "ID"` 读取每页策略编号，并校验响应分页、重复编号和 `recordcount`。列表分页失败时本次刷新整体失败，旧镜像保留。单次列表读取最多 50 页，超过上限也会明确报错。该分页读取不改变此接口响应结构或下面的客户、商品、单位匹配规则。
+默认镜像刷新会先从客户价格策略列表读取全部策略 Id，再逐个读取详情页。列表按智邦 `?jax=zb` 回调的 `page.pagecount` 翻页，使用 `headers[].dbname == "ID"` 读取每页策略编号，并校验响应分页、重复编号和 `recordcount`。设置 `ZB_SCHEME_IDS` 时跳过列表分页并仅刷新配置的 Id，供显式白名单使用。`ZB_SCHEME_SCAN_MAX_ID` 为旧配置兼容项，默认分页路径不读取它。分页失败时本次刷新整体失败，旧镜像保留。单次列表读取最多 50 页，超过上限也会明确报错。该读取不改变此接口响应结构或客户、商品、单位匹配规则。
 
 1. 只考虑客户表里包含该 `customer_id` 的方案；
 2. 商品 Id 必须相等；`unit_id` 非 0 时单位 Id 必须相等（不做单位换算）；
@@ -354,7 +354,7 @@ curl -s 'localhost:8099/v1/price-schemes/lookup?customer_id=4787&product_id=2139
 
 ### POST /v1/price-schemes/refresh
 
-立即同步一次镜像（不等定时器）。同步是**全有或全无**的：每个被枚举到、页面正常的 Id
+立即同步一次镜像（不等定时器）。同步是**全有或全无**的：每个由列表分页或 `ZB_SCHEME_IDS` 指定、页面正常的 Id
 （返回页面过小 / 没有 `PageInitParams` 的记 `skipped`，不算失败）都必须抓取并解析成功，
 且至少解析出一个方案，才整体替换镜像；任一抓取/解析失败（`failures > 0`）或 `parsed == 0`
 就整次失败、保留旧镜像、不前进 `refreshed_at`，返回 `502 upstream_error`。
@@ -395,7 +395,7 @@ curl -s -X POST localhost:8099/v1/price-schemes/refresh | jq
 | 字段 | 说明 |
 | --- | --- |
 | `reason` | `startup` / `interval` / `manual` |
-| `scanned` | 实际请求过的方案 Id 数（枚举范围或 `ZB_SCHEME_IDS`） |
+| `scanned` | 实际请求过的方案 Id 数（列表分页结果或 `ZB_SCHEME_IDS`） |
 | `parsed` | **本次**成功解析的方案数，不是镜像总数 |
 | `schemes` | 替换后镜像里的方案总数（成功时等于 `parsed`） |
 | `skipped` | 返回页面过小/没有 `PageInitParams` 的 Id（多数是已删除的 Id） |

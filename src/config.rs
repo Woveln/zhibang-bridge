@@ -28,9 +28,9 @@ pub struct Config {
     pub state_dir: PathBuf,
     /// 价格方案镜像刷新间隔，0 表示只在启动时和手动触发时刷新
     pub scheme_sync_interval: Duration,
-    /// 枚举方案 Id 的上限（方案详情接口只能按 Id 取）
+    /// 旧式方案 Id 扫描上限，仅为配置兼容保留；正常镜像刷新读取客户价格策略分页
     pub scheme_scan_max_id: u32,
-    /// 显式指定方案 Id，配置后不再枚举
+    /// 显式指定方案 Id 白名单；配置后镜像刷新跳过列表分页，直接读取这些详情页
     pub scheme_ids: Option<Vec<u32>>,
     /// 转发缓存 TTL，0 表示不缓存
     pub forward_cache_ttl: Duration,
