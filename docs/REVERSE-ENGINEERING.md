@@ -226,24 +226,17 @@ PageInitParams[0]
 
 ### 3.4 客户价格策略列表与分页
 
-2026-12-28 受控浏览器只读观察 `/SYSN/view/sales/ladderPrice/CustomerPriceSchemesList.ashx`：页面显示 336 条、`pagesize=100`、`pageindex=1`、`pagecount=4`，`PageInitParams[0].listview.id=MainList`，列表 `headers` 中的策略主键列名为大写 `ID`，`rowindex=99` 对应页长。调用 `window.__lvw_GotoPageIndex` 翻至第 3 页后发出同一路径 `?jax=zb` 的 POST。
+2026-12-28 最新受控只读浏览器回放确认，客户价格策略列表 UI 显示 336 条、每页 10 条、共 34 页。第 2..34 页的 33 次 POST 全部返回 HTTP 200、application/json，响应的 recordcount=336、pagesize=10、pagecount=34，pageindex 与请求一致。第 2..33 页各 10 行，第 34 页 6 行。第 2 页正文 18943 字节，第 34 页 17336 字节。取证摘要中的 totalRows=326 只统计第 2..34 页，第一项是 rows=[] 的 noload 壳，完整首屏行集尚未收录该摘要。
 
-```text
-GET  /SYSN/view/sales/ladderPrice/CustomerPriceSchemesList.ashx
-POST /SYSN/view/sales/ladderPrice/CustomerPriceSchemesList.ashx?jax=zb
-```
+列表入口为 /SYSN/view/sales/ladderPrice/CustomerPriceSchemesList.ashx，读取回调 POST 到相同路径的 ?jax=zb。所有已捕获翻页请求的 __ListViewPageInfo 均为 recordcount=336、pagesize=10、pagecount=34、pageindex=N、endpos=9。endpos 始终使用 pagesize - 1，startpos=null；翻页只递增 pageindex。响应按 headers[].dbname == "ID" 定位主键，不依赖列顺序。
 
-POST 表单 `Content-Type` 为 `application/x-www-form-urlencoded`，字段包括 `__Command`、`__ViewState`、`__ListViewID`、`__HeadersConfig`、`__ListViewPageInfo`、`__ListViewSubtotal`、`__ListViewUiInfo`、`__SearchRecordID`、`__ajaxsign`、`__sys_msgid`。分页 JSON 中 `isdbsize=true`、`pagesize=100`、`pageindex=3`、`pagecount=4`。响应的 `headers[].dbname` 使用大写 `ID` 定位策略编号，`rows` 提供当前页数据。Bridge 以请求页码递增，要求响应页码、记录总数和页数一致，拒绝重复 ID 或最终 ID 数与 `recordcount` 不符的结果。最多读取 50 页，分页不完整时报错并保留旧镜像。
+此前原始 noload 壳观察到 recordcount=0、pagesize=100、pageindex=1、pagecount=0。最新浏览器回放壳则是 0/10/1/0，页面 HTML/UI 同时已显示 336/10/1/34。壳元数据只用于初始化请求，不能代表完成查询后的数据总数。Bridge 允许壳 pagesize=100、首个实际回调 pagesize=10 的转换。历史 page-1.json 至 page-4.json 保留 100/100/100/36 行的脱敏结构，仅表示旧的 100 页长、4 页观察。
 
-2026-12-28 后续受控浏览器采集并成功重放全部四页。四页均为 HTTP 200、`application/json`，响应含 `page/headers/rows`，18 列行数组，行数为 100/100/100/36，合计 336 个唯一策略 ID。脱敏结构投影保存在 `src/fixtures/price-schemes/page-1.json` 至 `page-4.json`。客户/策略名和价格等业务值已清除，ID 替换为合成值 100001..100336；为保持解析和分页结构，保留 CustomerDimension=2、btnOpen=1 等枚举/标志结构值，以及 OrderIndex、Creator、ListType 的结构性数值占位。
+noload 入口必须先执行 __msgid=ReportCallBack，使用页面根 viewstate、空检索条件、__UrlAttributes、原 headers/UI/page、排序字段、TreeInfo/Subtotal 初始化。drformat=array 的检索项必须显式传空数组，其余检索项为空文本，以清除默认日期和保存检索。直接使用未初始化的 listview.viewstate 翻页曾返回 HTTP 200 的 HTML 系统错误。初始化结果可为直接 listview 对象或含 listview 属性的对象。Bridge 不执行 callbackscript。
 
-差异实验确认，省略 `__sys_msgid=sdk_sys_ListViewCallBack` 时返回 HTTP 200、`application/json; charset=utf-8`，正文为 22526 字节的 `<ajaxscript>app.LoadCssFile(...)` 包装。使用页面根 `PageInitParams[0].viewstate` 则返回 3844 字节 `text/html`。代码使用 `listview.viewstate` 与精确的回调消息键，解析器对 ajaxscript/HTML 显式报错，只在错误文案记录状态、类型和字节数。该实验没有提供完整脚本包装的数据边界，因此不尝试执行脚本或从包装内猜测提取 JSON。
+ReportCallBack 返回已初始化的 listview.viewstate、headers/UI/reportsearchrecordid 和首屏行集后，Bridge 接管回调的 pagesize、recordcount、pagecount，再使用 __sys_msgid=sdk_sys_ListViewCallBack 翻后续页。非 noload 入口先用页面壳参数请求第一页，再接管首次列表回调元数据。两条路径此后均要求分页元数据稳定、页序连续、pagecount=ceil(recordcount/pagesize)、每页行数与页位置相符、ID 不重复、最终唯一 ID 数等于 recordcount。最多 50 页，任何请求或解析失败均明确报错，整次刷新保留旧镜像。结构一致的零记录列表可解析为空集，刷新仍按至少一个有效方案的原有规则拒绝替换旧镜像。
 
-2026-12-28 使用独立本地候选与受管账号复现，原始 GET 壳为 HTTP 200、text/html、约 27KB，listview.loadstate=noload、rows=[]、recordcount=0、pagecount=0、pagesize=100、pageindex=1。直接用这个尚未初始化的 listview.viewstate 调 sdk_sys_ListViewCallBack 返回 HTTP 200、text/html、3844 字节系统错误，栈定位 CustomerPriceSchemesSourceQuery.get_IsOpens。补齐 headers/UI/SearchRecordID/startpos 仍复现同一错误。
-
-页面实际加载的 zlib.comm.report.js 中 OnCreateBodyPage 先执行 Report.ReportSubmit，使用 __msgid=ReportCallBack、页面根 viewstate、__SearchDatas、__UrlAttributes、排序字段、原 headers/UI、page、TreeInfo/Subtotal 初始化查询。IsOpen 等 drformat=array 的检索项必须显式传空数组，省略所有检索项同样触发 get_IsOpens 错误。Bridge 为全量镜像显式传递空数组/空文本，清除默认日期与保存检索影响。该读取回调返回 HTTP 200 application/json，首屏为 100 行、336/4，包含已初始化的 listview viewstate。此后才以 __sys_msgid=sdk_sys_ListViewCallBack、初始化返回的 listview viewstate、headers/UI/reportsearchrecordid 翻第 2..4 页，endpos=99、startpos=null，页间总数和最终唯一 ID 数严格校验。兼容 Report 回调的直接 listview 对象及 listview 属性结构，不执行 callbackscript。
-
-候选正常 fetch_scheme_ids 真实读取四页共 336 个唯一 ID，第 3 页目标策略包含于结果，详情 HTTP 200。本地 Mirror::lookup 使用该策略真实客户/商品/单位命中且价格一致，验证只输出布尔结果。回环夹具覆盖原始 noload 壳、Report 初始化、后续页聚合与第 3 页失败原子返回错误。v2.0.25 原失败 POST 正文未留存，本次复现确认当前代码缺失初始化，但无法确定历史失败字节流。
+省略 __sys_msgid=sdk_sys_ListViewCallBack 曾返回 HTTP 200 的 ajaxscript 包装；使用页面根 viewstate 翻列表曾返回 HTML。解析器对这些响应显式报错，仅记录状态、类型和字节数。新回归使用合成 336 个唯一 ID，覆盖壳 100 转回调 10、连续 34 页、前 33 页各 10 行、末页 6 行和所有后续请求 endpos=9，并覆盖第三页失败时内存与磁盘镜像、刷新时间保留。真实回放摘要来自协调器取证，候选正常完整刷新与 lookup 需独立验收。
 
 ### 3.5 策略 Id 来源与显式白名单
 
